@@ -3,7 +3,6 @@ import type { IProvider } from "../provider/provider.js";
 import {
   type Message,
   type MessageInput,
-  extractTextFromContent,
   toChatMessage,
 } from "../types/message.js";
 import {
@@ -14,7 +13,6 @@ import {
 } from "./session-helpers.js";
 import type {
   SessionData,
-  SessionOptions,
   SessionChatOptions,
   SessionChatResult,
   SessionJsonOptions,
@@ -28,14 +26,13 @@ import type {
   EndpointTarget,
   ReasoningSetting,
   TargetInfo,
-  ToolDefinition,
 } from "../types/provider.js";
 import type { AIClientHooks, Logger } from "../types/telemetry.js";
 import { safeInvokeHook } from "../types/telemetry.js";
 import { LoadBalancedProvider } from "../provider/load-balanced-provider.js";
-import { InvalidRequestError } from "../types/errors.js";
+import { ConflictError, InvalidRequestError } from "../types/errors.js";
 import { parseTolerantMemoryJson } from "../memory/memory-extractor.js";
-import { SessionStream, type SessionStreamFinalResult } from "./session-stream.js";
+import { SessionStream } from "./session-stream.js";
 import type {
   KnowledgeConfig,
   KnowledgeManager,
@@ -46,19 +43,30 @@ import type { ToolCall } from "../types/message.js";
 export type KnowledgeFactory = (config: KnowledgeConfig, storage: IStorage) => KnowledgeManager;
 import {
   DEFAULT_MEMORY_DEFAULTS,
-  type MemoryHooks,
   type MemoryKind,
   type MemoryRecord,
   type MemoryRetrievalOptions,
   type ResolvedSessionTags,
   type ScoredMemory,
   type SessionMemoryOptions,
-  type SessionMemorySnapshot,
 } from "../types/memory.js";
 import type { MemoryManager } from "../memory/memory-manager.js";
 import { MemoryStreamFilter, stripMemoryBlock } from "../memory/memory-stream-filter.js";
 import { resolveSessionTags } from "../memory/tag-utils.js";
-import { defaultTokenEstimator } from "../context/token-estimator.js";
+import {
+  acquireSessionLock,
+  clearCommittedSessionVersion,
+  getCommittedSessionVersion,
+  setCommittedSessionVersion,
+} from "./session-locks.js";
+import {
+  buildMemorySnapshot,
+  getEffectiveBoundaryTags,
+  getEffectiveExtractMode,
+  getEffectiveMemoryHooks,
+  runPostTurnMemoryExtraction,
+} from "./session-memory.js";
+import { buildTurnRequest, normalizeMessageInput } from "./session-turn.js";
 
 export interface SessionContextBuilder {
   buildContext(
@@ -85,6 +93,14 @@ export class Session {
     Session.defaultKnowledgeFactory = factory;
   }
 
+  /**
+   * Clears the process-local committed-version marker for a deleted session so any retained
+   * `Session` handles immediately recognize the deletion on next operation.
+   */
+  static clearCachedVersion(storage: IStorage, userId: string, sessionId: string): void {
+    clearCommittedSessionVersion(storage, userId, sessionId);
+  }
+
   public readonly userId: string;
   public readonly sessionId: string;
   private storage: IStorage;
@@ -97,6 +113,9 @@ export class Session {
   private defaultReasoning?: ReasoningSetting;
   private defaultTools?: ToolSpec[];
   private defaultMaxToolRounds: number;
+  private optimisticLocking: boolean;
+  private defaultPersistToolsOnError: boolean;
+  private loadedVersion?: number;
   private hooks?: AIClientHooks;
   private logger?: Logger;
   private data?: SessionData;
@@ -107,21 +126,44 @@ export class Session {
   private sessionMemoryOptions?: SessionMemoryOptions;
   private resolvedMemoryTags?: ResolvedSessionTags;
   private pendingMemoryOps = new Set<Promise<void>>();
-  private opLock: Promise<void> = Promise.resolve();
 
-  private async acquireLock<T>(fn: () => Promise<T>): Promise<T> {
-    let releaseLock: () => void;
-    const nextLock = new Promise<void>((resolve) => {
-      releaseLock = resolve;
-    });
-    const currentLock = this.opLock;
-    this.opLock = nextLock;
+  private acquireLock<T>(fn: () => Promise<T>): Promise<T> {
+    return acquireSessionLock(this.storage, this.userId, this.sessionId, fn);
+  }
 
-    await currentLock;
-    try {
-      return await fn();
-    } finally {
-      releaseLock!();
+  private async persistSession(data: SessionData): Promise<void> {
+    if (this.optimisticLocking && typeof this.storage.compareAndSwapSession === "function") {
+      const expected = this.loadedVersion ?? 0;
+      const nextVersion = expected + 1;
+      data.version = nextVersion;
+      try {
+        await this.storage.compareAndSwapSession(data, expected);
+        this.loadedVersion = nextVersion;
+        setCommittedSessionVersion(this.storage, this.userId, this.sessionId, nextVersion);
+      } catch (err) {
+        data.version = expected;
+        if (err instanceof ConflictError) {
+          // Discard stale local snapshot so the next operation reloads fresh persisted state
+          this.data = undefined;
+          this.loadedVersion = undefined;
+          if (err.actualVersion !== undefined) {
+            setCommittedSessionVersion(
+              this.storage,
+              this.userId,
+              this.sessionId,
+              err.actualVersion
+            );
+          }
+        }
+        throw err;
+      }
+      return;
+    }
+
+    await this.storage.saveSession(data);
+    if (typeof data.version === "number") {
+      this.loadedVersion = data.version;
+      setCommittedSessionVersion(this.storage, this.userId, this.sessionId, data.version);
     }
   }
 
@@ -137,6 +179,8 @@ export class Session {
     memoryManager?: MemoryManager;
     tools?: ToolSpec[];
     maxToolRounds?: number;
+    optimisticLocking?: boolean;
+    persistToolsOnError?: boolean;
     hooks?: AIClientHooks;
     logger?: Logger;
     storage: IStorage;
@@ -155,6 +199,8 @@ export class Session {
     this.defaultReasoning = options.reasoning;
     this.defaultTools = options.tools;
     this.defaultMaxToolRounds = options.maxToolRounds ?? 5;
+    this.optimisticLocking = options.optimisticLocking ?? true;
+    this.defaultPersistToolsOnError = options.persistToolsOnError ?? true;
     this.hooks = options.hooks;
     this.logger = options.logger;
     this.storage = options.storage;
@@ -256,22 +302,40 @@ export class Session {
    * Ensures the session data is loaded from storage or initialized.
    */
   private async ensureLoaded(): Promise<SessionData> {
-    if (this.data) {
+    const committedVersion = getCommittedSessionVersion(
+      this.storage,
+      this.userId,
+      this.sessionId
+    );
+    if (
+      this.data &&
+      (committedVersion === undefined || (this.loadedVersion ?? 0) === committedVersion)
+    ) {
       return this.data;
     }
 
     const existing = await this.storage.loadSession(this.userId, this.sessionId);
     if (existing) {
       this.data = existing;
-      if (this.initialSystem && !this.data.systemContext) {
-        this.data.systemContext = this.initialSystem;
-        await this.storage.saveSession(this.data);
+      this.loadedVersion = existing.version ?? 0;
+      if (committedVersion === undefined || this.loadedVersion > committedVersion) {
+        setCommittedSessionVersion(
+          this.storage,
+          this.userId,
+          this.sessionId,
+          this.loadedVersion
+        );
       }
 
-      const memSnapshot = this.buildMemorySnapshot();
+      if (this.initialSystem && !this.data.systemContext) {
+        this.data.systemContext = this.initialSystem;
+        await this.persistSession(this.data);
+      }
+
+      const memSnapshot = buildMemorySnapshot(this.sessionMemoryOptions);
       if (memSnapshot && !this.data.memoryConfig) {
         this.data.memoryConfig = memSnapshot;
-        await this.storage.saveSession(this.data);
+        await this.persistSession(this.data);
       }
 
       // Re-activate previously pinned target from persistent session data if not explicitly set
@@ -296,6 +360,7 @@ export class Session {
     }
 
     const now = Date.now();
+    this.loadedVersion = 0;
     const newData: SessionData = {
       userId: this.userId,
       sessionId: this.sessionId,
@@ -303,377 +368,72 @@ export class Session {
       messages: [],
       summary: undefined,
       metadata: this.initialMetadata ? { ...this.initialMetadata } : {},
-      memoryConfig: this.buildMemorySnapshot(),
+      memoryConfig: buildMemorySnapshot(this.sessionMemoryOptions),
       createdAt: now,
       updatedAt: now,
     };
 
-    await this.storage.saveSession(newData);
+    await this.persistSession(newData);
     this.data = newData;
     return this.data;
   }
 
   private normalizeMessageInput(input: MessageInput): Message {
-    const now = Date.now();
-    const id = this.generateId();
-
-    if (typeof input === "string") {
-      return {
-        id,
-        role: "user",
-        content: input,
-        createdAt: now,
-      };
-    }
-
-    const msg: Message = {
-      id,
-      role: input.role || "user",
-      content: input.content,
-      createdAt: now,
-      metadata: input.metadata,
-    };
-    if (input.toolCalls && input.toolCalls.length > 0) {
-      msg.toolCalls = input.toolCalls;
-    }
-    if (input.toolCallId !== undefined) {
-      msg.toolCallId = input.toolCallId;
-    }
-    if (input.name !== undefined) {
-      msg.name = input.name;
-    }
-    return msg;
+    return normalizeMessageInput(input, this.generateId());
   }
 
-  private buildMemorySnapshot(): SessionMemorySnapshot | undefined {
-    if (!this.sessionMemoryOptions || this.sessionMemoryOptions.enabled === false) {
-      return undefined;
-    }
-    return {
-      enabled: true,
-      tags: this.sessionMemoryOptions.tags,
-      readTags: this.sessionMemoryOptions.readTags,
-      writeTags: this.sessionMemoryOptions.writeTags,
-      extractMode: this.sessionMemoryOptions.extractMode,
-      injectionPosition: this.sessionMemoryOptions.injectionPosition,
-      allowSharedWrite: this.sessionMemoryOptions.allowSharedWrite,
-    };
-  }
-
-  private getEffectiveMemoryHooks(): MemoryHooks | undefined {
-    const globalHooks = this.memoryManager?.config.hooks;
-    const sessionHooks = this.sessionMemoryOptions?.hooks;
-    if (!globalHooks) return sessionHooks;
-    if (!sessionHooks) return globalHooks;
-    return {
-      onMemoryRetrieved: (info) => {
-        try { globalHooks.onMemoryRetrieved?.(info); } catch {}
-        try { sessionHooks.onMemoryRetrieved?.(info); } catch {}
-      },
-      onMemoryExtracted: (info) => {
-        try { globalHooks.onMemoryExtracted?.(info); } catch {}
-        try { sessionHooks.onMemoryExtracted?.(info); } catch {}
-      },
-      onMemoryError: (info) => {
-        try { globalHooks.onMemoryError?.(info); } catch {}
-        try { sessionHooks.onMemoryError?.(info); } catch {}
-      },
-    };
+  private getEffectiveMemoryHooks() {
+    return getEffectiveMemoryHooks(this.memoryManager, this.sessionMemoryOptions);
   }
 
   private getEffectiveBoundaryTags() {
-    return this.sessionMemoryOptions?.boundaryTags ?? this.memoryManager?.config.boundaryTags;
+    return getEffectiveBoundaryTags(this.memoryManager, this.sessionMemoryOptions);
   }
 
   private getEffectiveExtractMode() {
-    const override = this.sessionMemoryOptions?.extractMode;
-    const extractor = this.memoryManager?.getExtractor(override);
-    return extractor?.mode ?? override ?? this.memoryManager?.config.extractMode ?? DEFAULT_MEMORY_DEFAULTS.extractMode;
+    return getEffectiveExtractMode(this.memoryManager, this.sessionMemoryOptions);
   }
 
-  private getPreviousUserText(messages: Message[], currentMsgId: string): string | undefined {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const m = messages[i];
-      if (m.role === "user" && m.id !== currentMsgId) {
-        return extractTextFromContent(m.content);
-      }
-    }
-    return undefined;
-  }
-
-  private injectEphemeralMemoryIntoMessages(
-    messages: ChatMessage[],
-    memoryBlock: string,
-    maxContextTokens?: number,
-    systemPrompt?: string
-  ): ChatMessage[] {
-    const cloned = messages.map((m) => toChatMessage(m, { cloneContent: true }));
-
-    // Locate the last user message to attach the untrusted memory container right before it
-    let lastUserIdx = -1;
-    for (let i = cloned.length - 1; i >= 0; i--) {
-      if (cloned[i].role === "user") {
-        lastUserIdx = i;
-        break;
-      }
-    }
-    if (lastUserIdx === -1) return cloned;
-
-    const target = cloned[lastUserIdx];
-    if (typeof target.content === "string") {
-      target.content = `${memoryBlock}\n\n${target.content}`;
-    } else if (Array.isArray(target.content)) {
-      target.content = [{ type: "text", text: `${memoryBlock}\n\n` }, ...target.content];
-    }
-
-    // Drop oldest non-final messages if combined prompt would overflow maxContextTokens
-    if (maxContextTokens !== undefined) {
-      const memTokens = defaultTokenEstimator(memoryBlock) + 8;
-      const sysTokens = systemPrompt ? defaultTokenEstimator(systemPrompt) : 0;
-      let total = sysTokens + memTokens;
-      for (const m of messages) {
-        total += defaultTokenEstimator(extractTextFromContent(m.content)) + 4;
-      }
-      while (total > maxContextTokens && cloned.length > 1 && lastUserIdx > 0) {
-        const dropped = cloned.shift()!;
-        lastUserIdx--;
-        total -= defaultTokenEstimator(extractTextFromContent(dropped.content)) + 4;
-      }
-    }
-
-    return cloned;
-  }
-
-  private async runPostTurnMemoryExtraction(params: {
+  private runPostTurnMemoryExtraction(params: {
     userMessage: Message;
     assistantRawText?: string;
     extractedJsonText?: string | null;
     truncated?: boolean;
   }): Promise<void> {
-    if (!this.memoryManager || !this.resolvedMemoryTags || this.resolvedMemoryTags.writeTags.length === 0) {
-      return;
-    }
-
-    const manager = this.memoryManager;
-    const hooks = this.getEffectiveMemoryHooks();
-    const extractor = manager.getExtractor(this.sessionMemoryOptions?.extractMode);
-    const security = {
-      ...manager.config.security,
-      ...this.sessionMemoryOptions?.security,
-      allowSharedWrite:
-        this.sessionMemoryOptions?.allowSharedWrite ??
-        this.sessionMemoryOptions?.security?.allowSharedWrite ??
-        manager.config.security?.allowSharedWrite ??
-        DEFAULT_MEMORY_DEFAULTS.allowSharedWrite,
-    };
-
-    const userText = extractTextFromContent(params.userMessage.content);
-
-    const task = (async () => {
-      try {
-        const result = await extractor.extract({
-          userId: this.userId,
-          sessionId: this.sessionId,
-          sourceMsgId: params.userMessage.id,
-          userText,
-          assistantRawText: params.assistantRawText,
-          extractedJsonText: params.extractedJsonText,
-          truncated: params.truncated,
-          writeTags: this.resolvedMemoryTags!.writeTags,
-          security,
-          onError: hooks?.onMemoryError,
-        });
-
-        if (!result.ok) {
-          try {
-            hooks?.onMemoryExtracted?.({
-              userId: this.userId,
-              sessionId: this.sessionId,
-              mode: extractor.mode,
-              skipped: false,
-              reason: result.reason,
-            });
-          } catch {}
-          return;
-        }
-
-        if (result.skipped) {
-          try {
-            hooks?.onMemoryExtracted?.({
-              userId: this.userId,
-              sessionId: this.sessionId,
-              mode: extractor.mode,
-              skipped: true,
-              reason: result.reason,
-            });
-          } catch {}
-          return;
-        }
-
-        try {
-          hooks?.onMemoryExtracted?.({
-            userId: this.userId,
-            sessionId: this.sessionId,
-            mode: extractor.mode,
-            candidate: result.candidate,
-            skipped: false,
-          });
-        } catch {}
-
-        await manager.ingest(result.candidate, {
-          allowSharedWrite: security.allowSharedWrite,
-          enableConflictResolution:
-            this.sessionMemoryOptions?.retention?.enableConflictResolution ??
-            manager.config.retention?.enableConflictResolution,
-          maxEntriesPerTag:
-            this.sessionMemoryOptions?.retention?.maxEntriesPerTag ??
-            manager.config.retention?.maxEntriesPerTag,
-          dedupJaccardThreshold:
-            this.sessionMemoryOptions?.retention?.dedupJaccardThreshold ??
-            manager.config.retention?.dedupJaccardThreshold,
-          hooks,
-        });
-      } catch (err) {
-        try {
-          hooks?.onMemoryError?.({
-            stage: "extract",
-            error: err,
-            detail: "Post-turn memory pipeline failed",
-          });
-        } catch {}
-      }
-    })();
-
-    this.pendingMemoryOps.add(task);
-    task.finally(() => {
-      this.pendingMemoryOps.delete(task);
+    return runPostTurnMemoryExtraction({
+      userId: this.userId,
+      sessionId: this.sessionId,
+      memoryManager: this.memoryManager,
+      sessionMemoryOptions: this.sessionMemoryOptions,
+      resolvedMemoryTags: this.resolvedMemoryTags,
+      pendingMemoryOps: this.pendingMemoryOps,
+      ...params,
     });
-
-    // Inline mode parses locally + writes to local SQLite (<0.5ms) so subsequent turns never race.
-    // Async mode runs out-of-band without blocking the reply.
-    if (extractor.mode === "inline") {
-      await task;
-    }
   }
 
   /**
    * Builds the provider request messages and system prompt for a single turn.
    * Shared by both `chat()` and `chatStream()` to avoid drift.
    */
-  private async buildTurnRequest(
+  private buildTurnRequest(
     sessionData: SessionData,
     userMessage: Message,
     options?: SessionChatOptions
-  ): Promise<{
-    requestMessages: ChatMessage[];
-    systemPrompt?: string;
-    compacted: boolean;
-    customOptions?: Record<string, unknown>;
-  }> {
-    let requestMessages: ChatMessage[];
-    let systemPrompt = sessionData.systemContext;
-    let compacted = false;
-    let customOptions = options?.customOptions;
-
-    if (this.knowledgeManager) {
-      const { systemPrompt: dynamicSystem } = await this.knowledgeManager.buildSystemContext(
-        extractTextFromContent(userMessage.content),
-        {
-          history: sessionData.messages,
-          summary: sessionData.summary,
-        }
-      );
-      systemPrompt = dynamicSystem;
-    }
-
-    if (this.contextBuilder) {
-      const context = await this.contextBuilder.buildContext(sessionData, this.provider);
-      requestMessages = context.messages;
-      if (this.knowledgeManager) {
-        if (sessionData.summary) {
-          const summaryBlock = `[Previous Conversation Summary]\n${sessionData.summary}`;
-          systemPrompt = systemPrompt ? `${systemPrompt}\n\n${summaryBlock}` : summaryBlock;
-        }
-      } else if (context.system !== undefined) {
-        systemPrompt = context.system;
-      }
-      compacted = context.compacted;
-      if (compacted) {
-        safeInvokeHook(this.hooks?.onCompact, {
-          userId: this.userId,
-          sessionId: this.sessionId,
-          compactedMessages: sessionData.compactedMessageCount ?? 0,
-          totalMessages: sessionData.messages.length,
-          summaryLength: sessionData.summary?.length ?? 0,
-        });
-      }
-    } else {
-      requestMessages = sessionData.messages.map((m) => toChatMessage(m));
-      if (this.knowledgeManager && sessionData.summary) {
-        const summaryBlock = `[Previous Conversation Summary]\n${sessionData.summary}`;
-        systemPrompt = systemPrompt ? `${systemPrompt}\n\n${summaryBlock}` : summaryBlock;
-      }
-    }
-
-    // Persistent memory retrieval + KV-cache-friendly injection
-    if (this.memoryManager && this.resolvedMemoryTags) {
-      const manager = this.memoryManager;
-      const extractor = manager.getExtractor(this.sessionMemoryOptions?.extractMode);
-      const hooks = this.getEffectiveMemoryHooks();
-      const injectionPosition =
-        this.sessionMemoryOptions?.injectionPosition ??
-        manager.config.injectionPosition ??
-        DEFAULT_MEMORY_DEFAULTS.injectionPosition;
-
-      // 1. Append static extraction instruction to system tail (byte-identical across turns!)
-      if (extractor.mode === "inline") {
-        const instruction = extractor.buildInstruction({
-          boundaryTags: this.getEffectiveBoundaryTags(),
-          customExtractRules:
-            this.sessionMemoryOptions?.customExtractRules ?? manager.config.customExtractRules,
-          extractPrompt: this.sessionMemoryOptions?.extractPrompt ?? manager.config.extractPrompt,
-        });
-        if (instruction) {
-          systemPrompt = systemPrompt ? `${systemPrompt}\n\n${instruction}` : instruction;
-        }
-        // Prevent ResponseCache from serving/storing responses containing inline memory blocks
-        customOptions = { ...customOptions, noCache: true };
-      }
-
-      // 2. Retrieve bounded relevant memories across readTags
-      const retrievalOpts: MemoryRetrievalOptions = {
-        ...manager.config.retrieval,
-        ...this.sessionMemoryOptions?.retrieval,
-      };
-      const retrieved = await manager.retriever.retrieve({
-        query: extractTextFromContent(userMessage.content),
-        readTags: this.resolvedMemoryTags.readTags,
-        previousUserText: this.getPreviousUserText(sessionData.messages, userMessage.id),
-        userId: this.userId,
-        sessionId: this.sessionId,
-        options: retrievalOpts,
-        hooks,
-      });
-
-      // 3. Inject dynamic memories according to configured position
-      if (retrieved.formattedContext) {
-        if (injectionPosition === "ephemeral-context") {
-          const maxTokens = (this.contextBuilder as any)?.maxContextTokens as number | undefined;
-          requestMessages = this.injectEphemeralMemoryIntoMessages(
-            requestMessages,
-            retrieved.formattedContext,
-            maxTokens,
-            systemPrompt
-          );
-        } else {
-          systemPrompt = systemPrompt
-            ? `${systemPrompt}\n\n${retrieved.formattedContext}`
-            : retrieved.formattedContext;
-        }
-      }
-    }
-
-    return { requestMessages, systemPrompt, compacted, customOptions };
+  ) {
+    return buildTurnRequest({
+      userId: this.userId,
+      sessionId: this.sessionId,
+      sessionData,
+      userMessage,
+      provider: this.provider,
+      knowledgeManager: this.knowledgeManager,
+      contextBuilder: this.contextBuilder,
+      memoryManager: this.memoryManager,
+      sessionMemoryOptions: this.sessionMemoryOptions,
+      resolvedMemoryTags: this.resolvedMemoryTags,
+      hooks: this.hooks,
+      options,
+    });
   }
 
   /**
@@ -792,8 +552,20 @@ export class Session {
           }
         }
       } catch (err) {
-        // Rollback uncommitted messages from this turn if provider call fails
-        sessionData.messages.length = initialMessageCount;
+        const shouldPersistTools =
+          toolRounds > 0 && (options?.persistToolsOnError ?? this.defaultPersistToolsOnError);
+        if (shouldPersistTools) {
+          sessionData.updatedAt = Date.now();
+          await this.persistSession(sessionData).catch((persistErr) => {
+            this.logger?.warn?.("Failed to persist partial tool-calling turn after error", {
+              sessionId: this.sessionId,
+              error: persistErr instanceof Error ? persistErr.message : String(persistErr),
+            });
+          });
+        } else {
+          // Rollback uncommitted messages from this turn if provider call fails before any tool ran
+          sessionData.messages.length = initialMessageCount;
+        }
         safeInvokeHook(this.hooks?.onRequestError, {
           userId: this.userId,
           sessionId: this.sessionId,
@@ -836,7 +608,7 @@ export class Session {
         };
       }
 
-      await this.storage.saveSession(sessionData);
+      await this.persistSession(sessionData);
 
       if (this.memoryManager && this.resolvedMemoryTags) {
         await this.runPostTurnMemoryExtraction({
@@ -1006,7 +778,7 @@ export class Session {
                 };
               }
 
-              await this.storage.saveSession(sessionData);
+              await this.persistSession(sessionData);
 
               const cached = Boolean(
                 response.cached ?? (response.raw as Record<string, unknown> | undefined)?.cached
@@ -1136,6 +908,7 @@ export class Session {
         throw err;
       }
 
+      // eslint-disable-next-line @typescript-eslint/no-this-alias
       const self = this;
       const useInlineFilter =
         Boolean(this.memoryManager && this.resolvedMemoryTags) &&
@@ -1232,7 +1005,7 @@ export class Session {
               };
             }
 
-            await self.storage.saveSession(sessionData);
+            await self.persistSession(sessionData);
           });
 
           completed = true;
@@ -1290,7 +1063,7 @@ export class Session {
               };
               sessionData.messages.push(partialAssistant);
               sessionData.updatedAt = Date.now();
-              await self.storage.saveSession(sessionData).catch(() => {});
+              await self.persistSession(sessionData).catch(() => {});
             }
           });
           safeInvokeHook(self.hooks?.onRequestError, {
@@ -1327,7 +1100,7 @@ export class Session {
                 };
                 sessionData.messages.push(partialAssistant);
                 sessionData.updatedAt = Date.now();
-                await self.storage.saveSession(sessionData).catch(() => {});
+                await self.persistSession(sessionData).catch(() => {});
               }
             });
           }
@@ -1470,23 +1243,27 @@ export class Session {
    * Update metadata for this session.
    */
   async updateMetadata(metadata: Record<string, unknown>): Promise<void> {
-    const data = await this.ensureLoaded();
-    data.metadata = { ...data.metadata, ...metadata };
-    data.updatedAt = Date.now();
-    await this.storage.saveSession(data);
+    return this.acquireLock(async () => {
+      const data = await this.ensureLoaded();
+      data.metadata = { ...data.metadata, ...metadata };
+      data.updatedAt = Date.now();
+      await this.persistSession(data);
+    });
   }
 
   /**
    * Clear conversation history while retaining session identity and systemContext.
    */
   async clearHistory(): Promise<void> {
-    const data = await this.ensureLoaded();
-    data.messages = [];
-    data.summary = undefined;
-    data.compactedMessageCount = undefined;
-    data.lastCompactedMessageId = undefined;
-    data.updatedAt = Date.now();
-    await this.storage.saveSession(data);
+    return this.acquireLock(async () => {
+      const data = await this.ensureLoaded();
+      data.messages = [];
+      data.summary = undefined;
+      data.compactedMessageCount = undefined;
+      data.lastCompactedMessageId = undefined;
+      data.updatedAt = Date.now();
+      await this.persistSession(data);
+    });
   }
 
   /**
@@ -1496,6 +1273,8 @@ export class Session {
     const deleted = await this.storage.deleteSession(this.userId, this.sessionId);
     this.unpinTarget();
     this.data = undefined;
+    this.loadedVersion = undefined;
+    clearCommittedSessionVersion(this.storage, this.userId, this.sessionId);
     return deleted;
   }
 
@@ -1512,6 +1291,7 @@ export class Session {
    */
   async reload(): Promise<SessionData> {
     this.data = undefined;
+    this.loadedVersion = undefined;
     return this.ensureLoaded();
   }
 
@@ -1611,7 +1391,7 @@ export class Session {
       }
 
       data.updatedAt = Date.now();
-      await this.storage.saveSession(data);
+      await this.persistSession(data);
 
       return {
         userMessage: rolled.userMessage,

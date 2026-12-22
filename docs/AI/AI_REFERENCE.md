@@ -61,7 +61,7 @@ interface AIClientOptions {
 
 Methods:
 - `session(options: SessionOptions): Session`
-- `loadSession(userId, sessionId, options?: Pick<SessionOptions, "reasoning" | "system" | "pinSession" | "tools" | "maxToolRounds" | "hooks" | "logger">): Promise<Session | null>`
+- `loadSession(userId, sessionId, options?: Pick<SessionOptions, "reasoning" | "system" | "pinSession" | "tools" | "maxToolRounds" | "optimisticLocking" | "persistToolsOnError" | "hooks" | "logger">): Promise<Session | null>`
 - `listSessions(userId, options?: ListSessionsOptions): Promise<SessionData[]>`
 - `deleteSession(userId, sessionId): Promise<boolean>` (also unpins session in `LoadBalancedProvider`)
 - `get memory(): MemoryManager` (lazy init; shares `SQLiteStorage` DB when available)
@@ -89,6 +89,8 @@ interface SessionOptions {
   memory?: boolean | string[] | SessionMemoryOptions;
   tools?: ToolSpec[];                      // ToolDefinition & { execute?: ToolHandler }
   maxToolRounds?: number;                  // default: 5 (applies to chat() only)
+  optimisticLocking?: boolean;             // default: true (uses compareAndSwapSession when supported)
+  persistToolsOnError?: boolean;           // default: true (keeps executed tool history if later round fails)
   hooks?: AIClientHooks;
   logger?: Logger;
 }
@@ -101,6 +103,7 @@ interface SessionChatOptions {
   tools?: ToolSpec[];                      // overrides session default tools
   toolChoice?: ToolChoice;                 // "auto" | "none" | "required" | { name: string }
   maxToolRounds?: number;                  // overrides session default (5)
+  persistToolsOnError?: boolean;           // per-turn override
   customOptions?: Record<string, unknown>;
 }
 
@@ -124,7 +127,7 @@ Return types:
   - Wraps `chatStream()` with `SessionStream`.
 
 Other methods:
-- Static: `Session.registerKnowledgeFactory(factory: (config: KnowledgeConfig, storage: IStorage) => KnowledgeManager): void`
+- Static: `Session.registerKnowledgeFactory(factory: (config: KnowledgeConfig, storage: IStorage) => KnowledgeManager): void`, `Session.clearCachedVersion(storage, userId, sessionId): void`
 - Memory: `remember(input)`, `recall(query, options?)`, `flushMemory()`, `getMemoryManager()`
 - Knowledge: `syncKnowledge()`, `getKnowledgeManager()`
 - State: `getHistory()`, `getSummary()`, `getMetadata()`, `updateMetadata(metadata)`, `clearHistory()`, `delete()`, `getData()`, `reload()`, `getMessageCount()`
@@ -278,6 +281,9 @@ Custom persistence: implement `IMemoryStorage` (`src/storage/memory-storage-inte
 - `deleteSession(userId: string, sessionId: string): Promise<boolean>`
 - `listSessions(userId: string, options?: ListSessionsOptions): Promise<SessionData[]>`
   - `ListSessionsOptions`: `{ limit?, offset?, search?, sortBy?: "updatedAt" | "createdAt", sortOrder?: "asc" | "desc" }`
+- `compareAndSwapSession?(session: SessionData, expectedVersion?: number): Promise<void>` (optional atomic CAS; throws `ConflictError` on mismatch; implemented on all built-in adapters)
+
+`SessionData.version?: number` tracks the monotonic optimistic-locking counter. Same-process dual `Session` instances sharing an `IStorage` also serialize through a WeakMap keyed mutex and auto-refresh on version bumps.
 
 ### 7.2 Built-in Storage Adapters
 
@@ -286,7 +292,7 @@ Custom persistence: implement `IMemoryStorage` (`src/storage/memory-storage-inte
 | `SQLiteStorage` | `{ dbPath?: string }` (default `"./data/ai-session.db"`, or `":memory:"`) | Node >= 22.5, WAL, FTS5; tables: `ai_sessions`, `ai_knowledge_files`, `ai_knowledge_chunks`, `ai_knowledge_fts`, `ai_schema_migrations` |
 | `MemoryStorage` | none | In-memory Map |
 | `CachedStorage` | `(underlying: IStorage, { ttlMs?: 600000, maxSessions?: 500 })` | L1 LRU with write-through ordering; proxies extra methods (e.g. knowledge methods) |
-| `RedisStorage` | `(client: RedisLikeClient, { prefix?: "ai-session", ttlSeconds?: 0, flavor?: "auto" \| "ioredis" \| "node-redis" })` | Uses per-user Set index (no `KEYS` scan) |
+| `RedisStorage` | `(client: RedisLikeClient, { prefix?: "ai-session", ttlSeconds?: 0, flavor?: "auto" \| "ioredis" \| "node-redis" })` | Uses per-user Set index (no `KEYS` scan), batched `MGET` (500/batch), and optional Lua `EVAL` atomic CAS |
 | `D1Storage` | `(db: D1LikeDatabase, { tableName?: "ai_sessions" })` | Call `await d1Storage.init()` before use |
 | `PostgresStorage` | `(pool: PgLikePool, { tableName?: "ai_sessions" })` | `JSONB` + parameterized queries; call `await pgStorage.init()` before use |
 
@@ -298,7 +304,7 @@ Custom persistence: implement `IMemoryStorage` (`src/storage/memory-storage-inte
 - `autoCompact`: `true`
 - `tokenEstimator`: `defaultTokenEstimator`
 - `compactPrompt`: optional custom summary template
-- Incremental cursor fields on `SessionData`: `compactedMessageCount`, `lastCompactedMessageId`. Never splits `assistant(toolCalls)` / `role: "tool"` pairs.
+- Incremental cursor fields on `SessionData`: `compactedMessageCount`, `lastCompactedMessageId`. Never splits `assistant(toolCalls)` / `role: "tool"` pairs during **both** compaction cursor selection and backwards token-budget truncation (also strips leading corrupted orphan `role: "tool"` messages).
 
 ### 7.4 `ResponseCache` / `CachedProvider`
 - Pure-JS SHA-256 request hashing (safe on Edge without `node:crypto`).
@@ -309,7 +315,9 @@ Custom persistence: implement `IMemoryStorage` (`src/storage/memory-storage-inte
 
 ## 8. Observability & Errors
 
-### 8.1 `AIClientHooks` (All fail-open)
+- Entrypoints: `ai-session` and `ai-session/core` both export `createOTelHooks` + duck-typed `OTelTracerLike`, `OTelSpanLike`, `OTelMeterLike`, `OTelCounterLike`, `OTelHistogramLike`, `CreateOTelHooksOptions` (zero runtime dependency on `@opentelemetry/api`).
+
+`AIClientHooks` (All fail-open):
 `onRequestStart`, `onRequestEnd`, `onRequestError`, `onRetry`, `onFailover`, `onCacheHit`, `onCompact`, `onToolCall`.
 
 `Logger`: `{ debug?, info?, warn?, error? }` (compatible with `console`, `pino`, `winston`).
@@ -321,6 +329,7 @@ Custom persistence: implement `IMemoryStorage` (`src/storage/memory-storage-inte
 Error
  └── AISessionError
       ├── StorageError
+      │    └── ConflictError       (.userId, .sessionId, .expectedVersion?, .actualVersion?)
       ├── SessionNotFoundError   (.userId, .sessionId)
       ├── InvalidRequestError
       ├── CompactError
@@ -333,7 +342,8 @@ Error
 
 ## 9. SQLite Tables Reference
 
-- Session & knowledge (`SQLiteStorage`): `ai_sessions`, `ai_knowledge_files`, `ai_knowledge_chunks`, `ai_knowledge_fts` (FTS5), `ai_schema_migrations`.
+- Session & knowledge (`SQLiteStorage`, schema v2): `ai_sessions` (lightweight envelope), `ai_session_messages` (append-only normalized message rows; legacy pre-v2 embedded JSON transparently migrated on save), `ai_knowledge_files`, `ai_knowledge_chunks`, `ai_knowledge_fts` (FTS5), `ai_schema_migrations`.
+  - Extra `SQLiteStorage` helpers: `appendMessages(userId, sessionId, messages)`, `getMessageRowCount(userId, sessionId)`.
 - Persistent memory (`SQLiteMemoryStorage`): `ai_memories`, `ai_memory_tags`, `ai_memory_keywords`, `ai_memory_events`, `ai_memories_fts` (FTS5), `ai_schema_migrations`.
 
 ---

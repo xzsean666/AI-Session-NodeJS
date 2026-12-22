@@ -273,7 +273,7 @@ describe("Reasoning / Thinking Mode Control", () => {
     // Gemini streaming suppresses thought parts when reasoning: false, and omits thinkingConfig for bare reasoning: true
     const gemSse =
       'data: {"candidates":[{"content":{"parts":[{"text":"hidden","thought":true},{"text":"gem"}]}}]}\n\n';
-    let gemPayloads: any[] = [];
+    const gemPayloads: any[] = [];
     const gem = new GeminiProvider({
       protocol: "gemini",
       baseUrl: "https://generativelanguage.googleapis.com",

@@ -55,4 +55,11 @@ export interface IStorage {
    * List sessions belonging to a specific userId with optional filtering and pagination.
    */
   listSessions(userId: string, options?: ListSessionsOptions): Promise<SessionData[]>;
+
+  /**
+   * Optional atomic compare-and-swap save for optimistic concurrency control.
+   * Writes `session` only if the currently persisted version equals `expectedVersion ?? 0`.
+   * Throws `ConflictError` if another writer has updated the session concurrently.
+   */
+  compareAndSwapSession?(session: SessionData, expectedVersion?: number): Promise<void>;
 }

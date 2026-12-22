@@ -147,7 +147,7 @@ session.chat(input)
   - 基于 Node.js 原生 `node:sqlite`（`DatabaseSync`），零外部依赖。
   - 默认存储于 `./data/ai-session.db`。
   - 开启 WAL 并发模式与忙超时（`PRAGMA busy_timeout = 5000`）。
-  - 管理 `ai_sessions`、`ai_knowledge_files`、`ai_knowledge_chunks`、`ai_knowledge_fts` 与 `ai_schema_migrations` 五张表（以 `ai_schema_migrations` 作为 schema 版本唯一事实来源）。
+  - 管理 `ai_sessions`（轻量会话信封）、`ai_session_messages`（追加式行级消息表，支持 O(delta) 增量追加与旧 JSON 透明迁移）、`ai_knowledge_files`、`ai_knowledge_chunks`、`ai_knowledge_fts` 与 `ai_schema_migrations` 六张表（以 `ai_schema_migrations` 作为 schema 版本唯一事实来源，当前 `session_storage` v2）。
 - **可替换性**：保留 `MemoryStorage` 用于纯内存单元测试，亦支持用户通过 `IStorage` 接口接入 Redis、PostgreSQL 等外部数据库。
 
 ## 8. Provider 架构与弹性重试
@@ -170,7 +170,7 @@ History 记录完整事实，Context 是发给模型的临时视图。在多轮�
 - 响应缓存：`ResponseCache`, `CachedProvider`
 - 知识库：`KnowledgeManager`, `chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`
 - 提供商与负载均衡：`OpenAICompatibleProvider`, `AnthropicProvider`, `GeminiProvider`, `LoadBalancedProvider`, `normalizeEndpointTargets`
-- 错误类型：`AISessionError`, `StorageError`, `SessionNotFoundError`, `ProviderError`, `RateLimitError`, `AuthenticationError`, `InvalidRequestError`, `CompactError`
+- 错误类型：`AISessionError`, `StorageError`, `ConflictError`, `SessionNotFoundError`, `ProviderError`, `RateLimitError`, `AuthenticationError`, `InvalidRequestError`, `CompactError`
 
 运行时无关纯核心入口 `ai-session/core`（`src/core.ts`）零 Node 内置依赖，直接导出 `Session`、`SessionStream`、`MemoryStorage`、`CachedStorage`、`RedisStorage`、`D1Storage`、`PostgresStorage`、`LoadBalancedProvider`、`ContextManager`、`ResponseCache` 等模块。完整清单见 [AI_REFERENCE.md](AI_REFERENCE.md)。
 

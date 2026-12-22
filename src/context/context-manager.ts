@@ -195,7 +195,11 @@ export class ContextManager implements SessionContextBuilder {
           olderMessages,
           session.summary,
           provider,
-          this.compactPrompt
+          this.compactPrompt,
+          {
+            sessionId: session.sessionId,
+            userId: session.userId,
+          }
         );
 
         session.summary = newSummary;
@@ -224,15 +228,28 @@ export class ContextManager implements SessionContextBuilder {
     let availableTokenBudget = this.maxContextTokens - systemTokens;
 
     // Fill candidate messages from newest backwards
+    let startIdx = candidateMessages.length;
     for (let i = candidateMessages.length - 1; i >= 0; i--) {
       const msg = candidateMessages[i];
       const msgTokens = this.getMessageTokens(msg);
       if (availableTokenBudget - msgTokens >= 0 || projectedMessages.length === 0) {
         projectedMessages.unshift(toChatMessage(msg));
         availableTokenBudget -= msgTokens;
+        startIdx = i;
       } else {
         break;
       }
+    }
+
+    // Never leave leading orphaned `role: "tool"` messages after budget truncation;
+    // pull back to the owning `assistant(toolCalls)` message when present in candidateMessages.
+    while (projectedMessages.length > 0 && projectedMessages[0].role === "tool" && startIdx > 0) {
+      startIdx--;
+      projectedMessages.unshift(toChatMessage(candidateMessages[startIdx]));
+    }
+    // If candidateMessages itself began with an orphaned `role: "tool"`, drop it so providers won't reject with 400.
+    while (projectedMessages.length > 0 && projectedMessages[0].role === "tool") {
+      projectedMessages.shift();
     }
 
     return {

@@ -272,6 +272,8 @@ export class AIClient {
       memoryManager: manager,
       tools: options.tools,
       maxToolRounds: options.maxToolRounds,
+      optimisticLocking: options.optimisticLocking,
+      persistToolsOnError: options.persistToolsOnError,
       hooks: composeHooks(this.hooks, options.hooks),
       logger: options.logger ?? this.logger,
       storage: this.storage,
@@ -351,7 +353,7 @@ export class AIClient {
     sessionId: string,
     options?: Pick<
       SessionOptions,
-      "reasoning" | "system" | "pinSession" | "tools" | "maxToolRounds" | "hooks" | "logger"
+      "reasoning" | "system" | "pinSession" | "tools" | "maxToolRounds" | "optimisticLocking" | "persistToolsOnError" | "hooks" | "logger"
     >
   ): Promise<Session | null> {
     const existing = await this.storage.loadSession(userId, sessionId);
@@ -381,6 +383,8 @@ export class AIClient {
       memory: restoredMemory,
       tools: options?.tools,
       maxToolRounds: options?.maxToolRounds,
+      optimisticLocking: options?.optimisticLocking,
+      persistToolsOnError: options?.persistToolsOnError,
       hooks: options?.hooks,
       logger: options?.logger,
     });
@@ -428,6 +432,7 @@ export class AIClient {
    */
   async deleteSession(userId: string, sessionId: string): Promise<boolean> {
     const deleted = await this.storage.deleteSession(userId, sessionId);
+    Session.clearCachedVersion(this.storage, userId, sessionId);
     let cur: any = this.provider;
     while (cur) {
       if (cur instanceof LoadBalancedProvider) {

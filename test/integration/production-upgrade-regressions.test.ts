@@ -210,7 +210,7 @@ describe("Production Upgrade Regressions", () => {
 
       expect(rows).toEqual([
         { component: "persistent_memory", version: 2 },
-        { component: "session_storage", version: 1 },
+        { component: "session_storage", version: 2 },
       ]);
 
       // Punctuation-only query does not dump all chunks unless fallbackOnNoMatch is true

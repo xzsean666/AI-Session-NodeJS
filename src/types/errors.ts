@@ -13,6 +13,35 @@ export class StorageError extends AISessionError {
   }
 }
 
+export class ConflictError extends StorageError {
+  public readonly userId: string;
+  public readonly sessionId: string;
+  public readonly expectedVersion?: number;
+  public readonly actualVersion?: number;
+
+  constructor(
+    userId: string,
+    sessionId: string,
+    options?: {
+      expectedVersion?: number;
+      actualVersion?: number;
+      cause?: unknown;
+    }
+  ) {
+    const exp = options?.expectedVersion ?? 0;
+    const act = options?.actualVersion;
+    const detail = act !== undefined ? ` (expected v${exp}, found v${act})` : ` (expected v${exp})`;
+    super(`Concurrent modification conflict for session "${sessionId}" of user "${userId}"${detail}`, {
+      cause: options?.cause,
+    });
+    this.name = "ConflictError";
+    this.userId = userId;
+    this.sessionId = sessionId;
+    this.expectedVersion = options?.expectedVersion;
+    this.actualVersion = options?.actualVersion;
+  }
+}
+
 export class SessionNotFoundError extends AISessionError {
   public readonly userId: string;
   public readonly sessionId: string;

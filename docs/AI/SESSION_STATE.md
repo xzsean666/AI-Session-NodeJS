@@ -14,6 +14,20 @@ DONE
 
 ## Completed
 
+### 生产加固与 AI 友好化优化（2026-12-22）
+- 新增 AI 友好文档体系：`docs/AI/SKILL.md`、`docs/AI/AI_REFERENCE.md`、`AGENTS.md`、`llms.txt`，并在 `docs/AI_AGENT_PROMPT.md` / `AGENTS.md` 固化文档同步规则；修复 `docs/cloudflare-workers.md`、`docs/AI/ARCHITECTURE.md`、`docs/AI/GOAL.md` 中的过期字段与状态。
+- 新增 `ConflictError`（继承 `StorageError`）、`SessionData.version` 与可选 `IStorage.compareAndSwapSession(session, expectedVersion?)`，并在 `MemoryStorage`、`SQLiteStorage`、`D1Storage`、`PostgresStorage`、`RedisStorage`（支持 Lua `EVAL` 原子脚本及降级）与 `CachedStorage`（冲突时自动淘汰 L1 缓存）全量实现。
+- 将 `Session` 的实例级 `opLock` 升级为 `WeakMap<IStorage, Map<string, Promise<void>>>` 键控互斥锁与已提交版本追踪，解决同进程多 `Session` 实例并发竞争与跨进程静默覆盖问题。
+- 新增 `SessionOptions.optimisticLocking`（默认 `true`）与 `SessionOptions.persistToolsOnError`（默认 `true`，避免多轮工具调用后续轮次失败时抹掉已执行的副作用工具历史）。
+- 修复 `ContextManager.buildContext()` 反向 Token 预算裁剪未保护工具调用配对边界的问题（自动回拉所属 `assistant(toolCalls)`，并剔除历史头部已损坏的孤立 `role: "tool"`）。
+- `RedisStorage.listSessions()` 的 `mGet` / `mget` 改为按 500 条分批执行，避免大集合参数上限或 V8 调用栈溢出。
+- 新增回归测试 [test/integration/production-hardening.test.ts](../../test/integration/production-hardening.test.ts)（14 项用例）与文档一致性守卫 [test/docs-consistency.test.ts](../../test/docs-consistency.test.ts)。
+- 摘要压缩 `summarizeConversation()` 新增可选 `SummarizeConversationOptions`（默认 `reasoning: false`，`ContextManager` 自动透传 `sessionId`/`userId`）；`AIClient.deleteSession()` 同步调用 `Session.clearCachedVersion()` 清理进程内版本缓存。
+- 拆分 `src/session/session.ts`（1818 → 1477 行），抽离 `session-locks.ts`、`session-memory.ts`、`session-turn.ts`（公共 API 零变更）。
+- `SQLiteStorage` 升级至 `session_storage` schema v2：新增追加式行级消息表 `ai_session_messages`（`ai_sessions.data` 仅存轻量信封，`saveSession`/`compareAndSwapSession`/`updateSession` 走事务内 O(delta) 增量同步，支持 `appendMessages()`、`getMessageRowCount()`、消息行搜索与旧版内嵌 JSON 透明回退迁移）。
+- 新增零运行时依赖 OpenTelemetry 桥接 [src/telemetry/otel.ts](../../src/telemetry/otel.ts)（导出 `createOTelHooks` 与 `OTel*Like` 类型，同时支持 `ai-session` 与 `ai-session/core`）。
+- 接入 ESLint 10（`eslint.config.mjs`）与 Prettier 3（`.prettierrc.json`）开发工具链，新增 `lint` / `format` / `format:check` 脚本；新增测试 [test/integration/otel-and-message-rows.test.ts](../../test/integration/otel-and-message-rows.test.ts)。
+
 ### 已上线基线（TASK-001 ~ TASK-014）
 - 多协议 Provider 适配器（OpenAI Compatible / Anthropic / Gemini）、负载均衡与 Session Pinning（ADR-011）
 - 默认 `node:sqlite` 原生持久化（`./data/ai-session.db`）、`MemoryStorage`、`CachedStorage`、`ResponseCache`
@@ -34,7 +48,9 @@ DONE
 
 - `pnpm run typecheck`: PASS（0 errors）
 - `pnpm run build`: PASS（ESM / CJS / `.d.ts` / `.d.mts` 完整构建）
-- `pnpm test`: **31 / 31 test files passed, 188 / 188 tests passed**
+- `pnpm run lint`: PASS（0 errors，29 unused-var warnings）
+- `pnpm test`: **40 / 40 active test files passed (1 skipped), 270 passed / 10 skipped**
+- `ai-session/core` bundle check: zero `node:` imports (`dist/core.mjs`, `dist/core.js`)
 - 2,000 条记忆检索基准：`P50 = 1.51ms`, `P95 = 7.17ms`, `Max = 9.95ms`（< 10ms 目标达成）
 - 流式零泄露 Fuzz：1,200 / 1,200 用例 0 泄露、100% 正文无损
 - 运行时依赖：零新增（Zero Runtime Dependencies）

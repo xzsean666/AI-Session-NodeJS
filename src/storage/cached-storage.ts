@@ -1,6 +1,6 @@
 import type { IStorage, ListSessionsOptions } from "./storage.js";
 import type { SessionData } from "../types/session.js";
-import { InvalidRequestError } from "../types/errors.js";
+import { ConflictError, InvalidRequestError } from "../types/errors.js";
 
 export interface StorageCacheOptions {
   /**
@@ -110,6 +110,32 @@ export class CachedStorage implements IStorage {
     await this.underlying.saveSession(session);
 
     const key = this.getCacheKey(session.userId, session.sessionId);
+    this.setCacheEntry(key, session);
+  }
+
+  /**
+   * Delegates atomic compare-and-swap to the underlying storage when supported,
+   * invalidating the L1 entry on `ConflictError` so subsequent reads refresh cleanly.
+   */
+  async compareAndSwapSession(session: SessionData, expectedVersion?: number): Promise<void> {
+    if (!session || !session.userId || !session.sessionId) {
+      throw new InvalidRequestError("Session must contain valid userId and sessionId");
+    }
+
+    const key = this.getCacheKey(session.userId, session.sessionId);
+    if (typeof this.underlying.compareAndSwapSession === "function") {
+      try {
+        await this.underlying.compareAndSwapSession(session, expectedVersion);
+      } catch (err) {
+        if (err instanceof ConflictError) {
+          this.memoryCache.delete(key);
+        }
+        throw err;
+      }
+    } else {
+      await this.underlying.saveSession(session);
+    }
+
     this.setCacheEntry(key, session);
   }
 

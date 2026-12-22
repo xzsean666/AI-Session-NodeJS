@@ -1,6 +1,30 @@
 import type { IStorage, ListSessionsOptions } from "./storage.js";
 import type { SessionData } from "../types/session.js";
-import { InvalidRequestError, SessionNotFoundError } from "../types/errors.js";
+import { ConflictError, InvalidRequestError, SessionNotFoundError } from "../types/errors.js";
+
+const CAS_LUA_SCRIPT = `
+local cur = redis.call('GET', KEYS[1])
+local curVer = 0
+if cur then
+  local ok, parsed = pcall(cjson.decode, cur)
+  if ok and parsed and parsed.version then
+    curVer = tonumber(parsed.version) or 0
+  end
+end
+if curVer ~= tonumber(ARGV[1]) then
+  return {0, curVer}
+end
+local ttl = tonumber(ARGV[3])
+if ttl > 0 then
+  redis.call('SET', KEYS[1], ARGV[2], 'EX', ttl)
+else
+  redis.call('SET', KEYS[1], ARGV[2])
+end
+redis.call('SADD', KEYS[2], ARGV[4])
+return {1, curVer}
+`;
+
+const MGET_BATCH_SIZE = 500;
 
 /**
  * Minimal duck-typed Redis client interface compatible with both `ioredis` and `node-redis` (v4+).
@@ -20,6 +44,8 @@ export interface RedisLikeClient {
   smembers?(key: string): Promise<string[]>;
   mGet?(keys: string[]): Promise<Array<string | null>>;
   mget?(...keys: string[]): Promise<Array<string | null>>;
+  /** Optional Lua script executor for atomic `compareAndSwapSession`. */
+  eval?(script: string, ...args: any[]): Promise<unknown>;
 }
 
 export type RedisClientFlavor = "auto" | "ioredis" | "node-redis";
@@ -124,6 +150,61 @@ export class RedisStorage implements IStorage {
     await this.addToIndex(session.userId, session.sessionId);
   }
 
+  /**
+   * Atomically save `session` only if the stored JSON `version` equals `expectedVersion ?? 0`.
+   * Uses a Lua script via `EVAL` when the Redis client exposes it; falls back to GET-then-SET otherwise.
+   */
+  async compareAndSwapSession(session: SessionData, expectedVersion?: number): Promise<void> {
+    if (!session || !session.userId || !session.sessionId) {
+      throw new InvalidRequestError("Session must contain valid userId and sessionId");
+    }
+    const key = this.sessionKey(session.userId, session.sessionId);
+    const idxKey = this.userIndexKey(session.userId);
+    const expected = expectedVersion ?? 0;
+    const payload = JSON.stringify(session);
+
+    if (typeof this.client.eval === "function") {
+      const result = this.usesNodeRedisOptions()
+        ? await this.client.eval(CAS_LUA_SCRIPT, {
+            keys: [key, idxKey],
+            arguments: [String(expected), payload, String(this.ttlSeconds), session.sessionId],
+          })
+        : await this.client.eval(
+            CAS_LUA_SCRIPT,
+            2,
+            key,
+            idxKey,
+            String(expected),
+            payload,
+            String(this.ttlSeconds),
+            session.sessionId
+          );
+
+      if (Array.isArray(result) && Number(result[0]) === 0) {
+        const actual = result[1] !== undefined ? Number(result[1]) : undefined;
+        throw new ConflictError(session.userId, session.sessionId, {
+          expectedVersion: expected,
+          actualVersion: Number.isFinite(actual) ? actual : undefined,
+        });
+      }
+      return;
+    }
+
+    const raw = await this.client.get(key);
+    if (raw) {
+      const existing = JSON.parse(raw) as SessionData;
+      const actual = existing?.version ?? 0;
+      if (actual !== expected) {
+        throw new ConflictError(session.userId, session.sessionId, {
+          expectedVersion: expected,
+          actualVersion: actual,
+        });
+      }
+    }
+    await this.setValue(key, payload);
+    await this.addToIndex(session.userId, session.sessionId);
+  }
+
   async loadSession(userId: string, sessionId: string): Promise<SessionData | null> {
     if (!userId || !sessionId) {
       return null;
@@ -170,13 +251,17 @@ export class RedisStorage implements IStorage {
     }
 
     const keys = sessionIds.map((id) => this.sessionKey(userId, id));
-    let rawValues: Array<string | null>;
-    if (typeof this.client.mGet === "function") {
-      rawValues = await this.client.mGet(keys);
-    } else if (typeof this.client.mget === "function") {
-      rawValues = await this.client.mget(...keys);
-    } else {
-      rawValues = await Promise.all(keys.map((k) => this.client.get(k)));
+    const rawValues: Array<string | null> = [];
+    // Batch MGET calls to avoid exceeding Redis command argument limits or JS call stack spread limits
+    for (let i = 0; i < keys.length; i += MGET_BATCH_SIZE) {
+      const batch = keys.slice(i, i + MGET_BATCH_SIZE);
+      if (typeof this.client.mGet === "function") {
+        rawValues.push(...(await this.client.mGet(batch)));
+      } else if (typeof this.client.mget === "function") {
+        rawValues.push(...(await this.client.mget(...batch)));
+      } else {
+        rawValues.push(...(await Promise.all(batch.map((k) => this.client.get(k)))));
+      }
     }
 
     const searchLower = options?.search?.toLowerCase();

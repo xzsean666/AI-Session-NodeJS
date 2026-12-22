@@ -185,7 +185,7 @@ export class PaymentProcessor {
   describe("Session: Concurrency Lock & Context Compaction Integration", () => {
     it("serializes concurrent chat calls using async mutex to prevent race conditions", async () => {
       const storage = new MemoryStorage();
-      let callOrder: string[] = [];
+      const callOrder: string[] = [];
 
       const mockProvider: IProvider = {
         protocol: "mock",

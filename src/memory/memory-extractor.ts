@@ -42,7 +42,7 @@ export function detectPromptInjection(text: string): boolean {
  */
 function stripNestedMarkers(text: string, boundaryTags?: MemoryBoundaryTags): string {
   const { startTag, endTag } = resolveBoundaryTags(boundaryTags);
-  let out = text
+  const out = text
     .split(startTag).join("")
     .split(endTag).join("")
     .replace(/<<<(?:END_)?AI_MEMORY(?::[^>\s]*)?>>>/g, "");

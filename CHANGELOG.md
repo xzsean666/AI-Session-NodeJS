@@ -13,6 +13,20 @@
 - `OpenAICompatibleProvider.chat()` no longer copies `reasoning_content` into `content` when `content` is empty.
 - Unified `CachedStorage.loadSession()` / `deleteSession()` empty-key behavior to return `null` / `false` (matching `MemoryStorage` and `SQLiteStorage`).
 
+### Production Hardening (Concurrency, Tool Safety & Context Integrity)
+- Added `ConflictError` (extending `StorageError`), `SessionData.version`, and optional `IStorage.compareAndSwapSession(session, expectedVersion?)` with atomic implementations across `MemoryStorage`, `SQLiteStorage` (`json_extract`), `D1Storage` (`json_extract`), `PostgresStorage` (`jsonb`), `RedisStorage` (Lua `EVAL` with fallback), and `CachedStorage` (L1 invalidation on conflict).
+- Replaced per-instance `Session.opLock` with a `WeakMap<IStorage, Map<string, Promise<void>>>` keyed mutex and committed-version tracker so multiple `Session` handles targeting the same `(userId, sessionId)` in one process serialize and refresh without lost updates.
+- Added `SessionOptions.optimisticLocking` (default `true`) and `SessionOptions.persistToolsOnError` (default `true`, preventing silent erasure of executed tool call/result messages when a later LLM round fails).
+- Fixed `ContextManager.buildContext()` backwards token-budget truncation so it never leaves leading orphaned `role: "tool"` messages (pulls owning `assistant(toolCalls)` back, or drops corrupted leading orphans).
+- Batched `RedisStorage.listSessions()` `mGet`/`mget` calls in chunks of 500 to avoid Redis arg limits and V8 call-stack spread overflows on large user session sets.
+- Updated `summarizeConversation()` / `ContextManager` to forward `sessionId`, `userId`, and default `reasoning: false` (plus optional `signal` via `SummarizeConversationOptions`).
+- Added `Session.clearCachedVersion()` and invoked it from `AIClient.deleteSession()`.
+- Added lightweight `test/docs-consistency.test.ts` guarding version sync, relative markdown links, and removed legacy aliases.
+- Modularized `src/session/session.ts` by extracting `session-locks.ts`, `session-memory.ts`, and `session-turn.ts` with zero public API changes.
+- Added normalized append-only `ai_session_messages` table to `SQLiteStorage` (schema v2) with O(delta) tail appends, `appendMessages()` / `getMessageRowCount()` helpers, message-row search in `listSessions()`, and transparent fallback/migration for legacy embedded JSON rows.
+- Added zero-dependency OpenTelemetry bridge (`createOTelHooks` + `OTel*Like` interfaces in `src/telemetry/otel.ts`, exported from both `ai-session` and `ai-session/core`).
+- Added ESLint 10 (`eslint.config.mjs`) and Prettier 3 (`.prettierrc.json`) dev tooling with `lint`, `format`, and `format:check` scripts.
+
 ### Major Features
 - **Cross-Provider Tool / Function Calling**: Unified `tools`, `toolChoice`, `toolCalls`, `role: "tool"`, and `stopReason` across OpenAI, Anthropic, and Gemini, plus bounded multi-round auto-execution loops (`maxToolRounds`) in `Session.chat()`.
 - **Structured JSON Output (`session.chatJson<T>()`)**: Tolerant JSON extraction, optional runtime `validate` callback (Zod/Valibot compatible), schema guidance, OpenAI `json_object` mode, and bounded corrective retries.

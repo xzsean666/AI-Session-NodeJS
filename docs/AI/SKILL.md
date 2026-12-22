@@ -85,13 +85,15 @@ pnpm add git+https://github.com/xzsean666/AI-Session-NodeJS.git
    - 用 `loadBalance.sessionAffinity`（不是 `loadBalance.pinSession`；但 `SessionOptions.pinSession` 和 `ProviderChatRequest.pinSession` 仍有效，用于单会话/单请求覆盖）
    - 用 `SessionOptions.system`（不是 `SessionOptions.systemContext`；`SessionData.systemContext` 仍是持久化数据结构里的字段名）
 3. **知识库必须显式传对象**：`system: { path: "./docs" }`。传字符串路径（如 `system: "./docs"`）会被当作普通系统提示词，不再做 `fs.existsSync()` 猜测。
-4. **`chatStream()` / `stream()` 不会自动执行工具循环**：只有 `session.chat()` 会在工具含 `execute` 函数时自动执行多轮（默认最多 `maxToolRounds: 5`）；流式接口仅在完成时于 `chunk.toolCalls` 输出组装好的调用列表。
+4. **`chatStream()` / `stream()` 不会自动执行工具循环**：只有 `session.chat()` 会在工具含 `execute` 函数时自动执行多轮（默认最多 `maxToolRounds: 5`）；流式接口仅在完成时于 `chunk.toolCalls` 输出组装好的调用列表。另外，当 `session.chat()` 第 1 轮已执行工具、后续轮次调用 LLM 失败时，默认 `persistToolsOnError: true` 会保留已执行工具记录以防副作用历史丢失（纯查询场景可设 `false` 回滚）。
 5. **启用持久记忆时，退出前优先 `await ai.closeAsync()`**：异步记忆提取在后台串行队列写入；同步 `ai.close()` 会取消待处理的镜像导出定时器，不会等待队列排空。单次测试/断言前可 `await session.flushMemory()` 或 `await ai.flushMemory()`。
 6. **共享记忆默认禁止写入**：`shared:*` / `org:*` / `project:*` / `team:*` 标签默认可按需读，但 `allowSharedWrite` 默认 `false`。需要写入共享记忆时必须显式设置 `allowSharedWrite: true`。
 7. **`inline` 记忆模式下不要依赖响应缓存**：SDK 会在 `inline` 记忆请求上自动强制 `noCache: true` 以避免缓存旧的隐藏提取块。
 8. **`chatJson()` 不要把 Schema 拼接到 user 消息文本里**：把 Schema 传给 `options.schema`，SDK 会将其作为临时指令注入并在失败时自动回滚，保证持久化历史干净。
 9. **在 `ai-session/core` 中使用 `KnowledgeConfig`**：`core` 不自动注册 `KnowledgeManager`（因为其依赖 `node:fs`）；如需在 `core` 使用知识库请调用 `Session.registerKnowledgeFactory(...)` 或传 `knowledgeFactory`，否则直接把检索结果拼成 `system` 字符串。
 10. **排查 `reasoning` 内容**：`OpenAICompatibleProvider.chat()` 不会在 `content` 为空时把 `reasoning_content` 拷贝进 `content`；请单独读取 `result.reasoning`。
+11. **多实例并发写冲突**：同进程多个 `Session` 实例共享同一 `storage` 时会自动通过 WeakMap 键控锁串行化并按版本刷新；跨进程/多副本并发修改同一会话时，内置存储适配器通过 `compareAndSwapSession` 抛出 `ConflictError`（并自动丢弃本地过期缓存，下次调用重新加载最新状态）。
+12. **长会话注意调大 `maxContextTokens`**：默认 `4096` 偏小，使用 128k–200k 上下文模型时建议在 `contextOptions.maxContextTokens` 中显式调大。
 
 ---
 
@@ -359,11 +361,16 @@ const coreSession = new Session({
 import {
   AIClient,
   AuthenticationError,
+  ConflictError,
+  createOTelHooks,
   RateLimitError,
   ProviderError,
   InvalidRequestError,
   StorageError,
 } from "ai-session";
+
+// 可选：零依赖接入 @opentelemetry/api（无需 SDK 内置依赖）
+// const otelHooks = createOTelHooks({ tracer: trace.getTracer("app"), meter: metrics.getMeter("app") });
 
 const ai = new AIClient({
   provider: { protocol: "openai", baseUrl: "...", apiKey: "...", model: "..." },
@@ -392,6 +399,7 @@ try {
   else if (err instanceof AuthenticationError) { /* 401/403 */ }
   else if (err instanceof InvalidRequestError) { /* 参数错误 */ }
   else if (err instanceof ProviderError) { /* 上游 HTTP / 网络错误，看 err.statusCode */ }
+  else if (err instanceof ConflictError) { /* 并发版本冲突，可重试（SDK 已自动清理本地过期缓存） */ }
   else if (err instanceof StorageError) { /* 存储异常 */ }
   throw err;
 }

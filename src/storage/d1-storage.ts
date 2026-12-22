@@ -1,6 +1,6 @@
 import type { IStorage, ListSessionsOptions } from "./storage.js";
 import type { SessionData } from "../types/session.js";
-import { InvalidRequestError, SessionNotFoundError } from "../types/errors.js";
+import { ConflictError, InvalidRequestError, SessionNotFoundError } from "../types/errors.js";
 
 /**
  * Minimal duck-typed Cloudflare D1 prepared statement interface.
@@ -107,6 +107,46 @@ export class D1Storage implements IStorage {
         session.updatedAt
       )
       .run();
+  }
+
+  /**
+   * Atomically save `session` only if the stored JSON `$.version` matches `expectedVersion ?? 0`.
+   */
+  async compareAndSwapSession(session: SessionData, expectedVersion?: number): Promise<void> {
+    if (!session || !session.userId || !session.sessionId) {
+      throw new InvalidRequestError("Session must contain valid userId and sessionId");
+    }
+    const expected = expectedVersion ?? 0;
+    const res = await this.db
+      .prepare(
+        `INSERT INTO ${this.tableName} (user_id, session_id, data, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, session_id) DO UPDATE SET
+           data = excluded.data,
+           updated_at = excluded.updated_at
+         WHERE COALESCE(json_extract(${this.tableName}.data, '$.version'), 0) = ?`
+      )
+      .bind(
+        session.userId,
+        session.sessionId,
+        JSON.stringify(session),
+        session.createdAt,
+        session.updatedAt,
+        expected
+      )
+      .run();
+    if ((res.meta?.changes ?? 0) === 0) {
+      const cur = await this.db
+        .prepare(
+          `SELECT COALESCE(json_extract(data, '$.version'), 0) AS ver FROM ${this.tableName} WHERE user_id = ? AND session_id = ?`
+        )
+        .bind(session.userId, session.sessionId)
+        .first<{ ver?: number }>();
+      throw new ConflictError(session.userId, session.sessionId, {
+        expectedVersion: expected,
+        actualVersion: typeof cur?.ver === "number" ? cur.ver : undefined,
+      });
+    }
   }
 
   async loadSession(userId: string, sessionId: string): Promise<SessionData | null> {

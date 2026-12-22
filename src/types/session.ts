@@ -58,6 +58,10 @@ export interface SessionData {
    * Persisted non-sensitive memory configuration snapshot for restoring session tags on reload.
    */
   memoryConfig?: SessionMemorySnapshot;
+  /**
+   * Monotonic version counter used for optimistic concurrency control (`compareAndSwapSession`).
+   */
+  version?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -101,6 +105,17 @@ export interface SessionOptions {
    */
   maxToolRounds?: number;
   /**
+   * Enable optimistic concurrency control when the storage adapter implements `compareAndSwapSession`.
+   * Defaults to `true`. Throws `ConflictError` if another process/worker modified this session concurrently.
+   */
+  optimisticLocking?: boolean;
+  /**
+   * When a multi-round tool-calling `chat()` turn fails after at least one tool has already executed,
+   * persist the executed tool call/result messages instead of rolling them back so side-effect history
+   * is not lost. Defaults to `true`.
+   */
+  persistToolsOnError?: boolean;
+  /**
    * Optional per-session lifecycle hooks (composed with client-level hooks).
    */
   hooks?: AIClientHooks;
@@ -130,6 +145,10 @@ export interface SessionChatOptions {
    * Maximum automatic tool execution rounds for this turn (default: session setting or 5).
    */
   maxToolRounds?: number;
+  /**
+   * Optional override for whether executed tool messages are kept if a subsequent LLM round fails.
+   */
+  persistToolsOnError?: boolean;
   customOptions?: Record<string, unknown>;
 }
 

@@ -644,7 +644,7 @@ export class SQLiteMemoryStorage implements IMemoryStorage {
 
       for (let i = 0; i < kwRows.length; i++) {
         const r = kwRows[i];
-        let arr = hitMap.get(r.memory_id);
+        const arr = hitMap.get(r.memory_id);
         if (!arr) {
           hitMap.set(r.memory_id, [r.keyword]);
         } else if (!arr.includes(r.keyword)) {

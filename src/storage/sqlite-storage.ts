@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { IStorage, ListSessionsOptions } from "./storage.js";
 import type { SessionData } from "../types/session.js";
-import { SessionNotFoundError, InvalidRequestError, StorageError } from "../types/errors.js";
+import { ConflictError, SessionNotFoundError, InvalidRequestError, StorageError } from "../types/errors.js";
 
 // Safe node:sqlite import compatible with dual ESM/CJS builds
 function getDatabaseSyncClass(): any {
@@ -155,7 +155,7 @@ export class SQLiteStorage implements IStorage {
       // ignore unsupported pragmas in restricted environments
     }
 
-    // 1. Session storage table
+    // 1. Session storage table (lightweight envelope; messages live in `ai_session_messages`)
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS ai_sessions (
         user_id TEXT NOT NULL,
@@ -166,6 +166,22 @@ export class SQLiteStorage implements IStorage {
         PRIMARY KEY (user_id, session_id)
       );
       CREATE INDEX IF NOT EXISTS idx_sessions_updated ON ai_sessions(updated_at);
+    `);
+
+    // 1b. Append-only normalized message rows table (O(delta) appends, backwards-compatible with legacy JSON)
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS ai_session_messages (
+        user_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, session_id, seq)
+      );
+      CREATE INDEX IF NOT EXISTS idx_ai_session_messages_lookup
+        ON ai_session_messages(user_id, session_id, seq ASC);
     `);
 
     // 2. Knowledge base file metadata table (for incremental change tracking)
@@ -222,10 +238,207 @@ export class SQLiteStorage implements IStorage {
     this.db
       .prepare(
         `INSERT INTO ai_schema_migrations (component, version, applied_at)
-         VALUES ('session_storage', 1, ?)
-         ON CONFLICT(component) DO NOTHING`
+         VALUES ('session_storage', 2, ?)
+         ON CONFLICT(component) DO UPDATE SET
+           version = MAX(ai_schema_migrations.version, excluded.version),
+           applied_at = excluded.applied_at`
       )
       .run(Date.now());
+  }
+
+  private runInTransaction<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT;");
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;");
+      } catch {
+        // ignore rollback error if transaction already closed
+      }
+      throw err;
+    }
+  }
+
+  private serializeEnvelope(session: SessionData): string {
+    return JSON.stringify({
+      ...session,
+      messages: [],
+    });
+  }
+
+  private hydrateSession(rawData: string): SessionData {
+    const session = JSON.parse(rawData) as SessionData;
+    const rows = this.getStatement(`
+      SELECT payload FROM ai_session_messages
+      WHERE user_id = ? AND session_id = ?
+      ORDER BY seq ASC
+    `).all(session.userId, session.sessionId) as Array<{ payload: string }>;
+
+    if (rows.length > 0) {
+      session.messages = rows.map((r) => JSON.parse(r.payload));
+    }
+    return session;
+  }
+
+  /**
+   * Synchronizes normalized `ai_session_messages` rows inside an active transaction.
+   * Performs O(delta) append-only inserts when the existing message prefix is unchanged;
+   * otherwise cleanly replaces rows (e.g. rollback, clearHistory, or legacy migration).
+   */
+  private syncSessionMessages(
+    userId: string,
+    sessionId: string,
+    messages: SessionData["messages"]
+  ): void {
+    const stats = this.getStatement(`
+      SELECT COUNT(*) AS cnt, MAX(seq) AS max_seq
+      FROM ai_session_messages
+      WHERE user_id = ? AND session_id = ?
+    `).get(userId, sessionId) as { cnt: number; max_seq: number | null };
+
+    const existingCount = Number(stats?.cnt ?? 0);
+    const maxSeq = stats?.max_seq ?? -1;
+
+    const insertStmt = this.getStatement(`
+      INSERT INTO ai_session_messages (user_id, session_id, seq, id, role, payload, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    if (messages.length === 0) {
+      if (existingCount > 0) {
+        this.getStatement(`
+          DELETE FROM ai_session_messages WHERE user_id = ? AND session_id = ?
+        `).run(userId, sessionId);
+      }
+      return;
+    }
+
+    let startSeq = 0;
+    let canAppend = false;
+
+    if (existingCount === 0) {
+      canAppend = true;
+      startSeq = 0;
+    } else if (messages.length >= existingCount && maxSeq === existingCount - 1) {
+      const lastRow = this.getStatement(`
+        SELECT id FROM ai_session_messages WHERE user_id = ? AND session_id = ? AND seq = ?
+      `).get(userId, sessionId, existingCount - 1) as { id?: string } | undefined;
+      const firstRow =
+        existingCount > 1
+          ? (this.getStatement(`
+              SELECT id FROM ai_session_messages WHERE user_id = ? AND session_id = ? AND seq = 0
+            `).get(userId, sessionId) as { id?: string } | undefined)
+          : lastRow;
+
+      const lastMsgId = messages[existingCount - 1]?.id;
+      const firstMsgId = messages[0]?.id;
+      if (
+        Boolean(lastMsgId) &&
+        Boolean(firstMsgId) &&
+        lastRow?.id === lastMsgId &&
+        firstRow?.id === firstMsgId
+      ) {
+        canAppend = true;
+        startSeq = existingCount;
+      }
+    }
+
+    if (!canAppend) {
+      this.getStatement(`
+        DELETE FROM ai_session_messages WHERE user_id = ? AND session_id = ?
+      `).run(userId, sessionId);
+      startSeq = 0;
+    }
+
+    for (let seq = startSeq; seq < messages.length; seq++) {
+      const msg = messages[seq];
+      insertStmt.run(
+        userId,
+        sessionId,
+        seq,
+        msg.id ?? "",
+        msg.role ?? "user",
+        JSON.stringify(msg),
+        typeof msg.createdAt === "number" ? msg.createdAt : Date.now()
+      );
+    }
+  }
+
+  /**
+   * Append one or more messages directly to `ai_session_messages` in O(delta) time
+   * without rewriting existing message rows.
+   */
+  async appendMessages(
+    userId: string,
+    sessionId: string,
+    messages: SessionData["messages"]
+  ): Promise<void> {
+    if (!userId || !sessionId) {
+      throw new InvalidRequestError("appendMessages requires valid userId and sessionId");
+    }
+    if (!messages || messages.length === 0) {
+      return;
+    }
+
+    try {
+      this.runInTransaction(() => {
+        const exists = this.getStatement(`
+          SELECT 1 FROM ai_sessions WHERE user_id = ? AND session_id = ?
+        `).get(userId, sessionId);
+        if (!exists) {
+          throw new SessionNotFoundError(userId, sessionId);
+        }
+
+        const stats = this.getStatement(`
+          SELECT COALESCE(MAX(seq), -1) AS max_seq
+          FROM ai_session_messages
+          WHERE user_id = ? AND session_id = ?
+        `).get(userId, sessionId) as { max_seq: number };
+
+        let seq = Number(stats?.max_seq ?? -1) + 1;
+        const insertStmt = this.getStatement(`
+          INSERT INTO ai_session_messages (user_id, session_id, seq, id, role, payload, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `);
+        let lastCreatedAt = Date.now();
+        for (const msg of messages) {
+          const ts = typeof msg.createdAt === "number" ? msg.createdAt : Date.now();
+          insertStmt.run(
+            userId,
+            sessionId,
+            seq++,
+            msg.id ?? "",
+            msg.role ?? "user",
+            JSON.stringify(msg),
+            ts
+          );
+          lastCreatedAt = ts;
+        }
+        this.getStatement(`
+          UPDATE ai_sessions SET updated_at = ? WHERE user_id = ? AND session_id = ?
+        `).run(Math.max(Date.now(), lastCreatedAt), userId, sessionId);
+      });
+    } catch (err: unknown) {
+      if (err instanceof SessionNotFoundError) {
+        throw err;
+      }
+      throw new StorageError(`Failed to append messages for session ${sessionId} in SQLite`, {
+        cause: err,
+      });
+    }
+  }
+
+  /**
+   * Returns the number of rows currently stored in `ai_session_messages` for a session.
+   */
+  getMessageRowCount(userId: string, sessionId: string): number {
+    const row = this.getStatement(`
+      SELECT COUNT(*) AS cnt FROM ai_session_messages WHERE user_id = ? AND session_id = ?
+    `).get(userId, sessionId) as { cnt: number };
+    return Number(row?.cnt ?? 0);
   }
 
   /**
@@ -236,7 +449,7 @@ export class SQLiteStorage implements IStorage {
       throw new InvalidRequestError("Session must contain valid userId and sessionId");
     }
 
-    const json = JSON.stringify(session);
+    const json = this.serializeEnvelope(session);
     const stmt = this.getStatement(`
       INSERT INTO ai_sessions (user_id, session_id, data, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?)
@@ -246,15 +459,70 @@ export class SQLiteStorage implements IStorage {
     `);
 
     try {
-      stmt.run(
-        session.userId,
-        session.sessionId,
-        json,
-        session.createdAt,
-        session.updatedAt
-      );
+      this.runInTransaction(() => {
+        stmt.run(
+          session.userId,
+          session.sessionId,
+          json,
+          session.createdAt,
+          session.updatedAt
+        );
+        this.syncSessionMessages(session.userId, session.sessionId, session.messages);
+      });
     } catch (err: unknown) {
       throw new StorageError(`Failed to save session ${session.sessionId} in SQLite`, {
+        cause: err,
+      });
+    }
+  }
+
+  /**
+   * Atomically save `session` only if the stored JSON `$.version` matches `expectedVersion ?? 0`.
+   */
+  async compareAndSwapSession(session: SessionData, expectedVersion?: number): Promise<void> {
+    if (!session || !session.userId || !session.sessionId) {
+      throw new InvalidRequestError("Session must contain valid userId and sessionId");
+    }
+
+    const expected = expectedVersion ?? 0;
+    const json = this.serializeEnvelope(session);
+    const stmt = this.getStatement(`
+      INSERT INTO ai_sessions (user_id, session_id, data, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(user_id, session_id) DO UPDATE SET
+        data = excluded.data,
+        updated_at = excluded.updated_at
+      WHERE COALESCE(json_extract(ai_sessions.data, '$.version'), 0) = ?
+    `);
+
+    try {
+      this.runInTransaction(() => {
+        const info = stmt.run(
+          session.userId,
+          session.sessionId,
+          json,
+          session.createdAt,
+          session.updatedAt,
+          expected
+        ) as { changes?: number };
+
+        if ((info?.changes ?? 0) === 0) {
+          const cur = this.getStatement(
+            `SELECT COALESCE(json_extract(data, '$.version'), 0) AS ver FROM ai_sessions WHERE user_id = ? AND session_id = ?`
+          ).get(session.userId, session.sessionId) as { ver?: number } | undefined;
+          throw new ConflictError(session.userId, session.sessionId, {
+            expectedVersion: expected,
+            actualVersion: typeof cur?.ver === "number" ? cur.ver : undefined,
+          });
+        }
+
+        this.syncSessionMessages(session.userId, session.sessionId, session.messages);
+      });
+    } catch (err: unknown) {
+      if (err instanceof ConflictError) {
+        throw err;
+      }
+      throw new StorageError(`Failed to compare-and-swap session ${session.sessionId} in SQLite`, {
         cause: err,
       });
     }
@@ -277,7 +545,7 @@ export class SQLiteStorage implements IStorage {
       if (!row || !row.data) {
         return null;
       }
-      return JSON.parse(row.data) as SessionData;
+      return this.hydrateSession(row.data);
     } catch (err: unknown) {
       throw new StorageError(`Failed to load session ${sessionId} from SQLite`, {
         cause: err,
@@ -293,15 +561,10 @@ export class SQLiteStorage implements IStorage {
       throw new InvalidRequestError("Session must contain valid userId and sessionId");
     }
 
+    const json = this.serializeEnvelope(session);
     const checkStmt = this.getStatement(`
       SELECT 1 FROM ai_sessions WHERE user_id = ? AND session_id = ?
     `);
-    const exists = checkStmt.get(session.userId, session.sessionId);
-    if (!exists) {
-      throw new SessionNotFoundError(session.userId, session.sessionId);
-    }
-
-    const json = JSON.stringify(session);
     const updateStmt = this.getStatement(`
       UPDATE ai_sessions
       SET data = ?, updated_at = ?
@@ -309,8 +572,18 @@ export class SQLiteStorage implements IStorage {
     `);
 
     try {
-      updateStmt.run(json, session.updatedAt, session.userId, session.sessionId);
+      this.runInTransaction(() => {
+        const exists = checkStmt.get(session.userId, session.sessionId);
+        if (!exists) {
+          throw new SessionNotFoundError(session.userId, session.sessionId);
+        }
+        updateStmt.run(json, session.updatedAt, session.userId, session.sessionId);
+        this.syncSessionMessages(session.userId, session.sessionId, session.messages);
+      });
     } catch (err: unknown) {
+      if (err instanceof SessionNotFoundError) {
+        throw err;
+      }
       throw new StorageError(`Failed to update session ${session.sessionId} in SQLite`, {
         cause: err,
       });
@@ -325,13 +598,19 @@ export class SQLiteStorage implements IStorage {
       return false;
     }
 
-    const stmt = this.getStatement(`
+    const delMsgsStmt = this.getStatement(`
+      DELETE FROM ai_session_messages WHERE user_id = ? AND session_id = ?
+    `);
+    const delSessionStmt = this.getStatement(`
       DELETE FROM ai_sessions WHERE user_id = ? AND session_id = ?
     `);
 
     try {
-      const info = stmt.run(userId, sessionId);
-      return (info.changes ?? 0) > 0;
+      return this.runInTransaction(() => {
+        delMsgsStmt.run(userId, sessionId);
+        const info = delSessionStmt.run(userId, sessionId);
+        return (info.changes ?? 0) > 0;
+      });
     } catch (err: unknown) {
       throw new StorageError(`Failed to delete session ${sessionId} from SQLite`, {
         cause: err,
@@ -353,8 +632,17 @@ export class SQLiteStorage implements IStorage {
     if (options?.search) {
       const escaped = options.search.replace(/[%_\\]/g, "\\$&");
       const pattern = `%${escaped}%`;
-      sql += ` AND (session_id LIKE ? ESCAPE '\\' OR data LIKE ? ESCAPE '\\')`;
-      params.push(pattern, pattern);
+      sql += ` AND (
+        session_id LIKE ? ESCAPE '\\'
+        OR data LIKE ? ESCAPE '\\'
+        OR EXISTS (
+          SELECT 1 FROM ai_session_messages m
+          WHERE m.user_id = ai_sessions.user_id
+            AND m.session_id = ai_sessions.session_id
+            AND m.payload LIKE ? ESCAPE '\\'
+        )
+      )`;
+      params.push(pattern, pattern, pattern);
     }
 
     const sortCol = options?.sortBy === "createdAt" ? "created_at" : "updated_at";
@@ -377,7 +665,7 @@ export class SQLiteStorage implements IStorage {
 
     try {
       const rows = stmt.all(...params) as Array<{ data: string }>;
-      return rows.map((r) => JSON.parse(r.data) as SessionData);
+      return rows.map((r) => this.hydrateSession(r.data));
     } catch (err: unknown) {
       throw new StorageError(`Failed to list sessions for user ${userId} from SQLite`, {
         cause: err,

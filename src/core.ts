@@ -13,6 +13,7 @@ export * from "./types/provider.js";
 export * from "./types/errors.js";
 export * from "./types/memory.js";
 export * from "./types/telemetry.js";
+export * from "./telemetry/otel.js";
 
 // Runtime-agnostic Storage
 export * from "./storage/storage.js";

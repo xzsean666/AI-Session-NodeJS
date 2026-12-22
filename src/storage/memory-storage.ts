@@ -1,6 +1,6 @@
 import type { IStorage, ListSessionsOptions } from "./storage.js";
 import type { SessionData } from "../types/session.js";
-import { SessionNotFoundError, InvalidRequestError } from "../types/errors.js";
+import { ConflictError, SessionNotFoundError, InvalidRequestError } from "../types/errors.js";
 
 /**
  * In-memory implementation of IStorage for development, testing, and ephemeral sessions.
@@ -25,6 +25,26 @@ export class MemoryStorage implements IStorage {
       throw new InvalidRequestError("Session must contain valid userId and sessionId");
     }
     const key = this.getKey(session.userId, session.sessionId);
+    this.sessions.set(key, this.clone(session));
+  }
+
+  /**
+   * Atomically save `session` only if the stored version matches `expectedVersion ?? 0`.
+   */
+  async compareAndSwapSession(session: SessionData, expectedVersion?: number): Promise<void> {
+    if (!session || !session.userId || !session.sessionId) {
+      throw new InvalidRequestError("Session must contain valid userId and sessionId");
+    }
+    const key = this.getKey(session.userId, session.sessionId);
+    const existing = this.sessions.get(key);
+    const expected = expectedVersion ?? 0;
+    const actual = existing?.version ?? 0;
+    if (existing && actual !== expected) {
+      throw new ConflictError(session.userId, session.sessionId, {
+        expectedVersion: expected,
+        actualVersion: actual,
+      });
+    }
     this.sessions.set(key, this.clone(session));
   }
 

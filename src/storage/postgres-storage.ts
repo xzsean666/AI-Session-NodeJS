@@ -1,6 +1,6 @@
 import type { IStorage, ListSessionsOptions } from "./storage.js";
 import type { SessionData } from "../types/session.js";
-import { InvalidRequestError, SessionNotFoundError } from "../types/errors.js";
+import { ConflictError, InvalidRequestError, SessionNotFoundError } from "../types/errors.js";
 
 /**
  * Minimal duck-typed PostgreSQL query executor compatible with `pg.Pool` and `pg.Client`.
@@ -81,6 +81,44 @@ export class PostgresStorage implements IStorage {
         session.updatedAt,
       ]
     );
+  }
+
+  /**
+   * Atomically save `session` only if the stored JSONB `version` matches `expectedVersion ?? 0`.
+   */
+  async compareAndSwapSession(session: SessionData, expectedVersion?: number): Promise<void> {
+    if (!session || !session.userId || !session.sessionId) {
+      throw new InvalidRequestError("Session must contain valid userId and sessionId");
+    }
+    const expected = expectedVersion ?? 0;
+    const res = await this.pool.query(
+      `INSERT INTO ${this.tableName} (user_id, session_id, data, created_at, updated_at)
+       VALUES ($1, $2, $3::jsonb, $4, $5)
+       ON CONFLICT (user_id, session_id) DO UPDATE SET
+         data = EXCLUDED.data,
+         updated_at = EXCLUDED.updated_at
+       WHERE COALESCE((${this.tableName}.data->>'version')::int, 0) = $6`,
+      [
+        session.userId,
+        session.sessionId,
+        JSON.stringify(session),
+        session.createdAt,
+        session.updatedAt,
+        expected,
+      ]
+    );
+    if ((res.rowCount ?? 0) === 0) {
+      const cur = await this.pool.query<{ ver?: number | string }>(
+        `SELECT COALESCE((data->>'version')::int, 0) AS ver FROM ${this.tableName} WHERE user_id = $1 AND session_id = $2`,
+        [session.userId, session.sessionId]
+      );
+      const rawVer = cur.rows[0]?.ver;
+      const actualVersion = rawVer !== undefined ? Number(rawVer) : undefined;
+      throw new ConflictError(session.userId, session.sessionId, {
+        expectedVersion: expected,
+        actualVersion: Number.isFinite(actualVersion) ? actualVersion : undefined,
+      });
+    }
   }
 
   async loadSession(userId: string, sessionId: string): Promise<SessionData | null> {
