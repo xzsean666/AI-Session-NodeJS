@@ -34,7 +34,9 @@ SDK 已内置边缘运行时自适应机制：
 
 ## 二、 Wrangler 环境配置
 
-SDK 内部用到了部分标准 Node.js 兼容层接口（如计算响应缓存 SHA-256 签名的 `node:crypto`），因此必须在 `wrangler.jsonc`（或 `wrangler.toml`）中开启 `nodejs_compat` 标志。
+推荐在 Cloudflare Workers 中优先导入 **`ai-session/core`**（零 Node.js 内置模块依赖，内含 `Session`、`D1Storage`、`LoadBalancedProvider`、`ContextManager`、`ResponseCache` 等，纯 JS SHA-256 哈希），**无需依赖 `node:crypto` 或 `node:sqlite`**。
+
+如果你选择导入主入口 `ai-session`（例如直接复用 `AIClient` 封装），请在 `wrangler.jsonc`（或 `wrangler.toml`）中开启 `nodejs_compat` 标志以兼容 Node 标准库模块引用。
 
 ### `wrangler.jsonc` 配置示例
 ```jsonc
@@ -125,6 +127,8 @@ wrangler d1 execute ai_session_db --local --file=./migrations/0001_create_ai_ses
 ```
 
 ### 2. D1 存储适配器实现代码 (`d1-storage.ts`)
+
+> 💡 **内置适配器提示**：SDK 现已内置零依赖的 **`D1Storage`**（可从 `ai-session` 或 `ai-session/core` 直接导入，调用 `await d1Storage.init()` 自动建表），无需手写适配器。下方保留手写实现供需要自定义 SQL 表结构或字段时参考。
 
 实现 `IStorage` 接口（共 5 个异步方法）：
 
@@ -259,6 +263,7 @@ export default {
     const ai = new AIClient({
       provider: {
         protocol: "openai",
+        baseUrl: "https://api.openai.com/v1",
         apiKey: env.AI_API_KEY,
         model: "gpt-4o",
       },
@@ -311,10 +316,11 @@ export default {
 const ai = new AIClient({
   provider: {
     protocol: "openai",
-    // 多个上游端点，自动按权重与轮询负载均衡
-    endpoints: [
-      { url: "https://node1.example.com/v1", apiKey: "key-1", weight: 3 },
-      { url: "https://node2.example.com/v1", apiKey: "key-2", weight: 1 },
+    model: "gpt-4o",
+    // 多个上游端点，自动按权重与轮询负载均衡（注意使用 targets[].baseUrl）
+    targets: [
+      { baseUrl: "https://node1.example.com/v1", apiKey: "key-1", weight: 3 },
+      { baseUrl: "https://node2.example.com/v1", apiKey: "key-2", weight: 1 },
     ],
     loadBalance: {
       strategy: "weighted",
@@ -351,7 +357,12 @@ import myDocs from "./knowledge-bundle.json"; // { "faq.md": "# 退款规则..."
 export default {
   async fetch(req: Request, env: any) {
     const ai = new AIClient({
-      provider: { protocol: "openai", apiKey: env.AI_API_KEY, model: "gpt-4o" },
+      provider: {
+        protocol: "openai",
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: env.AI_API_KEY,
+        model: "gpt-4o",
+      },
       storage: new D1SessionStorage(env.DB),
     });
 
@@ -412,7 +423,12 @@ import { D1SessionStorage } from "./d1-storage";
 export default {
   async fetch(req: Request, env: any) {
     const ai = new AIClient({
-      provider: { protocol: "openai", apiKey: env.AI_API_KEY, model: "gpt-4o" },
+      provider: {
+        protocol: "openai",
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: env.AI_API_KEY,
+        model: "gpt-4o",
+      },
       storage: new D1SessionStorage(env.DB),
     });
 
@@ -471,8 +487,9 @@ Cloudflare 原生提供了 `Workers AI`（文本嵌入模型）和 `Vectorize`�
 2. **避免多 Worker 实例共享同一个 MemoryStorage**：
    - Cloudflare Worker 是无状态且动态伸缩的，多个请求可能被分发到不同的边缘机器。
    - 生产环境中若需要保持对话记忆连续，必须使用 **D1** 或外部持久化存储，不要只依靠 `MemoryStorage`。
-3. **保持 `nodejs_compat` 启用**：
-   - 依赖 `node:crypto` 等原生 API，请确保 `wrangler.jsonc` 中包含 `"compatibility_flags": ["nodejs_compat"]`。
+3. **入口选择与 `nodejs_compat`**：
+   - 使用 `ai-session/core`（含 `Session`、`D1Storage`、`LoadBalancedProvider` 等）可实现**零 Node.js 内置模块依赖**。
+   - 若直接导入主入口 `ai-session`，请确保 `wrangler.jsonc` 中包含 `"compatibility_flags": ["nodejs_compat"]`。
 
 ---
 
@@ -547,7 +564,12 @@ import { AIClient, type IMemoryStorage } from "ai-session";
 
 // 实现 IMemoryStorage（支持异步 Promise 返回值）并注入 AIClientOptions.memory.storage
 const ai = new AIClient({
-  provider: { protocol: "openai", apiKey: env.AI_API_KEY, model: "gpt-4o" },
+  provider: {
+    protocol: "openai",
+    baseUrl: "https://api.openai.com/v1",
+    apiKey: env.AI_API_KEY,
+    model: "gpt-4o",
+  },
   storage: new D1SessionStorage(env.DB),
   memory: {
     enabled: true,

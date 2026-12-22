@@ -1,0 +1,347 @@
+# `ai-session` AI Reference (Machine-Friendly SDK Specification)
+
+> Purpose: Single-read, dense, zero-fluff API specification for AI coding agents consuming `ai-session` / `ai-session/core`.
+> Source of truth: `src/index.ts`, `src/core.ts`, `src/types/*.ts`.
+> Human-oriented guide & recipes: [SKILL.md](SKILL.md).
+> Last synced: `v1.0.0` (2026-12-22).
+
+---
+
+## 1. Entrypoints & Runtime Guarantees
+
+| Entrypoint | Source | Node Built-ins | Key Exports |
+| --- | --- | --- | --- |
+| `ai-session` | `src/index.ts` | `node:sqlite`, `node:fs`, `node:path`, `node:module`, `node:crypto` | Everything below + `AIClient`, `SQLiteStorage`, `SQLiteMemoryStorage`, `KnowledgeManager`, `MemoryManager` (auto-registers `KnowledgeManager` factory on `Session`) |
+| `ai-session/core` | `src/core.ts` | **NONE** | `VERSION`, all types/errors, `MemoryStorage`, `CachedStorage`, `RedisStorage`, `D1Storage`, `PostgresStorage`, `InMemoryMemoryStorage`, pure memory modules (`tag-utils`, `memory-stream-filter`, `memory-extractor`, `memory-retriever`), pure knowledge parsers (`chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`), all providers + `LoadBalancedProvider` + `normalizeEndpointTargets`, `ResponseCache` + `CachedProvider`, `ContextManager` + `defaultTokenEstimator` + `summarizeConversation`, `Session`, `session-helpers`, `SessionStream` |
+
+Constraints:
+- `engines.node`: `>=20.0.0`
+- Native `node:sqlite` (`SQLiteStorage`, `SQLiteMemoryStorage`): requires **Node >= 22.5.0**.
+- Zero runtime dependencies.
+- `AIClient` silently falls back to `MemoryStorage` / `InMemoryMemoryStorage` if `SQLiteStorage` initialization fails (e.g. Edge runtimes).
+- `ai-session/core` does **not** export `AIClient`, `SQLiteStorage`, `SQLiteMemoryStorage`, `KnowledgeManager`, or `MemoryManager`.
+
+---
+
+## 2. Removed Legacy Aliases (Do NOT Emit)
+
+| Removed | Replacement |
+| --- | --- |
+| `ProviderConfig.endpoints` | `ProviderConfig.targets` (`EndpointTarget[]`) |
+| `EndpointTarget.url` | `EndpointTarget.baseUrl` |
+| `LoadBalanceOptions.pinSession` | `LoadBalanceOptions.sessionAffinity` |
+| `SessionOptions.systemContext` | `SessionOptions.system` (`SessionData.systemContext` remains the persisted field) |
+| Implicit `system: "./docs"` string-path guessing | Explicit `system: { path: "./docs" }` (`KnowledgeConfig`) |
+| `PRAGMA user_version` mirroring | `ai_schema_migrations` table (`session_storage` / `persistent_memory`) |
+| Copying `reasoning_content` into `content` in OpenAI `chat()` | Read `result.reasoning` separately |
+
+---
+
+## 3. Core Classes & Exact Signatures
+
+### 3.1 `AIClient` (`src/client/ai-client.ts`)
+
+```ts
+interface AIClientOptions {
+  provider: ProviderConfig | LoadBalancedProviderOptions | IProvider;
+  storage?: IStorage;                      // default: SQLiteStorage (fallback MemoryStorage)
+  dbPath?: string;                         // default: "./data/ai-session.db"
+  cache?: boolean | ResponseCacheOptions | ResponseCache;
+  storageCache?: boolean | StorageCacheOptions; // default: false
+  contextBuilder?: SessionContextBuilder;  // default: new ContextManager(contextOptions)
+  contextOptions?: ContextManagerOptions;
+  sessionAffinity?: boolean;               // enables LoadBalancedProvider + session pinning
+  maxPinnedSessions?: number;              // default: 10000
+  reasoning?: ReasoningSetting;            // client default reasoning mode
+  memory?: boolean | MemoryConfig;         // default: disabled until enabled or ai.memory accessed
+  hooks?: AIClientHooks;                   // fail-open
+  logger?: Logger;                         // silent by default
+}
+```
+
+Methods:
+- `session(options: SessionOptions): Session`
+- `loadSession(userId, sessionId, options?: Pick<SessionOptions, "reasoning" | "system" | "pinSession" | "tools" | "maxToolRounds" | "hooks" | "logger">): Promise<Session | null>`
+- `listSessions(userId, options?: ListSessionsOptions): Promise<SessionData[]>`
+- `deleteSession(userId, sessionId): Promise<boolean>` (also unpins session in `LoadBalancedProvider`)
+- `get memory(): MemoryManager` (lazy init; shares `SQLiteStorage` DB when available)
+- `flushMemory(): Promise<void>`
+- `getHealth(): Promise<AIClientHealth>`
+- `close(): void` (sync; cancels pending mirror timers, does NOT await memory queue)
+- `closeAsync(): Promise<void>` (flushes pending memory writes, then calls `close()`)
+- `getStorage(): IStorage`
+- `getProvider(): IProvider`
+- `getContextBuilder(): SessionContextBuilder`
+
+Auto-enables `LoadBalancedProvider` when ANY of: `targets.length > 0`, `baseUrls.length > 1`, `apiKeys.length > 1`, `Boolean(cfg.loadBalance)`, `Boolean(options.sessionAffinity)`.
+
+### 3.2 `Session` (`src/session/session.ts`)
+
+```ts
+interface SessionOptions {
+  userId: string;                          // required, non-empty
+  sessionId: string;                       // required, non-empty
+  system?: string | KnowledgeConfig;
+  metadata?: Record<string, unknown>;
+  pinnedTarget?: number | string | EndpointTarget;
+  pinSession?: boolean;                    // per-session override for session pinning
+  reasoning?: ReasoningSetting;
+  memory?: boolean | string[] | SessionMemoryOptions;
+  tools?: ToolSpec[];                      // ToolDefinition & { execute?: ToolHandler }
+  maxToolRounds?: number;                  // default: 5 (applies to chat() only)
+  hooks?: AIClientHooks;
+  logger?: Logger;
+}
+
+interface SessionChatOptions {
+  temperature?: number;
+  maxTokens?: number;
+  signal?: AbortSignal;
+  reasoning?: ReasoningSetting;
+  tools?: ToolSpec[];                      // overrides session default tools
+  toolChoice?: ToolChoice;                 // "auto" | "none" | "required" | { name: string }
+  maxToolRounds?: number;                  // overrides session default (5)
+  customOptions?: Record<string, unknown>;
+}
+
+interface SessionJsonOptions<T = unknown> extends SessionChatOptions {
+  schema?: Record<string, unknown>;        // ephemeral guidance (never persisted)
+  validate?: (data: unknown) => T;         // Zod/Valibot compatible
+  maxParseRetries?: number;                // default: 1
+}
+```
+
+Return types:
+- `chat(input: MessageInput, options?: SessionChatOptions): Promise<SessionChatResult>`
+  - `SessionChatResult`: `{ message, content, reasoning?, toolCalls?, toolRounds?, stopReason?, usage?, compacted?, cached?, target?, raw? }`
+  - Auto-executes tool loops when tools define `execute` (bounded by `maxToolRounds`).
+- `chatJson<T>(input: MessageInput, options?: SessionJsonOptions<T>): Promise<SessionJsonResult<T>>`
+  - Adds `data: T`. Uses `response_format: { type: "json_object" }` on `openai` when unset. Rolls back all messages added during the call if all attempts fail.
+- `chatStream(input: MessageInput, options?: SessionChatOptions): Promise<AsyncIterable<ProviderChunkResponse>>`
+  - Assembles streaming tool-call deltas into `chunk.toolCalls` on completion; does **NOT** auto-execute tools.
+  - Handles early `break`/`return` cleanly via `finally` and session `opLock`.
+- `stream(input: MessageInput, options?: SessionChatOptions): Promise<SessionStream>`
+  - Wraps `chatStream()` with `SessionStream`.
+
+Other methods:
+- Static: `Session.registerKnowledgeFactory(factory: (config: KnowledgeConfig, storage: IStorage) => KnowledgeManager): void`
+- Memory: `remember(input)`, `recall(query, options?)`, `flushMemory()`, `getMemoryManager()`
+- Knowledge: `syncKnowledge()`, `getKnowledgeManager()`
+- State: `getHistory()`, `getSummary()`, `getMetadata()`, `updateMetadata(metadata)`, `clearHistory()`, `delete()`, `getData()`, `reload()`, `getMessageCount()`
+- Pinning: `getPinnedTarget()`, `getPinnedTargetInfo()`, `pinTarget(target)`, `unpinTarget()`
+- Branching/Export: `rollback()`, `fork(newSessionId?, upToMessageIndex?)`, `export(format: "markdown" | "json" = "markdown")`, `close()`
+
+Note: `MessageInput` is `string | { role?: MessageRole; content: MessageContent; toolCalls?: ToolCall[]; toolCallId?: string; name?: string; metadata?: Record<string, unknown> }`.
+
+### 3.3 `SessionStream` (`src/session/session-stream.ts`)
+
+Single-consumption `AsyncIterable<ProviderChunkResponse>`:
+- Chainable listeners: `.onText(cb)`, `.onReasoning(cb)`, `.onFinish(cb)`
+- Promise helpers: `.text(): Promise<string>`, `.reasoning(): Promise<string>`, `.finalResult(): Promise<{ content, reasoning?, usage? }>`
+- Web streaming: `.toReadableStream(format: "text" | "sse" = "text"): ReadableStream<Uint8Array>` (propagates cancel)
+- Node HTTP streaming: `.pipeToResponse(res, { format?: "text" | "sse" }): Promise<void>`
+
+---
+
+## 4. Provider Configuration & URL Normalization
+
+### 4.1 `ProviderConfig` / `LoadBalancedProviderOptions`
+
+```ts
+interface EndpointTarget {
+  protocol?: "openai" | "anthropic" | "gemini" | (string & {});
+  baseUrl: string;                         // REQUIRED
+  apiKey?: string;
+  model?: string;
+  weight?: number;                         // default: 1
+  headers?: Record<string, string>;
+  customOptions?: Record<string, unknown>;
+}
+
+interface LoadBalanceOptions {
+  strategy?: "round-robin" | "random" | "weighted" | "priority"; // default: "round-robin"
+  cooldownMs?: number;                     // default: 30000
+  maxRetries?: number;
+  sessionAffinity?: boolean;
+  repinOnFailover?: boolean;               // default: true
+  failoverOnAuthError?: boolean;           // default: true (only when another target has a different apiKey)
+  maxPinnedSessions?: number;              // default: 10000
+}
+
+type ReasoningSetting =
+  | boolean
+  | "none" | "low" | "medium" | "high"
+  | { enabled?: boolean; effort?: "none" | "low" | "medium" | "high"; budgetTokens?: number };
+```
+
+### 4.2 URL Normalization Rules (ALL providers require non-empty `baseUrl`)
+
+| Protocol | `baseUrl` Input | Final Endpoint |
+| --- | --- | --- |
+| `openai` | `.../v1` | `${base}/chat/completions` (unchanged if already ends with `/chat/completions`) |
+| `anthropic` | `https://api.anthropic.com` | `${base}/v1/messages` (or `${base}/messages` if ends with `/v1`; unchanged if ends with `/messages`) |
+| `gemini` | `https://generativelanguage.googleapis.com` | `${base}/v1beta/models/${model}:generateContent` (or `:streamGenerateContent?alt=sse`; keeps `/v1` or `/v1beta` if already present) |
+
+### 4.3 SDK-Internal `customOptions` Keys (Stripped Before Upstream HTTP Call)
+
+| Key | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `noCache` | `boolean` | `false` | Bypass `ResponseCache` read/write (also forced `true` for `inline` memory turns) |
+| `maxRetries` | `number` | `2` | Per-target HTTP retry count (disabled/bypassed inside `LoadBalancedProvider` child targets for fast failover) |
+| `retryDelayMs` | `number` | `1500` | Base exponential backoff delay |
+| `timeoutMs` | `number` | `60000` | Per-request timeout via `AbortSignal` |
+
+### 4.4 `LoadBalancedProvider` Runtime Methods
+- `getHealth(): LoadBalancerHealth`
+- `pinSession(sessionId, target)` / `unpinSession(sessionId)` / `getPinnedTargetIndex(sessionId)` / `getPinnedTarget(sessionId)` / `clearPinnedSessions()` / `getPinnedSessionsCount()` / `getAllPinnedSessions()`
+- `updateTargets(targets)` / `addTarget(target)` / `setStrategy(strategy)` / `getTargets()`
+- `markCooldown(index, durationMs?)` / `isCoolingDown(index)` / `findTargetIndex(target)` / `selectTargetIndex(...)`
+
+---
+
+## 5. Knowledge Base (`KnowledgeConfig`)
+
+Source: `src/knowledge/knowledge-manager.ts`. Provide at least one of `path`, `files`, or `content`.
+
+| Field | Default | Notes |
+| --- | --- | --- |
+| `path` | — | Node.js file or directory path |
+| `files` | — | `Record<string, string> \| Array<{ path?: string; content: string }>` (diskless/Edge) |
+| `content` | — | Raw single-document string (diskless/Edge) |
+| `prompt` | — | Base persona/system instruction prepended to knowledge |
+| `mode` | `"rag"` | `"rag" \| "skeleton" \| "full"` |
+| `maxKnowledgeTokens` | `undefined` | Optional hard token cap |
+| `searchLimit` | `15` | Max RAG chunks injected |
+| `extensions` | `['.md', '.markdown', '.txt', '.ts', '.js', '.json', '.yaml', '.yml']` | Scanned extensions |
+| `ignore` | `['node_modules', '.git', 'dist', '.env']` | Ignored patterns |
+| `forceReindex` | `false` | Bypass `mtime` / `size` incremental cache |
+| `watch` / `watchDebounceMs` | `false` / `300` | Live file watcher (call `session.close()` to stop) |
+| `fallbackOnNoMatch` | `false` | Avoids injecting irrelevant chunks on casual turns |
+| `maxSectionTokens` / overlap | `800` / `60` | Chunk splitting parameters |
+| `vectorSearch` / `embedder` | — | Optional hybrid RRF semantic retrieval hooks |
+
+Pure parsers in `ai-session/core`: `chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`.
+
+---
+
+## 6. Persistent Cross-Session Memory
+
+Sources: `src/types/memory.ts`, `src/memory/memory-manager.ts`, `src/memory/tag-utils.ts`.
+
+### 6.1 Shorthand & Scoped Tags
+- `memory: true` → private tag `user:<userId>:default`
+- `memory: ["coding", "shared:sop"]` → read both; write only private unless `allowSharedWrite: true`
+- Scoped prefixes: `user:<id>:<tag>`, `shared:<tag>`, `org:<id>:<tag>`, `project:<id>:<tag>`, `team:<id>:<tag>`, or bare `<tag>` (resolves to `user:<userId>:<tag>`).
+- Cross-user `user:<otherId>:*` tags are rejected.
+
+### 6.2 `DEFAULT_MEMORY_DEFAULTS`
+
+| Constant | Default | Meaning |
+| --- | --- | --- |
+| `extractMode` | `"inline"` | Single-call extraction with `<<<AI_MEMORY>>>...<<<END_AI_MEMORY>>>` stripped |
+| `injectionPosition` | `"ephemeral-context"` | Request-only container before last user message (KV-cache friendly) |
+| `topK` / `maxTopK` | `5` / `10` | Injected memory count bounds |
+| `maxMemoryTokens` | `1200` | Total memory context token cap |
+| `maxCandidates` | `80` | Per-channel candidate pool |
+| `minScore` | `0.25` | Minimum final score to inject |
+| `rrfK` | `60` | Reciprocal Rank Fusion constant |
+| `recencyFloor` | `0.3` | Ebbinghaus decay floor |
+| `maxEntriesPerTag` | `1000` | Auto-prune threshold per `(scope, tag)` |
+| `maxSummaryLength` | `800` | Extracted summary char cap |
+| `maxKeywordsPerMemory` | `12` | Keyword index cap per memory |
+| `minKeywordLength` / `maxKeywordLength` | `2` / `32` | Keyword length bounds |
+| `minUserMessageLength` | `4` | Min turn length to trigger extraction |
+| `minImportanceToStore` | `0.2` | Min importance (0–1) |
+| `allowSharedWrite` | `false` | OWASP ASI06 shared-scope write gate |
+| `maxTagsPerSession` | `20` | Tag count cap per session |
+| `injectionPolicy` | `"reject"` | `"reject" \| "warn"` on prompt-injection detection |
+| `dedupJaccardThreshold` | `0.8` | L1 deduplication/merge threshold |
+| `idfCommonRatioThreshold` / `idfPenaltyMultiplier` | `0.4` / `0.35` | Common-term IDF downweighting |
+| `enableConflictResolution` | `false` | L2 `supersedesHint` conflict evolution |
+
+Half-life days (`DEFAULT_MEMORY_HALF_LIFE_DAYS`): `episode: 14`, `fact: 30`, `decision: 60`, `preference: 180`, `rule: 180`, `pinned: Infinity`.
+
+### 6.3 `MemoryManager` Methods (`ai.memory` / `session.getMemoryManager()`)
+`init()`, `add(input)`, `ingest(candidate, opts?)`, `search(options)`, `getById(id)`, `update(id, patch)`, `pin(id, pinned?)`, `delete(id, hardDelete?)`, `list(filter?)`, `listTags(scope?)`, `getStats(scope?, tag?)`, `getEvents(memoryId)`, `renameTag(scope, oldTag, newTag)`, `mergeTags(scope, sources, target)`, `clearTag(scope, tag, hardDelete?)`, `prune(scope?, tag?)`, `consolidate({ scope, tag, dryRun?, provider?, maxMemoriesToInspect? })`, `export(options?)`, `import(data)`, `flush()`, `cancelPendingTimers()`, `close()`.
+
+Plugin slots on `MemoryRetrievalOptions`: `vectorSearch`, `embedder`, `reranker`.
+Custom persistence: implement `IMemoryStorage` (`src/storage/memory-storage-interface.ts`) and pass to `AIClientOptions.memory.storage`.
+
+---
+
+## 7. Storage, Cache & Context
+
+### 7.1 `IStorage` Contract (`src/storage/storage.ts`)
+- `saveSession(session: SessionData): Promise<void>`
+- `loadSession(userId: string, sessionId: string): Promise<SessionData | null>`
+- `updateSession(session: SessionData): Promise<void>`
+- `deleteSession(userId: string, sessionId: string): Promise<boolean>`
+- `listSessions(userId: string, options?: ListSessionsOptions): Promise<SessionData[]>`
+  - `ListSessionsOptions`: `{ limit?, offset?, search?, sortBy?: "updatedAt" | "createdAt", sortOrder?: "asc" | "desc" }`
+
+### 7.2 Built-in Storage Adapters
+
+| Class | Constructor Options | Notes |
+| --- | --- | --- |
+| `SQLiteStorage` | `{ dbPath?: string }` (default `"./data/ai-session.db"`, or `":memory:"`) | Node >= 22.5, WAL, FTS5; tables: `ai_sessions`, `ai_knowledge_files`, `ai_knowledge_chunks`, `ai_knowledge_fts`, `ai_schema_migrations` |
+| `MemoryStorage` | none | In-memory Map |
+| `CachedStorage` | `(underlying: IStorage, { ttlMs?: 600000, maxSessions?: 500 })` | L1 LRU with write-through ordering; proxies extra methods (e.g. knowledge methods) |
+| `RedisStorage` | `(client: RedisLikeClient, { prefix?: "ai-session", ttlSeconds?: 0, flavor?: "auto" \| "ioredis" \| "node-redis" })` | Uses per-user Set index (no `KEYS` scan) |
+| `D1Storage` | `(db: D1LikeDatabase, { tableName?: "ai_sessions" })` | Call `await d1Storage.init()` before use |
+| `PostgresStorage` | `(pool: PgLikePool, { tableName?: "ai_sessions" })` | `JSONB` + parameterized queries; call `await pgStorage.init()` before use |
+
+### 7.3 `ContextManagerOptions` (`src/context/context-manager.ts`)
+- `maxContextTokens`: `4096`
+- `compactThresholdRatio`: `0.75`
+- `compactThresholdTokens`: optional explicit override
+- `keepRecentMessages`: `4` (min `2`)
+- `autoCompact`: `true`
+- `tokenEstimator`: `defaultTokenEstimator`
+- `compactPrompt`: optional custom summary template
+- Incremental cursor fields on `SessionData`: `compactedMessageCount`, `lastCompactedMessageId`. Never splits `assistant(toolCalls)` / `role: "tool"` pairs.
+
+### 7.4 `ResponseCache` / `CachedProvider`
+- Pure-JS SHA-256 request hashing (safe on Edge without `node:crypto`).
+- Cache hit sets top-level `cached: true` on `ProviderChatResponse` / `ProviderChunkResponse`.
+- Methods: `generateKey`, `get`, `set`, `has`, `delete`, `clear`, `getStats()` (`{ hits, misses, evictions, size, maxEntries, hitRate }`).
+
+---
+
+## 8. Observability & Errors
+
+### 8.1 `AIClientHooks` (All fail-open)
+`onRequestStart`, `onRequestEnd`, `onRequestError`, `onRetry`, `onFailover`, `onCacheHit`, `onCompact`, `onToolCall`.
+
+`Logger`: `{ debug?, info?, warn?, error? }` (compatible with `console`, `pino`, `winston`).
+
+`AIClientHealth`: `{ ok, provider: { protocol, loadBalancer? }, cache?, storage: { type, cachedSessions?, hasFTS5?, schemaVersion?, indexedFiles?, chunks? }, memory?: { enabled, totalMemories?, activeMemories?, tagCount? }, timestamp }`.
+
+### 8.2 Error Hierarchy (`src/types/errors.ts`)
+```text
+Error
+ └── AISessionError
+      ├── StorageError
+      ├── SessionNotFoundError   (.userId, .sessionId)
+      ├── InvalidRequestError
+      ├── CompactError
+      └── ProviderError          (.statusCode?, .protocol?, .rawError?)
+           ├── AuthenticationError
+           └── RateLimitError
+```
+
+---
+
+## 9. SQLite Tables Reference
+
+- Session & knowledge (`SQLiteStorage`): `ai_sessions`, `ai_knowledge_files`, `ai_knowledge_chunks`, `ai_knowledge_fts` (FTS5), `ai_schema_migrations`.
+- Persistent memory (`SQLiteMemoryStorage`): `ai_memories`, `ai_memory_tags`, `ai_memory_keywords`, `ai_memory_events`, `ai_memories_fts` (FTS5), `ai_schema_migrations`.
+
+---
+
+## 10. Maintenance Protocol
+
+Whenever public APIs, types, defaults, storage adapters, providers, or behaviors change in `src/`:
+1. Update `docs/AI/SKILL.md` (examples, recipes, pitfalls, decision table).
+2. Update `docs/AI/AI_REFERENCE.md` (this file: signatures, defaults, tables, removed aliases).
+3. Update affected guides (`README.md`, `README.zh-CN.md`, `docs/cloudflare-workers.md`, `docs/AI/ARCHITECTURE.md`, `CHANGELOG.md`).
+4. Verify with `pnpm run typecheck && pnpm run build && pnpm test`.

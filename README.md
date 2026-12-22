@@ -280,6 +280,15 @@ Typed errors: `AISessionError`, `StorageError`, `SessionNotFoundError`, `Provide
 
 ---
 
+## AI-Friendly Documentation
+
+- **[docs/AI/SKILL.md](docs/AI/SKILL.md)**: End-to-end SDK usage skill guide with decision table, DO/DON'T pitfalls, and copy-paste recipes (readable by both AI agents and humans).
+- **[docs/AI/AI_REFERENCE.md](docs/AI/AI_REFERENCE.md)**: Dense, machine-friendly API reference (entrypoints, exact types, defaults, SQLite tables, and removed legacy aliases).
+- **[AGENTS.md](AGENTS.md)**: Entry point and mandatory docs-sync rules for AI coding agents.
+- **[llms.txt](llms.txt)**: Compact index for LLM discovery tools.
+
+---
+
 ## Development
 
 ```bash

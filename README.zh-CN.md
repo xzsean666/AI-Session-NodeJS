@@ -231,6 +231,16 @@ import {
 
 ---
 
+## AI 友好文档
+
+- **[docs/AI/SKILL.md](docs/AI/SKILL.md)**：完整的 SDK 使用 Skill 指南（含场景决策表、避坑清单与可复制模板，AI 与人类皆可轻松阅读）。
+- **[docs/AI/AI_REFERENCE.md](docs/AI/AI_REFERENCE.md)**：专门面向 AI 的高密度 API 速查（入口导出、精确类型签名、默认值、SQLite 表结构与已移除旧别名）。
+- **[AGENTS.md](AGENTS.md)**：AI 代理入口与强制文档同步规则（代码变更时同步更新 AI 文档）。
+- **[llms.txt](llms.txt)**：精简索引，便于 AI 工具自动发现文档与示例。
+- **[docs/cloudflare-workers.md](docs/cloudflare-workers.md)**：Cloudflare Workers / Edge 部署指南。
+
+---
+
 ## 开发与验证
 
 ```bash

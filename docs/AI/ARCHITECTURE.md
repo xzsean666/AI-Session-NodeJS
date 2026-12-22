@@ -1,5 +1,7 @@
 # AI Session SDK 架构
 
+> 面向 AI/开发者的快速使用指南请见 [SKILL.md](SKILL.md)，高密度精确 API 速查请见 [AI_REFERENCE.md](AI_REFERENCE.md)。
+
 ## 1. 分层架构
 
 ```text
@@ -100,7 +102,7 @@ session.chat(input)
 ## 4. 负载均衡与高可用架构 (Load Balancing & Failover)
 
 - **`LoadBalancedProvider` 核心能力**：
-  - **灵活输入规范化**：支持单 URL 多 Key、多 URL 单 Key、多 URL 多 Key 以及精细化的 `targets` / `endpoints` 节点列表。
+  - **灵活输入规范化**：支持单 URL 多 Key、多 URL 单 Key、多 URL 多 Key 以及精细化的 `targets` 节点列表（`EndpointTarget[]`，使用 `baseUrl` 字段）。
   - **单模型家族聚合与中转容灾**：面向单一模型系列（如 OpenAI 模型族、NVIDIA NIM 模型族），统一管理官方直连端点、多个中转 API（Relay API）与聚合服务（OpenRouter 等），支持 target 级别模型标识覆盖。
   - **多种调度算法**：
     - `priority`（主备容灾模式）：始终优先第一条主力线路（如官方直连），遇到 429、5xx 或网络超时自动毫秒级降级至备用中转 API，主线路冷却期过后自动切回。
@@ -145,7 +147,7 @@ session.chat(input)
   - 基于 Node.js 原生 `node:sqlite`（`DatabaseSync`），零外部依赖。
   - 默认存储于 `./data/ai-session.db`。
   - 开启 WAL 并发模式与忙超时（`PRAGMA busy_timeout = 5000`）。
-  - 管理 `ai_sessions`、`ai_knowledge_files`、`ai_knowledge_chunks` 与 `ai_knowledge_fts` 四张表。
+  - 管理 `ai_sessions`、`ai_knowledge_files`、`ai_knowledge_chunks`、`ai_knowledge_fts` 与 `ai_schema_migrations` 五张表（以 `ai_schema_migrations` 作为 schema 版本唯一事实来源）。
 - **可替换性**：保留 `MemoryStorage` 用于纯内存单元测试，亦支持用户通过 `IStorage` 接口接入 Redis、PostgreSQL 等外部数据库。
 
 ## 8. Provider 架构与弹性重试
@@ -162,12 +164,15 @@ History 记录完整事实，Context 是发给模型的临时视图。在多轮�
 ## 10. 包与公共 API
 
 公共入口 `ai-session`（`src/index.ts`）统一导出：
-- 客户端与核心：`AIClient`, `Session`
-- 存储与缓存：`SQLiteStorage` (默认), `MemoryStorage`, `CachedStorage`, `IStorage`
+- 客户端与核心：`AIClient`, `Session`, `SessionStream`
+- 存储与缓存：`SQLiteStorage` (默认), `MemoryStorage`, `CachedStorage`, `RedisStorage`, `D1Storage`, `PostgresStorage`, `SQLiteMemoryStorage`, `InMemoryMemoryStorage`, `IStorage`, `IMemoryStorage`
+- 持久记忆：`MemoryManager`, `MemoryRetriever`, `MemoryStreamFilter`, `InlineMemoryExtractor`, `AsyncMemoryExtractor`, `tag-utils`
 - 响应缓存：`ResponseCache`, `CachedProvider`
 - 知识库：`KnowledgeManager`, `chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`
 - 提供商与负载均衡：`OpenAICompatibleProvider`, `AnthropicProvider`, `GeminiProvider`, `LoadBalancedProvider`, `normalizeEndpointTargets`
-- 错误类型：`AISessionError`, `StorageError`, `SessionNotFoundError`, `ProviderError`, `RateLimitError`, `AuthenticationError`, `InvalidRequestError`
+- 错误类型：`AISessionError`, `StorageError`, `SessionNotFoundError`, `ProviderError`, `RateLimitError`, `AuthenticationError`, `InvalidRequestError`, `CompactError`
+
+运行时无关纯核心入口 `ai-session/core`（`src/core.ts`）零 Node 内置依赖，直接导出 `Session`、`SessionStream`、`MemoryStorage`、`CachedStorage`、`RedisStorage`、`D1Storage`、`PostgresStorage`、`LoadBalancedProvider`、`ContextManager`、`ResponseCache` 等模块。完整清单见 [AI_REFERENCE.md](AI_REFERENCE.md)。
 
 ## 11. 全链路性能与高并发优化架构
 

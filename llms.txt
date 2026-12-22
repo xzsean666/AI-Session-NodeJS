@@ -1,0 +1,25 @@
+# ai-session
+
+> Zero-dependency Node.js/TypeScript AI Session SDK with multi-provider adapters (OpenAI-compatible, Anthropic, Gemini), load balancing & session pinning, SQLite/Redis/D1/Postgres persistence, FTS5 knowledge base RAG, scoped persistent cross-session memory, tool calling, structured JSON output (`chatJson`), automatic context compaction, and a zero-Node-import `ai-session/core` entrypoint.
+
+## AI & Developer Documentation
+
+- [SKILL.md](docs/AI/SKILL.md): Complete SDK usage guide, decision table, DO/DON'T pitfalls, and copy-paste recipes (human- and AI-readable).
+- [AI_REFERENCE.md](docs/AI/AI_REFERENCE.md): Dense, machine-friendly API specification (exact signatures, defaults, entrypoints, SQLite tables, removed legacy aliases).
+- [AGENTS.md](AGENTS.md): Repository entry point and mandatory documentation sync rules for AI coding agents.
+- [Cloudflare Workers Guide](docs/cloudflare-workers.md): Edge deployment using `ai-session/core`, `D1Storage`, diskless virtual knowledge base, and D1 persistent memory extension.
+
+## Overview & Examples
+
+- [README.md](README.md): English project overview and quickstart.
+- [README.zh-CN.md](README.zh-CN.md): Simplified Chinese project overview and quickstart.
+- [CHANGELOG.md](CHANGELOG.md): Release history and breaking changes.
+- [ARCHITECTURE.md](docs/AI/ARCHITECTURE.md): Layered architecture and design overview.
+- [examples/quickstart.ts](examples/quickstart.ts): Minimal persistent session example.
+- [examples/multi-provider.ts](examples/multi-provider.ts): OpenAI, Anthropic, and Gemini setup.
+- [examples/streaming.ts](examples/streaming.ts): Streaming responses.
+- [examples/knowledge-base.ts](examples/knowledge-base.ts): Markdown/code RAG knowledge base.
+- [examples/persistent-memory.ts](examples/persistent-memory.ts): Scoped cross-session persistent memory lifecycle.
+- [examples/load-balance-and-cache.ts](examples/load-balance-and-cache.ts): Load balancing and response caching.
+- [examples/model-family-relays-and-failover.ts](examples/model-family-relays-and-failover.ts): Relay pools and priority failover.
+- [examples/custom-storage.ts](examples/custom-storage.ts): Implementing custom `IStorage` adapters.

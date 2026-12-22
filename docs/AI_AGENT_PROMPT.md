@@ -32,7 +32,15 @@
 - 只报告实际运行过的命令和结果。
 - 测试失败时区分代码回归、既有失败、环境问题和未确定原因。
 
+## 文档同步规则（SDK 变更必更）
+
+当变更涉及公共导出（`src/index.ts`、`src/core.ts`）、配置字段、方法签名、返回类型、默认值、存储表结构、Provider 协议行为或移除/弃用字段时，必须在同一次修改中同步更新：
+
+- `docs/AI/SKILL.md`（使用指南、场景决策表、避坑清单、代码示例）
+- `docs/AI/AI_REFERENCE.md`（AI 专用高密度 API 速查、默认值、已移除别名表）
+- 按影响范围更新：`README.md`、`README.zh-CN.md`、`docs/cloudflare-workers.md`、`docs/AI/ARCHITECTURE.md`、`CHANGELOG.md`
+
 ## session 交接
 
-结束前必须更新 `docs/AI/SESSION_STATE.md`，记录当前 Goal、Task、状态、已完成内容、修改文件、验证结果、风险、未解决问题和下一步。
+结束前必须更新 `docs/AI/SESSION_STATE.md`，记录当前 Goal、Task、状态、已完成内容、修改文件、验证结果、风险、未解决问题和下一步；如本次变更触及公共 API 或行为，同时确认上述 AI 文档已同步。
 

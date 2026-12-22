@@ -22,7 +22,7 @@
 - **毫秒级增量变更检测**：基于文件 `mtime` 和 `size` 毫秒级比对，未变动文件 0ms 命中 SQLite 缓存，有变动自动增量重构索引。
 - **弹性重试与会话亲和负载均衡（Session Pinning）**：内置指数退避重试、429 冷却切换、Session 节点锁定最大化 Prefix Cache 命中率。
 
-### 第三阶段（生产级持久记忆系统与存量审计优化 — 规划定稿，待实施 TASK-015 ~ TASK-022）
+### 第三阶段（生产级持久记忆系统与存量审计优化 — 已完成 TASK-015 ~ TASK-022）
 - **Session Flag 启用与 Scoped Tag 隔离/共享**：`ai.session({ ..., memory })` 一键启用；默认私有域 `user:<userId>`，原生支持 `shared:` / `org:` / `project:` / `team:` 共享域及 `readTags` / `writeTags` 读写分离，默认 `allowSharedWrite: false` 防污染。
 - **隐藏记忆自动提取（客户端零泄露）**：默认 `extractMode: "inline"` 在回复末尾输出 `<<<AI_MEMORY>>>...<<<END_AI_MEMORY>>>`（预留 `async` 副调用扩展位），通过流式/非流式状态机严格剥离，绝不透出到客户端或历史消息。
 - **关键词触发有界回溯召回**：`ai_memory_keywords` 倒排索引（解决中文 2 字词与 ID 盲区）+ FTS5 `bm25()` + `RRF (k=60)` + 泛词 IDF 降权 + 按 `kind` 分级 Ebbinghaus 时间衰减 + `topK`/`maxTopK`/`maxMemoryTokens` 硬上限；预留 `vectorSearch` / `embedder` / `reranker` 插件槽位。
