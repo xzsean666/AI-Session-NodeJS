@@ -2,9 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   GeminiProvider,
   ProviderManager,
-  AuthenticationError,
   RateLimitError,
-  ProviderError,
 } from "../../../src/index.js";
 
 describe("GeminiProvider (TASK-007)", () => {

@@ -48,7 +48,7 @@ DONE
 
 - `pnpm run typecheck`: PASS（0 errors）
 - `pnpm run build`: PASS（ESM / CJS / `.d.ts` / `.d.mts` 完整构建）
-- `pnpm run lint`: PASS（0 errors，29 unused-var warnings）
+- `pnpm run lint`: PASS（0 errors，0 warnings；已接入 `.github/workflows/ci.yml`）
 - `pnpm test`: **40 / 40 active test files passed (1 skipped), 270 passed / 10 skipped**
 - `ai-session/core` bundle check: zero `node:` imports (`dist/core.mjs`, `dist/core.js`)
 - 2,000 条记忆检索基准：`P50 = 1.51ms`, `P95 = 7.17ms`, `Max = 9.95ms`（< 10ms 目标达成）

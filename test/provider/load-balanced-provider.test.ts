@@ -3,8 +3,6 @@ import {
   LoadBalancedProvider,
   normalizeEndpointTargets,
   AIClient,
-  RateLimitError,
-  ProviderError,
 } from "../../src/index.js";
 
 describe("LoadBalancedProvider", () => {
@@ -88,9 +86,7 @@ describe("LoadBalancedProvider", () => {
   });
 
   it("automatically fails over and marks cooldown on 429 RateLimitError", async () => {
-    let callCount = 0;
-    const fetchMock = vi.fn().mockImplementation(async (url: string, opts: any) => {
-      callCount++;
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
       if (url.includes("api-1.com")) {
         // Node 1 triggers 429
         return new Response(JSON.stringify({ message: "Rate limit exceeded" }), {

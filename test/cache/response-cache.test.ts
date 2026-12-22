@@ -59,7 +59,7 @@ describe("ResponseCache & CachedProvider", () => {
           content: `Computed answer ${callCount}: ${req.messages[0].content}`,
         };
       },
-      chatStream: async function* (req) {
+      chatStream: async function* () {
         callCount++;
         yield { delta: `Streamed answer ${callCount}`, done: true };
       },

@@ -43,10 +43,6 @@ function loadDatabaseSyncClass(): any {
   }
 }
 
-function escapeLike(str: string): string {
-  return str.replace(/[%_\\]/g, "\\$&");
-}
-
 function sanitizeFtsQueryTokens(query: string): string[] {
   const cleaned = query.replace(/["'^*()\-:+{}[\]]/g, " ").trim();
   if (!cleaned) return [];

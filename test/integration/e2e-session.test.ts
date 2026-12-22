@@ -2,9 +2,6 @@ import { describe, it, expect } from "vitest";
 import {
   AIClient,
   MemoryStorage,
-  OpenAICompatibleProvider,
-  AnthropicProvider,
-  GeminiProvider,
   type IProvider,
   type ProviderChatRequest,
 } from "../../src/index.js";

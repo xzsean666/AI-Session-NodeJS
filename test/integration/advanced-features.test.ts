@@ -11,7 +11,6 @@ import {
   type IProvider,
   type ProviderChatRequest,
   type ProviderChunkResponse,
-  type KnowledgeChunk,
 } from "../../src/index.js";
 
 describe("Advanced SDK Enhancements & Developer Experience", () => {
@@ -128,7 +127,7 @@ describe("Advanced SDK Enhancements & Developer Experience", () => {
 
   describe("Knowledge: Hybrid Search with Reciprocal Rank Fusion (RRF)", () => {
     it("merges lexical and custom vector search results using RRF ranking", async () => {
-      const mockVectorSearch = async (query: string, limit: number) => {
+      const mockVectorSearch = async (_query: string, _limit: number) => {
         // Vector search returns a semantically matched chunk that has different wording
         return [
           {

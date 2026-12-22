@@ -3,8 +3,6 @@ import {
   AnthropicProvider,
   ProviderManager,
   AuthenticationError,
-  RateLimitError,
-  ProviderError,
 } from "../../../src/index.js";
 
 describe("AnthropicProvider (TASK-007)", () => {

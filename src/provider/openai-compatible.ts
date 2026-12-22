@@ -321,8 +321,6 @@ export class OpenAICompatibleProvider implements IProvider {
       });
     }
 
-    const protocol = this.protocol;
-
     return (async function* () {
       let accumulatedUsage: any = undefined;
       let lastStopReason: string | undefined;

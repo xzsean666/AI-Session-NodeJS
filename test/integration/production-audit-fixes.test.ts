@@ -6,13 +6,11 @@ import {
   extractCodeSkeleton,
   chunkMarkdown,
   extractMarkdownTOC,
-  Session,
   AIClient,
   type IProvider,
   OpenAICompatibleProvider,
   LoadBalancedProvider,
   CachedProvider,
-  KnowledgeManager,
 } from "../../src/index.js";
 
 describe("Production Audit Fixes & Regressions", () => {

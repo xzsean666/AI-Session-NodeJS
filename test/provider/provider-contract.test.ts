@@ -8,10 +8,6 @@ import {
   ProviderError,
   InvalidRequestError,
   type IProvider,
-  type ProviderConfig,
-  type ProviderChatRequest,
-  type ProviderChatResponse,
-  type ProviderChunkResponse,
 } from "../../src/index.js";
 
 describe("Provider Contract & ProviderManager (TASK-005)", () => {
