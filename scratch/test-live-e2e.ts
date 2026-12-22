@@ -90,6 +90,7 @@ async function main() {
     baseUrl,
     apiKey,
     model,
+    reasoning: false as const,
   };
 
   try {
@@ -473,6 +474,7 @@ async function main() {
         baseUrl,
         apiKey,
         model,
+        reasoning: false,
       });
       const extractor = new AsyncMemoryExtractor({
         provider: extractorProvider,

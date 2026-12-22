@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { SQLiteMemoryStorage } from "../../src/storage/sqlite-memory-store.js";
 import { MemoryRetriever, computeDecayFactor } from "../../src/memory/memory-retriever.js";
 import { parseScopedTag } from "../../src/memory/tag-utils.js";
@@ -144,6 +144,192 @@ describe("MemoryRetriever", () => {
     });
     expect(rareHit.memories).toHaveLength(1);
     expect(rareHit.memories[0].memory.summary).toContain("Item 3");
+
+    store.close();
+  });
+
+  it("handles expandQuery, expiresAt, lookbackDays, topK=0, oversized items, vectorSearch, reranker, and failing hooks", async () => {
+    const store = new SQLiteMemoryStorage({ dbPath: ":memory:" });
+    const onMemoryError = vi.fn();
+    const onMemoryRetrieved = vi.fn(() => {
+      throw new Error("hook error must fail open");
+    });
+    const retriever = new MemoryRetriever(store, {}, { onMemoryError, onMemoryRetrieved });
+    const readTags = [parseScopedTag("ops", "u1")];
+    const otherTag = [parseScopedTag("ops", "u2")];
+    const now = Date.now();
+    const day = 86_400_000;
+
+    // expandQuery behavior
+    expect(retriever.expandQuery("上次多少钱？", "部署 Redis Cluster 的月费用")).toContain("redis");
+    expect(retriever.expandQuery("What about it?", "PostgreSQL backup schedule")).toContain("postgresql");
+    const longQuery = "Tell me everything about our Kubernetes autoscaling policy in Tokyo";
+    expect(retriever.expandQuery(longQuery, "unrelated previous topic")).toBe(longQuery);
+    expect(retriever.expandQuery("short")).toBe("short");
+
+    // topK: 0 or empty readTags short-circuits
+    expect((await retriever.retrieve({ query: "redis", readTags, options: { topK: 0 }, now })).memories).toEqual([]);
+    expect((await retriever.retrieve({ query: "redis", readTags: [], now })).memories).toEqual([]);
+
+    // Save expired, valid old, valid fresh, oversized, and cross-tenant records
+    store.save({
+      scope: "user:u1",
+      tags: ["ops"],
+      summary: "Expired sentinel token alpha.",
+      importance: 0.9,
+      contentHash: "exp_1",
+      tokens: 10,
+      keywords: ["sentinel", "alpha"],
+      expiresAt: now - 1000,
+      createdAt: now,
+    });
+    const oldValid = store.save({
+      scope: "user:u1",
+      tags: ["ops"],
+      summary: "Old sentinel token alpha from 40 days ago.",
+      importance: 0.9,
+      contentHash: "old_1",
+      tokens: 10,
+      keywords: ["sentinel", "alpha"],
+      createdAt: now - 40 * day,
+      updatedAt: now - 40 * day,
+    });
+    const freshValid = store.save({
+      scope: "user:u1",
+      tags: ["ops"],
+      summary: "Fresh sentinel token alpha configured.",
+      importance: 0.9,
+      contentHash: "fresh_1",
+      tokens: 10,
+      keywords: ["sentinel", "alpha"],
+      createdAt: now,
+      updatedAt: now,
+    });
+    const otherUser = store.save({
+      scope: "user:u2",
+      tags: ["ops"],
+      summary: "User 2 secret sentinel token alpha.",
+      importance: 1.0,
+      contentHash: "u2_1",
+      tokens: 10,
+      keywords: ["sentinel", "alpha"],
+      createdAt: now,
+    });
+
+    // Add unrelated filler records so IDF does not suppress the sentinel test terms
+    for (let i = 0; i < 6; i++) {
+      store.save({
+        scope: "user:u1",
+        tags: ["ops"],
+        summary: `Unrelated filler entry ${i} about billing reports.`,
+        importance: 0.4,
+        contentHash: `filler_${i}`,
+        tokens: 8,
+        keywords: ["billing", `filler${i}`],
+        createdAt: now,
+      });
+    }
+
+    // Expired excluded; lookbackDays excludes 40-day-old record
+    const recent = await retriever.retrieve({
+      query: "sentinel alpha",
+      readTags,
+      options: { lookbackDays: 7 },
+      now,
+      recordHits: true,
+    });
+    expect(recent.memories.map((m) => m.memory.id)).toEqual([freshValid.id]);
+    expect(onMemoryRetrieved).toHaveBeenCalled();
+
+    // Custom halfLifeDays + floor
+    expect(
+      computeDecayFactor(
+        { kind: "fact", pinned: false, createdAt: now - 100 * day, updatedAt: now - 100 * day },
+        { now, floor: 0.4, halfLifeDays: { fact: 5 } }
+      )
+    ).toBeCloseTo(0.4, 2);
+
+    // Oversized first item skipped while smaller second item still fits
+    const big = store.save({
+      scope: "user:u1",
+      tags: ["ops"],
+      summary: "BudgetTest " + "X".repeat(800),
+      importance: 1.0,
+      contentHash: "big_1",
+      tokens: 220,
+      keywords: ["budgettest"],
+      createdAt: now,
+    });
+    const small = store.save({
+      scope: "user:u1",
+      tags: ["ops"],
+      summary: "BudgetTest compact rule.",
+      importance: 0.6,
+      contentHash: "small_1",
+      tokens: 10,
+      keywords: ["budgettest"],
+      createdAt: now - 1000,
+    });
+    const budgeted = await retriever.retrieve({
+      query: "budgettest",
+      readTags,
+      options: { maxMemoryTokens: 120 },
+      now,
+    });
+    expect(budgeted.memories.map((m) => m.memory.id)).toEqual([small.id]);
+    expect(budgeted.memories.some((m) => m.memory.id === big.id)).toBe(false);
+
+    // vectorSearch fuses in-scope hit and strictly rejects cross-tenant memory IDs
+    const vecHit = await retriever.retrieve({
+      query: "semantic lookup",
+      readTags,
+      options: {
+        minScore: 0.1,
+        vectorSearch: async () => [
+          { memoryId: otherUser.id, score: 0.99 },
+          { memoryId: oldValid.id, score: 0.9 },
+        ],
+      },
+      now,
+    });
+    expect(vecHit.memories.map((m) => m.memory.id)).toEqual([oldValid.id]);
+    expect(vecHit.memories[0].matchedBy).toContain("vector");
+
+    // Failing vectorSearch + failing reranker fail open without throwing
+    const resilient = await retriever.retrieve({
+      query: "sentinel alpha",
+      readTags,
+      options: {
+        vectorSearch: async () => {
+          throw new Error("vec down");
+        },
+        reranker: async () => {
+          throw new Error("rerank down");
+        },
+      },
+      now,
+    });
+    expect(resilient.memories.length).toBeGreaterThanOrEqual(1);
+    expect(onMemoryError.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+    // Cross-tenant read tag isolation check
+    const u2Only = await retriever.retrieve({
+      query: "sentinel alpha",
+      readTags: otherTag,
+      now,
+    });
+    expect(u2Only.memories.map((m) => m.memory.id)).toEqual([otherUser.id]);
+
+    // Reranker reordering works when healthy
+    const reordered = await retriever.retrieve({
+      query: "sentinel alpha",
+      readTags,
+      options: {
+        reranker: async (_q, list) => [...list].reverse(),
+      },
+      now,
+    });
+    expect(reordered.memories[0].memory.id).toBe(oldValid.id);
 
     store.close();
   });

@@ -124,6 +124,83 @@ describe("MemoryStreamFilter", () => {
     expect(res.capturedJson).toBe('{"skip":false,"summary":"ok"}');
   });
 
+  it("handles tilde fences, nested 4-backtick fences, trailing text, overlapping prefixes, emoji splits, and EOF holdback", () => {
+    // Tilde fence protects literal tags
+    const tilde = [
+      "~~~json",
+      `${DEFAULT_MEMORY_START_TAG}{"doc":true}${DEFAULT_MEMORY_END_TAG}`,
+      "~~~",
+      "Visible",
+      `${DEFAULT_MEMORY_START_TAG}{"skip":true}${DEFAULT_MEMORY_END_TAG}`,
+    ].join("\n");
+    const tildeRes = stripMemoryBlock(tilde);
+    expect(tildeRes.cleanText).toContain('{"doc":true}');
+    expect(tildeRes.cleanText).not.toContain('{"skip":true}');
+    expect(tildeRes.capturedJson).toBe('{"skip":true}');
+
+    // 4-backtick fence containing 3-backtick fence keeps protection active until 4 backticks close it
+    const nestedFence = [
+      "````md",
+      "```",
+      `${DEFAULT_MEMORY_START_TAG}{"inside":1}${DEFAULT_MEMORY_END_TAG}`,
+      "```",
+      "still inside",
+      "````",
+      `after${DEFAULT_MEMORY_START_TAG}{"real":2}${DEFAULT_MEMORY_END_TAG}`,
+    ].join("\n");
+    const nestedRes = stripMemoryBlock(nestedFence);
+    expect(nestedRes.cleanText).toContain('{"inside":1}');
+    expect(nestedRes.cleanText).not.toContain('{"real":2}');
+    expect(nestedRes.capturedJson).toBe('{"real":2}');
+
+    // Trailing visible text after end tag (following whitespace swallowed)
+    const trailing = stripMemoryBlock(
+      `A ${DEFAULT_MEMORY_START_TAG}{"skip":true}${DEFAULT_MEMORY_END_TAG}   \n\tB`
+    );
+    expect(trailing.cleanText).toBe("A B");
+    expect(trailing.capturedJson).toBe('{"skip":true}');
+
+    // Overlapping partial prefix immediately before real start tag
+    const overlap = `<<<AI_${DEFAULT_MEMORY_START_TAG}{"ok":1}${DEFAULT_MEMORY_END_TAG}`;
+    const overlapRes = stripMemoryBlock(overlap);
+    expect(overlapRes.cleanText).toBe("<<<AI_");
+    expect(overlapRes.capturedJson).toBe('{"ok":1}');
+
+    // EOF inside MAYBE_START flushes verbatim
+    expect(stripMemoryBlock("check <<<AI_").cleanText).toBe("check <<<AI_");
+    expect(stripMemoryBlock("").cleanText).toBe("");
+
+    // Custom start/end tags & whitespace-only nonce ignored
+    const custom = stripMemoryBlock("Hi[[M]]{\"x\":1}[[/M]]", {
+      startTag: "[[M]]",
+      endTag: "[[/M]]",
+      nonce: "   ",
+    });
+    expect(custom.cleanText).toBe("Hi");
+    expect(custom.capturedJson).toBe('{"x":1}');
+
+    // Multi-byte emoji (UTF-16 surrogate pair) split 1 code-unit at a time
+    const emojiBody = "OK 🚀🎉 测试 👨‍👩‍👧‍👦";
+    const emojiFilter = new MemoryStreamFilter();
+    let emojiOut = "";
+    emojiOut += emojiFilter.push("");
+    for (let i = 0; i < emojiBody.length; i++) {
+      emojiOut += emojiFilter.push(emojiBody[i]);
+    }
+    emojiOut += emojiFilter.push(`${DEFAULT_MEMORY_START_TAG}{"skip":true}${DEFAULT_MEMORY_END_TAG}`);
+    const emojiEnd = emojiFilter.finish();
+    emojiOut += emojiEnd.flushed;
+    expect(emojiOut).toBe(emojiBody);
+    expect(emojiEnd.result.capturedJson).toBe('{"skip":true}');
+
+    // Balanced nested markers inside a block stay captured cleanly without leaking
+    const balanced = `Safe${DEFAULT_MEMORY_START_TAG}{"s":"${DEFAULT_MEMORY_START_TAG}x${DEFAULT_MEMORY_END_TAG}"}${DEFAULT_MEMORY_END_TAG}`;
+    const balancedRes = stripMemoryBlock(balanced);
+    expect(balancedRes.cleanText).toBe("Safe");
+    expect(balancedRes.truncated).toBe(false);
+    expect(balancedRes.hadMemoryBlock).toBe(true);
+  });
+
   it("achieves 0% leakage and 100% body fidelity across 1,000+ randomized chunk-split fuzz cases", () => {
     const rng = createSeededRng(20261222);
     const bodies = [

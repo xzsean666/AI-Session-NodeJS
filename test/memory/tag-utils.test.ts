@@ -2,9 +2,11 @@ import { describe, it, expect } from "vitest";
 import {
   normalizeTagName,
   parseScopedTag,
+  formatScopedTag,
   resolveSessionTags,
   normalizeKeywords,
   extractQueryKeywords,
+  isStopword,
   computeKeywordJaccard,
   computeTextBigramOverlap,
 } from "../../src/memory/tag-utils.js";
@@ -143,6 +145,60 @@ describe("tag-utils", () => {
     it("computes Jaccard and bigram overlap accurately", () => {
       expect(computeKeywordJaccard(["a", "b", "c"], ["a", "b", "c", "d"])).toBeCloseTo(0.75);
       expect(computeTextBigramOverlap("用户偏好暗黑模式", "用户偏好暗黑主题")).toBeGreaterThan(0.5);
+    });
+
+    it("covers boundary conditions for tag names, scoped formats, session tags, keywords, and similarity helpers", () => {
+      // Exact 64-char tag accepted; 65 rejected; single dot and non-string rejected
+      expect(normalizeTagName("a".repeat(64))).toBe("a".repeat(64));
+      expect(() => normalizeTagName(".")).toThrow(InvalidRequestError);
+      expect(() => normalizeTagName(123 as unknown as string)).toThrow(InvalidRequestError);
+
+      // Empty tag / userId rejected; case-insensitive prefixes normalized
+      expect(() => parseScopedTag("", "u1")).toThrow(InvalidRequestError);
+      expect(() => parseScopedTag("coding", "")).toThrow(InvalidRequestError);
+      expect(parseScopedTag("SHARED:Rules", "u1").scope).toBe("shared");
+      expect(parseScopedTag("USER:U1:Prefs", "u1").scope).toBe("user:u1");
+      expect(() => parseScopedTag("user:u1:a:b", "u1")).toThrow(InvalidRequestError);
+      expect(() => parseScopedTag("org:onlyone", "u1")).toThrow(InvalidRequestError);
+      expect(() => parseScopedTag("team:onlyone", "u1")).toThrow(InvalidRequestError);
+      expect(formatScopedTag("user:u1", "coding")).toBe("user:u1:coding");
+
+      // resolveSessionTags defaultTags, fallback ["default"], empty arrays, maxTags boundary, invalid array
+      expect(resolveSessionTags("u1", {}).readTags.map((t) => t.tag)).toEqual(["default"]);
+      expect(resolveSessionTags("u1", { defaultTags: ["global"] }).writeTags.map((t) => t.tag)).toEqual(["global"]);
+      expect(resolveSessionTags("u1", { readTags: [], writeTags: [] })).toEqual({
+        readTags: [],
+        writeTags: [],
+      });
+      expect(resolveSessionTags("u1", { tags: Array.from({ length: 20 }, (_, i) => `t${i}`) }).readTags).toHaveLength(20);
+      expect(() => resolveSessionTags("u1", { readTags: "coding" as unknown as string[] })).toThrow(InvalidRequestError);
+
+      // normalizeKeywords edge cases & overrides
+      expect(normalizeKeywords([])).toEqual([]);
+      expect(normalizeKeywords(["ok", 42 as unknown as string, "a", "abcde", "valid1", "valid2"], {
+        minLength: 3,
+        maxLength: 5,
+        maxCount: 2,
+      })).toEqual(["abcde"]);
+      expect(isStopword("The")).toBe(true);
+      expect(isStopword("谢谢")).toBe(true);
+      expect(isStopword("sqlite")).toBe(false);
+
+      // extractQueryKeywords noise/empty/single-CJK & cap
+      expect(extractQueryKeywords("")).toEqual([]);
+      expect(extractQueryKeywords("!!! ??? ...")).toEqual([]);
+      expect(extractQueryKeywords("你好 谢谢")).toEqual([]);
+      expect(extractQueryKeywords("我")).toEqual([]);
+      expect(extractQueryKeywords("人工智能大模型检索增强生成系统优化架构设计方案", { maxCount: 6 })).toHaveLength(6);
+
+      // Similarity edge cases
+      expect(computeKeywordJaccard([], [])).toBe(1);
+      expect(computeKeywordJaccard(["a"], [])).toBe(0);
+      expect(computeKeywordJaccard(["a"], ["b"])).toBe(0);
+      expect(computeTextBigramOverlap("", "")).toBe(1);
+      expect(computeTextBigramOverlap("abc", "")).toBe(0);
+      expect(computeTextBigramOverlap("a", "b")).toBe(0);
+      expect(computeTextBigramOverlap("Hello  World", "hello world")).toBe(1);
     });
   });
 });

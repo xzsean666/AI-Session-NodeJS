@@ -243,6 +243,101 @@ function runMemoryStorageContract(
         cleanup?.();
       }
     });
+
+    it("filters expiresAt, lookbackDays, list facets, empty queries, and soft vs hard clearTag consistently", async () => {
+      const { store, cleanup } = createStore();
+      try {
+        await store.init();
+        const now = Date.now();
+        const day = 86_400_000;
+
+        // Empty query guards
+        expect(await store.queryByKeywords({ scope: "user:u1", tags: [], keywords: ["x"] })).toEqual([]);
+        expect(await store.queryByKeywords({ scope: "user:u1", tags: ["t"], keywords: [] })).toEqual([]);
+        expect(await store.queryByFTS({ scope: "user:u1", tags: [], query: "x" })).toEqual([]);
+        expect(await store.queryByFTS({ scope: "user:u1", tags: ["t"], query: "!!!" })).toEqual([]);
+        expect(await store.update("nope", { summary: "x" })).toBeNull();
+        expect(await store.delete("nope")).toBe(false);
+
+        const activeFresh = await store.save({
+          scope: "user:u1",
+          tags: ["t1", "t2"],
+          summary: "Alpha active fresh record",
+          kind: "rule",
+          pinned: true,
+          contentHash: "e_fresh",
+          tokens: 10,
+          keywords: ["alpha", "fresh"],
+          createdAt: now,
+          updatedAt: now,
+        });
+        await store.save({
+          scope: "user:u1",
+          tags: ["t1"],
+          summary: "Alpha expired record",
+          kind: "episode",
+          contentHash: "e_exp",
+          tokens: 10,
+          keywords: ["alpha", "expired"],
+          expiresAt: now - 5000,
+          createdAt: now,
+        });
+        await store.save({
+          scope: "user:u1",
+          tags: ["t1"],
+          summary: "Alpha old record",
+          kind: "fact",
+          contentHash: "e_old",
+          tokens: 10,
+          keywords: ["alpha", "old"],
+          createdAt: now - 30 * day,
+        });
+
+        // expiresAt & lookbackDays
+        const kwRecent = await store.queryByKeywords({
+          scope: "user:u1",
+          tags: ["t1"],
+          keywords: ["alpha"],
+          lookbackDays: 7,
+          now,
+        });
+        expect(kwRecent.map((h) => h.memory.id)).toEqual([activeFresh.id]);
+
+        if ("supportsFTS5" in store && typeof (store as any).supportsFTS5 === "function" && (store as any).supportsFTS5()) {
+          const ftsRecent = await store.queryByFTS({
+            scope: "user:u1",
+            tags: ["t1"],
+            query: "alpha",
+            lookbackDays: 7,
+            now,
+          });
+          expect(ftsRecent.map((h) => h.memory.id)).toEqual([activeFresh.id]);
+        }
+
+        // list() filters
+        expect(await store.list({ scope: "user:u1", kind: ["rule", "episode"] })).toHaveLength(2);
+        expect(await store.list({ scope: "user:u1", pinned: true })).toHaveLength(1);
+        expect(await store.list({ scope: "user:u1", since: now - day, until: now + day })).toHaveLength(2);
+        expect(await store.list({ scope: "user:u1", limit: 1, offset: 1 })).toHaveLength(1);
+
+        // Multi-tag record rename/merge preserves sibling tag
+        await store.renameTag("user:u1", "t2", "t3");
+        expect((await store.getById(activeFresh.id))?.tags.sort()).toEqual(["t1", "t3"]);
+
+        // Soft clearTag detaches t1 from multi-tag record (keeping it alive under t3)
+        // and soft-deletes the 2 single-tag records
+        expect(await store.clearTag("user:u1", "t1", false)).toBe(3);
+        const keptMultiTag = await store.getById(activeFresh.id);
+        expect(keptMultiTag?.status).toBe("active");
+        expect(keptMultiTag?.tags).toEqual(["t3"]);
+        const statsAfterSoft = await store.getStats("user:u1", "t1");
+        expect(statsAfterSoft.activeMemories).toBe(0);
+        expect(statsAfterSoft.deletedMemories).toBe(2);
+      } finally {
+        await store.close();
+        cleanup?.();
+      }
+    });
   });
 }
 
@@ -315,5 +410,31 @@ describe("SQLiteMemoryStorage connection modes", () => {
     const fts = s2.queryByFTS({ scope: "user:u1", tags: ["persist"], query: "restart" });
     expect(fts).toHaveLength(1);
     s2.close();
+  });
+
+  it("handles >400 candidate IDs in SQLite queryByKeywords chunked SQL lookup", () => {
+    const store = new SQLiteMemoryStorage({ dbPath: ":memory:" });
+    const now = Date.now();
+    for (let i = 0; i < 450; i++) {
+      store.save({
+        scope: "user:big",
+        tags: ["bulk"],
+        summary: `Bulk entry ${i}`,
+        contentHash: `bulk_${i}`,
+        tokens: 5,
+        keywords: ["commonbulk", `k_${i}`],
+        createdAt: now + i,
+      });
+    }
+    const hits = store.queryByKeywords({
+      scope: "user:big",
+      tags: ["bulk"],
+      keywords: ["commonbulk"],
+      limit: 25,
+      now: now + 1000,
+    });
+    expect(hits).toHaveLength(25);
+    expect(hits[0].memory.summary).toBe("Bulk entry 449");
+    store.close();
   });
 });

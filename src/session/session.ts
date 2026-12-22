@@ -119,7 +119,6 @@ export class Session {
 
     // Configure persistent memory if enabled on this session
     if (options.memory && options.memoryManager) {
-      this.memoryManager = options.memoryManager;
       let memOpts: SessionMemoryOptions;
       if (options.memory === true) {
         memOpts = { enabled: true };
@@ -130,6 +129,7 @@ export class Session {
       }
 
       if (memOpts.enabled !== false) {
+        this.memoryManager = options.memoryManager;
         const allowSharedWrite =
           memOpts.allowSharedWrite ??
           memOpts.security?.allowSharedWrite ??

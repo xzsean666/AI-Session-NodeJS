@@ -183,4 +183,131 @@ describe("Reasoning / Thinking Mode Control", () => {
     expect(out.join("")).toBe("visible");
     expect(thoughts).toHaveLength(0);
   });
+
+  it("covers object-form resolveReasoningSetting variants, empty content no-leak, customOptions precedence, and Anthropic/Gemini streaming suppression", async () => {
+    expect(resolveReasoningSetting({ effort: "none" })).toEqual({
+      enabled: false,
+      effort: "none",
+      budgetTokens: 0,
+    });
+    expect(resolveReasoningSetting({ budgetTokens: 0 })).toEqual({
+      enabled: false,
+      effort: "none",
+      budgetTokens: 0,
+    });
+    expect(resolveReasoningSetting({ enabled: false, effort: "high" })).toEqual({
+      enabled: false,
+      effort: "none",
+      budgetTokens: 0,
+    });
+    expect(resolveReasoningSetting({})).toEqual({
+      enabled: true,
+      effort: undefined,
+      budgetTokens: undefined,
+    });
+
+    // OpenAI: reasoning: false never leaks reasoning_content into content when content is empty,
+    // and respects explicit customOptions.reasoning_effort without overwriting
+    let seenPayload: any;
+    const oai = new OpenAICompatibleProvider({
+      protocol: "openai",
+      baseUrl: "https://api.example.com/v1",
+      apiKey: "k",
+      model: "m",
+      reasoning: false,
+      fetch: async (_u, init) => {
+        seenPayload = JSON.parse(String(init?.body));
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: "",
+                  reasoning_content: "should not leak",
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      },
+    });
+    const oaiRes = await oai.chat({
+      messages: [{ role: "user", content: "hi" }],
+      customOptions: { reasoning_effort: "low" },
+    });
+    expect(seenPayload.reasoning_effort).toBe("low");
+    expect(oaiRes.content).toBe("");
+    expect(oaiRes.reasoning).toBeUndefined();
+
+    // Anthropic streaming suppresses thinking deltas when reasoning: false
+    const anthSse =
+      'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hidden"}}\n\n' +
+      'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"visible"}}\n\n' +
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n';
+    let anthStreamPayload: any;
+    const anth = new AnthropicProvider({
+      protocol: "anthropic",
+      baseUrl: "https://api.anthropic.com",
+      apiKey: "k",
+      model: "claude",
+      fetch: async (_u, init) => {
+        anthStreamPayload = JSON.parse(String(init?.body));
+        return new Response(anthSse, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      },
+    });
+    let anthText = "";
+    let anthThoughts = "";
+    for await (const ch of await anth.chatStream({
+      messages: [{ role: "user", content: "hi" }],
+      reasoning: false,
+    })) {
+      anthText += ch.delta;
+      anthThoughts += ch.reasoning ?? "";
+    }
+    expect(anthStreamPayload.thinking).toEqual({ type: "disabled" });
+    expect(anthText).toBe("visible");
+    expect(anthThoughts).toBe("");
+
+    // Gemini streaming suppresses thought parts when reasoning: false, and omits thinkingConfig for bare reasoning: true
+    const gemSse =
+      'data: {"candidates":[{"content":{"parts":[{"text":"hidden","thought":true},{"text":"gem"}]}}]}\n\n';
+    let gemPayloads: any[] = [];
+    const gem = new GeminiProvider({
+      protocol: "gemini",
+      baseUrl: "https://generativelanguage.googleapis.com",
+      apiKey: "k",
+      model: "gemini-2.5-flash",
+      fetch: async (_u, init) => {
+        gemPayloads.push(JSON.parse(String(init?.body)));
+        return new Response(gemSse, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      },
+    });
+    let gemText = "";
+    let gemThoughts = "";
+    for await (const ch of await gem.chatStream({
+      messages: [{ role: "user", content: "hi" }],
+      reasoning: false,
+    })) {
+      gemText += ch.delta;
+      gemThoughts += ch.reasoning ?? "";
+    }
+    expect(gemPayloads[0].generationConfig.thinkingConfig).toEqual({ thinkingBudget: 0 });
+    expect(gemText).toBe("gem");
+    expect(gemThoughts).toBe("");
+
+    gemText = "";
+    gemThoughts = "";
+    for await (const ch of await gem.chatStream({
+      messages: [{ role: "user", content: "hi" }],
+      reasoning: true,
+    })) {
+      gemText += ch.delta;
+      gemThoughts += ch.reasoning ?? "";
+    }
+    expect(gemPayloads[1].generationConfig?.thinkingConfig).toBeUndefined();
+    expect(gemText).toBe("gem");
+    expect(gemThoughts).toBe("hidden");
+  });
 });

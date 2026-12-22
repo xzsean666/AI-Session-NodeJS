@@ -167,4 +167,202 @@ describe("MemoryManager", () => {
     await manager.close();
     await manager2.close();
   });
+
+  it("handles mixed-scope partial denial, L1 hash/Jaccard merges, L2 pinned protection, and tag lifecycle ops", async () => {
+    const reportedErrors: string[] = [];
+    const store = new SQLiteMemoryStorage({ dbPath: ":memory:" });
+    const manager = new MemoryManager(store, {
+      retention: { enableConflictResolution: true, maxEntriesPerTag: 2 },
+      hooks: {
+        onMemoryError: (info) => reportedErrors.push(info.stage),
+      },
+    });
+
+    // Empty tags -> []
+    expect(
+      await manager.ingest({
+        summary: "No tags",
+        keywords: ["none"],
+        kind: "fact",
+        importance: 0.5,
+        tags: [],
+      })
+    ).toEqual([]);
+
+    // Mixed private + shared tags when allowSharedWrite: false denies shared & still writes private
+    const partial = await manager.ingest({
+      summary: "Keep private tag only",
+      keywords: ["private", "only"],
+      kind: "rule",
+      importance: 0.6,
+      pinned: true,
+      tags: [parseScopedTag("priv", "u1"), parseScopedTag("shared:forbidden", "u1")],
+    });
+    expect(partial).toHaveLength(1);
+    expect(partial[0].scope).toBe("user:u1");
+    expect(reportedErrors).toContain("ingest");
+
+    // Exact contentHash dedup merges tags, keeps pinned=true, and raises importance
+    const hashMerged = await manager.ingest({
+      summary: "  keep private tag ONLY  ",
+      keywords: ["extra_kw"],
+      kind: "rule",
+      importance: 0.95,
+      tags: [parseScopedTag("priv2", "u1")],
+    });
+    expect(hashMerged[0].id).toBe(partial[0].id);
+    expect(hashMerged[0].tags.sort()).toEqual(["priv", "priv2"]);
+    expect(hashMerged[0].importance).toBe(0.95);
+    expect(hashMerged[0].pinned).toBe(true);
+
+    // Pinned memory is NEVER superseded by L2 conflict resolution
+    const afterHint = await manager.ingest({
+      summary: "Trying to replace pinned private rule",
+      keywords: ["replace", "pinned"],
+      kind: "rule",
+      importance: 1.0,
+      supersedesHint: "Keep private tag only",
+      tags: [parseScopedTag("priv", "u1")],
+    });
+    expect(afterHint[0].supersedesId).toBeUndefined();
+    expect((await manager.getById(partial[0].id))?.status).toBe("active");
+
+    // L1 near-duplicate merge picks the longer summary
+    const mA = (await manager.add({
+      userId: "u1",
+      tags: ["docs"],
+      summary: "Service uses Redis Cluster for cache layer.",
+      keywords: ["service", "redis", "cluster", "cache"],
+    }))[0];
+    const mB = (await manager.add({
+      userId: "u1",
+      tags: ["docs"],
+      summary: "Service uses Redis Cluster for cache layer with TLS enabled.",
+      keywords: ["service", "redis", "cluster", "cache"],
+    }))[0];
+    expect(mB.id).toBe(mA.id);
+    expect(mB.summary).toContain("TLS enabled");
+
+    // Validation errors
+    await expect(manager.add({ userId: "u1", tags: ["x"], summary: "   " })).rejects.toThrow(
+      InvalidRequestError
+    );
+    await expect(manager.search({ query: "redis", tags: ["docs"] })).rejects.toThrow(
+      InvalidRequestError
+    );
+
+    // update() recomputes tokens & contentHash; non-existent returns null/false
+    expect(await manager.update("missing-id", { summary: "x" })).toBeNull();
+    expect(await manager.delete("missing-id")).toBe(false);
+    const updated = await manager.update(mA.id, { summary: "Short updated text." });
+    expect(updated?.contentHash).not.toBe(mA.contentHash);
+    expect((await manager.pin(mA.id, true))?.pinned).toBe(true);
+
+    // Tag rename / merge / clear / prune
+    expect(await manager.renameTag("user:u1", "docs", "infra")).toBe(1);
+    expect(await manager.mergeTags("user:u1", ["infra"], "platform")).toBe(1);
+    expect((await manager.list({ scope: "user:u1", tags: ["platform"] }))).toHaveLength(1);
+    expect((await manager.getEvents(mA.id)).some((e) => e.action === "merge")).toBe(true);
+
+    // prune() globally archives excess unpinned entries
+    await manager.add({ userId: "u1", tags: ["cap"], summary: "Cap item one", keywords: ["one"] });
+    await manager.add({ userId: "u1", tags: ["cap"], summary: "Cap item two", keywords: ["two"] });
+    await manager.add({ userId: "u1", tags: ["cap"], summary: "Cap item three", keywords: ["three"] });
+    const statsCap = await manager.getStats("user:u1", "cap");
+    expect(statsCap.activeMemories).toBeLessThanOrEqual(2);
+    expect(statsCap.archivedMemories).toBeGreaterThanOrEqual(1);
+
+    // clearTag soft vs hard
+    expect(await manager.clearTag("user:u1", "cap", false)).toBeGreaterThanOrEqual(1);
+    expect((await manager.list({ scope: "user:u1", tags: ["cap"], status: "active" }))).toHaveLength(0);
+
+    await manager.close();
+  });
+
+  it("supports consolidate() with LLM provider, fallback on provider failure, export includeInactive, and import validation", async () => {
+    const store = new SQLiteMemoryStorage({ dbPath: ":memory:" });
+    const manager = new MemoryManager(store, {
+      retention: { enableConflictResolution: false },
+    });
+
+    await expect(manager.consolidate({ scope: "", tag: "notes" })).rejects.toThrow(
+      InvalidRequestError
+    );
+
+    // Conflict resolution disabled -> supersedesHint does NOT supersede
+    await manager.add({
+      userId: "u1",
+      tags: ["notes"],
+      summary: "Cluster uses Node 22 runtime.",
+      keywords: ["cluster", "node", "runtime"],
+    });
+    await manager.add({
+      userId: "u1",
+      tags: ["notes"],
+      summary: "Cluster uses Node 24 runtime in production.",
+      keywords: ["cluster", "node", "runtime", "production"],
+      supersedesHint: "Node 22",
+    });
+    expect((await manager.list({ scope: "user:u1", tags: ["notes"], status: "active" }))).toHaveLength(2);
+
+    // LLM provider consolidation success
+    const llmMerge = await manager.consolidate({
+      scope: "user:u1",
+      tag: "notes",
+      provider: {
+        protocol: "openai",
+        chat: async () => ({
+          role: "assistant",
+          content: "Cluster upgraded from Node 22 to Node 24 in production.",
+        }),
+        chatStream: async function* () {
+          yield { delta: "", done: true };
+        },
+      },
+    });
+    expect(llmMerge.createdIds).toHaveLength(1);
+    expect((await manager.getById(llmMerge.createdIds[0]))?.summary).toContain("upgraded from Node 22 to Node 24");
+
+    // Provider failure falls back cleanly to heuristic longest-summary merge
+    await manager.add({
+      userId: "u1",
+      tags: ["fallback"],
+      summary: "Cache TTL is 60 seconds.",
+      keywords: ["cache", "ttl", "seconds"],
+    });
+    await manager.add({
+      userId: "u1",
+      tags: ["fallback"],
+      summary: "Cache TTL is 60 seconds for public endpoints.",
+      keywords: ["cache", "ttl", "seconds", "public"],
+    });
+    const fbMerge = await manager.consolidate({
+      scope: "user:u1",
+      tag: "fallback",
+      provider: {
+        protocol: "openai",
+        chat: async () => {
+          throw new Error("provider outage");
+        },
+        chatStream: async function* () {
+          yield { delta: "", done: true };
+        },
+      },
+    });
+    expect(fbMerge.createdIds).toHaveLength(1);
+    expect((await manager.getById(fbMerge.createdIds[0]))?.summary).toContain("public endpoints");
+
+    // export includeInactive shows superseded entries
+    const activeOnly = await manager.export({ scope: "user:u1", format: "json", includeInactive: false });
+    const withInactive = await manager.export({ scope: "user:u1", format: "json", includeInactive: true });
+    expect(JSON.parse(withInactive).length).toBeGreaterThan(JSON.parse(activeOnly).length);
+
+    // import validation & dedup
+    await expect(manager.import("{}")).rejects.toThrow(InvalidRequestError);
+    expect(await manager.import(activeOnly)).toBe(0); // all already exist by contentHash
+    expect(await manager.import([{ invalid: true } as any])).toBe(0);
+
+    await manager.rebuildIndex();
+    await manager.close();
+  });
 });
