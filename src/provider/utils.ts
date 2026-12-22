@@ -4,6 +4,8 @@ import {
   ProviderError,
 } from "../types/errors.js";
 import type { ProviderConfig, ProviderChatRequest, ReasoningEffort, ReasoningSetting } from "../types/provider.js";
+import type { AIClientHooks, Logger } from "../types/telemetry.js";
+import { safeInvokeHook } from "../types/telemetry.js";
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 
@@ -203,6 +205,12 @@ export function sleepWithSignal(ms: number, signal?: AbortSignal | null): Promis
   });
 }
 
+export interface ProviderRetryContext {
+  protocol?: string;
+  hooks?: AIClientHooks;
+  logger?: Logger;
+}
+
 /**
  * Resilient fetch wrapper with automatic retry on transient errors (429 rate limit, 500/502/503/504)
  * and network connection drops with exponential backoff, jitter, connection release, and AbortSignal awareness.
@@ -213,7 +221,8 @@ export async function fetchWithRetry(
   options: RequestInit,
   maxRetries: number = 2,
   baseDelayMs: number = 1500,
-  timeoutMs: number = 0
+  timeoutMs: number = 0,
+  retryContext?: ProviderRetryContext
 ): Promise<Response> {
   let attempt = 0;
   while (true) {
@@ -265,6 +274,19 @@ export async function fetchWithRetry(
         timeoutErr.name = "TimeoutError";
         if (attempt <= maxRetries) {
           const delay = Math.min(baseDelayMs * Math.pow(1.5, attempt - 1), 10000) + Math.floor(Math.random() * 150);
+          safeInvokeHook(retryContext?.hooks?.onRetry, {
+            protocol: retryContext?.protocol ?? "unknown",
+            url,
+            attempt,
+            maxRetries,
+            delayMs: delay,
+            reason: "timeout",
+          });
+          retryContext?.logger?.warn?.("Retrying provider request after timeout", {
+            protocol: retryContext?.protocol,
+            attempt,
+            delayMs: delay,
+          });
           await sleepWithSignal(delay, options.signal);
           continue;
         }
@@ -280,6 +302,19 @@ export async function fetchWithRetry(
       }
       if (attempt <= maxRetries) {
         const delay = Math.min(baseDelayMs * Math.pow(1.5, attempt - 1), 10000) + Math.floor(Math.random() * 150);
+        safeInvokeHook(retryContext?.hooks?.onRetry, {
+          protocol: retryContext?.protocol ?? "unknown",
+          url,
+          attempt,
+          maxRetries,
+          delayMs: delay,
+          reason: "network_error",
+        });
+        retryContext?.logger?.warn?.("Retrying provider request after network error", {
+          protocol: retryContext?.protocol,
+          attempt,
+          delayMs: delay,
+        });
         await sleepWithSignal(delay, options.signal);
         continue;
       }
@@ -304,6 +339,21 @@ export async function fetchWithRetry(
       const delay = retryAfterMs !== undefined
         ? Math.min(retryAfterMs, 30000)
         : Math.min(baseDelayMs * Math.pow(1.5, attempt - 1), 10000) + Math.floor(Math.random() * 150);
+      safeInvokeHook(retryContext?.hooks?.onRetry, {
+        protocol: retryContext?.protocol ?? "unknown",
+        url,
+        attempt,
+        maxRetries,
+        delayMs: delay,
+        statusCode: response.status,
+        reason: "http_status",
+      });
+      retryContext?.logger?.warn?.("Retrying provider request after HTTP error", {
+        protocol: retryContext?.protocol,
+        statusCode: response.status,
+        attempt,
+        delayMs: delay,
+      });
       await sleepWithSignal(delay, options.signal);
       continue;
     }
@@ -322,10 +372,14 @@ export async function executeProviderFetch(
   options: RequestInit,
   retries: number,
   retryDelayMs: number,
-  timeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS
+  timeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS,
+  retryContext?: ProviderRetryContext
 ): Promise<Response> {
   try {
-    return await fetchWithRetry(fetchFn, endpoint, options, retries, retryDelayMs, timeoutMs);
+    return await fetchWithRetry(fetchFn, endpoint, options, retries, retryDelayMs, timeoutMs, {
+      protocol,
+      ...retryContext,
+    });
   } catch (err: unknown) {
     if (err instanceof Error && err.name === "AbortError") {
       throw err;

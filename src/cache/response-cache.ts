@@ -5,6 +5,8 @@ import type {
   ProviderChatResponse,
   ProviderChunkResponse,
 } from "../types/provider.js";
+import type { AIClientHooks, CacheStats } from "../types/telemetry.js";
+import { safeInvokeHook } from "../types/telemetry.js";
 import { resolveReasoningSetting } from "../provider/utils.js";
 
 export interface ResponseCacheOptions {
@@ -52,6 +54,9 @@ export class ResponseCache {
   private readonly defaultTtlMs: number;
   private readonly maxEntries: number;
   private readonly customKeyGen?: (request: ProviderChatRequest, protocol: string) => string;
+  private hits = 0;
+  private misses = 0;
+  private evictions = 0;
 
   constructor(options: ResponseCacheOptions = {}) {
     this.defaultTtlMs = options.ttlMs ?? 5 * 60 * 1000;
@@ -98,13 +103,18 @@ export class ResponseCache {
    */
   get(key: string): ProviderChatResponse | undefined {
     const entry = this.map.get(key);
-    if (!entry) return undefined;
-
-    if (entry.expiresAt > 0 && Date.now() > entry.expiresAt) {
-      this.map.delete(key);
+    if (!entry) {
+      this.misses++;
       return undefined;
     }
 
+    if (entry.expiresAt > 0 && Date.now() > entry.expiresAt) {
+      this.map.delete(key);
+      this.misses++;
+      return undefined;
+    }
+
+    this.hits++;
     // Refresh LRU order (delete & re-insert)
     this.map.delete(key);
     this.map.set(key, entry);
@@ -141,6 +151,7 @@ export class ResponseCache {
       const oldestKey = this.map.keys().next().value;
       if (oldestKey !== undefined) {
         this.map.delete(oldestKey);
+        this.evictions++;
       }
     }
 
@@ -161,7 +172,13 @@ export class ResponseCache {
    * Check if a key is present and not expired.
    */
   has(key: string): boolean {
-    return this.get(key) !== undefined;
+    const entry = this.map.get(key);
+    if (!entry) return false;
+    if (entry.expiresAt > 0 && Date.now() > entry.expiresAt) {
+      this.map.delete(key);
+      return false;
+    }
+    return true;
   }
 
   /**
@@ -172,10 +189,28 @@ export class ResponseCache {
   }
 
   /**
-   * Clear all cache entries.
+   * Clear all cache entries and reset hit/miss counters.
    */
   clear(): void {
     this.map.clear();
+    this.hits = 0;
+    this.misses = 0;
+    this.evictions = 0;
+  }
+
+  /**
+   * Return cache utilization statistics (hits, misses, evictions, hitRate).
+   */
+  getStats(): CacheStats {
+    const total = this.hits + this.misses;
+    return {
+      hits: this.hits,
+      misses: this.misses,
+      evictions: this.evictions,
+      size: this.map.size,
+      maxEntries: this.maxEntries,
+      hitRate: total > 0 ? this.hits / total : 0,
+    };
   }
 
   /**
@@ -193,10 +228,16 @@ export class CachedProvider implements IProvider {
   public readonly protocol: string;
   private readonly provider: IProvider;
   private readonly cache: ResponseCache;
+  private readonly hooks?: AIClientHooks;
 
-  constructor(provider: IProvider, options?: ResponseCacheOptions | ResponseCache) {
+  constructor(
+    provider: IProvider,
+    options?: ResponseCacheOptions | ResponseCache,
+    hooks?: AIClientHooks
+  ) {
     this.protocol = provider.protocol;
     this.provider = provider;
+    this.hooks = hooks;
     if (options instanceof ResponseCache) {
       this.cache = options;
     } else {
@@ -234,6 +275,12 @@ export class CachedProvider implements IProvider {
       key = this.cache.generateKey(request, this.protocol);
       const cached = this.cache.get(key);
       if (cached) {
+        safeInvokeHook(this.hooks?.onCacheHit, {
+          protocol: this.protocol,
+          model: request.model,
+          key,
+          streaming: false,
+        });
         return cached;
       }
     }
@@ -255,6 +302,12 @@ export class CachedProvider implements IProvider {
       key = this.cache.generateKey(request, this.protocol);
       const cached = this.cache.get(key);
       if (cached) {
+        safeInvokeHook(this.hooks?.onCacheHit, {
+          protocol: this.protocol,
+          model: request.model,
+          key,
+          streaming: true,
+        });
         return (async function* () {
           // Playback cached reasoning and content in chunks
           if (cached.reasoning) {

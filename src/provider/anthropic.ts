@@ -6,6 +6,7 @@ import type {
   ProviderChunkResponse,
   Usage,
 } from "../types/provider.js";
+import type { ToolCall } from "../types/message.js";
 import { ProviderError, InvalidRequestError } from "../types/errors.js";
 import {
   handleProviderHttpError,
@@ -72,6 +73,35 @@ export class AnthropicProvider implements IProvider {
         } else {
           system = `${system}\n\n${txt}`;
         }
+      } else if (msg.role === "tool") {
+        const text = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
+        messages.push({
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: msg.toolCallId ?? "",
+              content: text,
+            },
+          ],
+        });
+      } else if (msg.role === "assistant" && msg.toolCalls && msg.toolCalls.length > 0) {
+        const parts: Array<any> = [];
+        if (typeof msg.content === "string" && msg.content.length > 0) {
+          parts.push({ type: "text", text: msg.content });
+        }
+        for (const tc of msg.toolCalls) {
+          parts.push({
+            type: "tool_use",
+            id: tc.id,
+            name: tc.name,
+            input: tc.arguments ?? {},
+          });
+        }
+        messages.push({
+          role: "assistant",
+          content: parts,
+        });
       } else {
         let content: any = msg.content;
         if (Array.isArray(msg.content)) {
@@ -184,6 +214,23 @@ export class AnthropicProvider implements IProvider {
       payload.temperature = request.temperature;
     }
 
+    if (request.tools && request.tools.length > 0 && payload.tools === undefined && request.toolChoice !== "none") {
+      payload.tools = request.tools.map((t) => ({
+        name: t.name,
+        description: t.description,
+        input_schema: t.parameters ?? { type: "object", properties: {} },
+      }));
+      if (request.toolChoice && payload.tool_choice === undefined) {
+        if (request.toolChoice === "auto") {
+          payload.tool_choice = { type: "auto" };
+        } else if (request.toolChoice === "required") {
+          payload.tool_choice = { type: "any" };
+        } else if (typeof request.toolChoice === "object") {
+          payload.tool_choice = { type: "tool", name: request.toolChoice.name };
+        }
+      }
+    }
+
     const response = await executeProviderFetch(
       fetchFn,
       this.protocol,
@@ -196,7 +243,8 @@ export class AnthropicProvider implements IProvider {
       },
       retries,
       retryDelayMs,
-      timeoutMs
+      timeoutMs,
+      { hooks: this.config.hooks, logger: this.config.logger }
     );
 
     if (!response.ok) {
@@ -228,6 +276,19 @@ export class AnthropicProvider implements IProvider {
         ? undefined
         : joinedThinking || undefined;
 
+    const toolUseBlocks = blocks.filter((c) => c && c.type === "tool_use");
+    const toolCalls: ToolCall[] | undefined =
+      toolUseBlocks.length > 0
+        ? toolUseBlocks.map((b, idx) => ({
+            id: b.id || `toolu_${idx}`,
+            name: b.name || "",
+            arguments:
+              b.input && typeof b.input === "object" && !Array.isArray(b.input)
+                ? (b.input as Record<string, unknown>)
+                : {},
+          }))
+        : undefined;
+
     let usage: Usage | undefined;
     if (data.usage) {
       const input = data.usage.input_tokens ?? 0;
@@ -243,6 +304,8 @@ export class AnthropicProvider implements IProvider {
       role: "assistant",
       content: textContent,
       reasoning: thinkingContent,
+      toolCalls,
+      stopReason: data.stop_reason ?? undefined,
       usage,
       raw: data,
     };
@@ -297,6 +360,23 @@ export class AnthropicProvider implements IProvider {
       payload.temperature = request.temperature;
     }
 
+    if (request.tools && request.tools.length > 0 && payload.tools === undefined && request.toolChoice !== "none") {
+      payload.tools = request.tools.map((t) => ({
+        name: t.name,
+        description: t.description,
+        input_schema: t.parameters ?? { type: "object", properties: {} },
+      }));
+      if (request.toolChoice && payload.tool_choice === undefined) {
+        if (request.toolChoice === "auto") {
+          payload.tool_choice = { type: "auto" };
+        } else if (request.toolChoice === "required") {
+          payload.tool_choice = { type: "any" };
+        } else if (typeof request.toolChoice === "object") {
+          payload.tool_choice = { type: "tool", name: request.toolChoice.name };
+        }
+      }
+    }
+
     const response = await executeProviderFetch(
       fetchFn,
       this.protocol,
@@ -309,7 +389,8 @@ export class AnthropicProvider implements IProvider {
       },
       retries,
       retryDelayMs,
-      timeoutMs
+      timeoutMs,
+      { hooks: this.config.hooks, logger: this.config.logger }
     );
 
     if (!response.ok) {

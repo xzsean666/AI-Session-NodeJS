@@ -304,16 +304,6 @@ export class SQLiteMemoryStorage implements IMemoryStorage {
       // ignore if restricted
     }
 
-    try {
-      const row = this.db.prepare("PRAGMA user_version;").get() as { user_version?: number } | undefined;
-      const version = Number(row?.user_version ?? 0);
-      if (version < MEMORY_SCHEMA_VERSION) {
-        this.db.exec(`PRAGMA user_version = ${MEMORY_SCHEMA_VERSION};`);
-      }
-    } catch {
-      // ignore
-    }
-
     this.initialized = true;
   }
 

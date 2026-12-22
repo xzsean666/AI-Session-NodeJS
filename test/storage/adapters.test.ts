@@ -1,0 +1,219 @@
+import { describe, it, expect } from "vitest";
+import {
+  D1Storage,
+  InvalidRequestError,
+  PostgresStorage,
+  RedisStorage,
+  SessionNotFoundError,
+  type D1LikeDatabase,
+  type PgLikePool,
+  type RedisLikeClient,
+  type SessionData,
+} from "../../src/index.js";
+
+function makeSession(userId: string, sessionId: string, text: string, ts = 1000): SessionData {
+  return {
+    userId,
+    sessionId,
+    systemContext: "sys",
+    messages: [{ id: `m_${ts}`, role: "user", content: text, createdAt: ts }],
+    createdAt: ts,
+    updatedAt: ts,
+  };
+}
+
+describe("Built-in Distributed Storage Adapters", () => {
+  it("RedisStorage supports CRUD, TTL, lazy expired index cleanup, search, and pagination (ioredis & node-redis style)", async () => {
+    const kv = new Map<string, string>();
+    const sets = new Map<string, Set<string>>();
+    const ttls = new Map<string, number>();
+
+    const mockRedis: RedisLikeClient = {
+      get: async (k) => kv.get(k) ?? null,
+      set: async (k, v, mode, sec) => {
+        kv.set(k, v);
+        if (mode === "EX" && typeof sec === "number") ttls.set(k, sec);
+        return "OK";
+      },
+      del: async (...keys) => {
+        let n = 0;
+        for (const k of keys) if (kv.delete(k)) n++;
+        return n;
+      },
+      exists: async (...keys) => keys.filter((k) => kv.has(k)).length,
+      sAdd: async (k, m) => {
+        const s = sets.get(k) ?? new Set<string>();
+        s.add(m);
+        sets.set(k, s);
+        return 1;
+      },
+      sRem: async (k, m) => (sets.get(k)?.delete(m) ? 1 : 0),
+      sMembers: async (k) => Array.from(sets.get(k) ?? []),
+      mGet: async (keys) => keys.map((k) => kv.get(k) ?? null),
+    };
+
+    const store = new RedisStorage(mockRedis, { prefix: "test", ttlSeconds: 300 });
+    const s1 = makeSession("u1", "s1", "hello redis", 1000);
+    const s2 = makeSession("u1", "s2", "billing question", 2000);
+
+    await expect(store.updateSession(s1)).rejects.toBeInstanceOf(SessionNotFoundError);
+
+    await store.saveSession(s1);
+    await store.saveSession(s2);
+    expect(ttls.get("test:s:u1:s1")).toBe(300);
+
+    expect(await store.loadSession("", "s1")).toBeNull();
+    expect((await store.loadSession("u1", "s1"))?.messages[0].content).toBe("hello redis");
+
+    s1.updatedAt = 3000;
+    s1.messages.push({ id: "m2", role: "assistant", content: "world", createdAt: 3000 });
+    await store.updateSession(s1);
+
+    const listed = await store.listSessions("u1", { sortBy: "updatedAt", sortOrder: "desc", limit: 1 });
+    expect(listed).toHaveLength(1);
+    expect(listed[0].sessionId).toBe("s1");
+
+    const searched = await store.listSessions("u1", { search: "billing" });
+    expect(searched.map((s) => s.sessionId)).toEqual(["s2"]);
+
+    // Simulate TTL expiry on s2 -> listSessions lazily prunes index
+    kv.delete("test:s:u1:s2");
+    const afterExpiry = await store.listSessions("u1");
+    expect(afterExpiry.map((s) => s.sessionId)).toEqual(["s1"]);
+    expect(sets.get("test:u:u1")?.has("s2")).toBe(false);
+
+    expect(await store.deleteSession("u1", "s1")).toBe(true);
+    expect(await store.deleteSession("u1", "s1")).toBe(false);
+  });
+
+  it("D1Storage executes parameterized CRUD, init DDL, and validates tableName", async () => {
+    expect(() => new D1Storage({} as any, { tableName: "bad; DROP TABLE" })).toThrow(InvalidRequestError);
+
+    const rows = new Map<string, { data: string; created_at: number; updated_at: number }>();
+    const executedSql: string[] = [];
+
+    const mockD1: D1LikeDatabase = {
+      exec: async (sql) => {
+        executedSql.push(sql);
+      },
+      prepare: (sql) => {
+        let bound: unknown[] = [];
+        const stmt = {
+          bind: (...vals: unknown[]) => {
+            bound = vals;
+            return stmt;
+          },
+          first: async <T = any>() => {
+            if (sql.includes("SELECT data")) {
+              const row = rows.get(`${bound[0]}\0${bound[1]}`);
+              return (row ? { data: row.data } : null) as T | null;
+            }
+            return null;
+          },
+          run: async () => {
+            if (sql.includes("INSERT INTO")) {
+              rows.set(`${bound[0]}\0${bound[1]}`, {
+                data: String(bound[2]),
+                created_at: Number(bound[3]),
+                updated_at: Number(bound[4]),
+              });
+              return { success: true, meta: { changes: 1 } };
+            }
+            if (sql.includes("UPDATE")) {
+              const key = `${bound[2]}\0${bound[3]}`;
+              const existing = rows.get(key);
+              if (!existing) return { success: true, meta: { changes: 0 } };
+              rows.set(key, { ...existing, data: String(bound[0]), updated_at: Number(bound[1]) });
+              return { success: true, meta: { changes: 1 } };
+            }
+            if (sql.includes("DELETE FROM")) {
+              const ok = rows.delete(`${bound[0]}\0${bound[1]}`);
+              return { success: true, meta: { changes: ok ? 1 : 0 } };
+            }
+            return { success: true, meta: { changes: 0 } };
+          },
+          all: async <T = any>() => {
+            const userId = String(bound[0]);
+            const matches = Array.from(rows.entries())
+              .filter(([k]) => k.startsWith(`${userId}\0`))
+              .map(([, v]) => ({ data: v.data })) as T[];
+            return { results: matches };
+          },
+        };
+        return stmt;
+      },
+    };
+
+    const store = new D1Storage(mockD1, { tableName: "custom_sessions" });
+    await store.init();
+    expect(executedSql[0]).toContain("CREATE TABLE IF NOT EXISTS custom_sessions");
+
+    const s1 = makeSession("u1", "s1", "hello d1", 100);
+    await expect(store.updateSession(s1)).rejects.toBeInstanceOf(SessionNotFoundError);
+    await store.saveSession(s1);
+    expect((await store.loadSession("u1", "s1"))?.sessionId).toBe("s1");
+
+    s1.updatedAt = 200;
+    await store.updateSession(s1);
+    expect((await store.listSessions("u1")).length).toBe(1);
+    expect(await store.deleteSession("u1", "s1")).toBe(true);
+    expect(await store.loadSession("u1", "s1")).toBeNull();
+  });
+
+  it("PostgresStorage executes parameterized JSONB CRUD, init DDL, and validates tableName", async () => {
+    expect(() => new PostgresStorage({} as any, { tableName: "invalid-name!" })).toThrow(
+      InvalidRequestError
+    );
+
+    const rows = new Map<string, SessionData>();
+    const queries: Array<{ sql: string; values?: unknown[] }> = [];
+
+    const mockPool: PgLikePool = {
+      query: async (sql, values) => {
+        queries.push({ sql, values });
+        if (sql.includes("CREATE TABLE") || sql.includes("CREATE INDEX")) {
+          return { rows: [], rowCount: 0 };
+        }
+        if (sql.includes("INSERT INTO")) {
+          const parsed = JSON.parse(String(values?.[2])) as SessionData;
+          rows.set(`${values?.[0]}\0${values?.[1]}`, parsed);
+          return { rows: [], rowCount: 1 };
+        }
+        if (sql.includes("SELECT data") && values?.length === 2 && !sql.includes("ORDER BY")) {
+          const found = rows.get(`${values[0]}\0${values[1]}`);
+          return { rows: found ? [{ data: found } as any] : [], rowCount: found ? 1 : 0 };
+        }
+        if (sql.includes("UPDATE")) {
+          const key = `${values?.[2]}\0${values?.[3]}`;
+          if (!rows.has(key)) return { rows: [], rowCount: 0 };
+          rows.set(key, JSON.parse(String(values?.[0])) as SessionData);
+          return { rows: [], rowCount: 1 };
+        }
+        if (sql.includes("DELETE FROM")) {
+          const ok = rows.delete(`${values?.[0]}\0${values?.[1]}`);
+          return { rows: [], rowCount: ok ? 1 : 0 };
+        }
+        if (sql.includes("ORDER BY")) {
+          const userId = String(values?.[0]);
+          const matched = Array.from(rows.values()).filter((s) => s.userId === userId);
+          return { rows: matched.map((data) => ({ data } as any)), rowCount: matched.length };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+    };
+
+    const store = new PostgresStorage(mockPool);
+    await store.init();
+    expect(queries[0].sql).toContain("JSONB NOT NULL");
+
+    const s1 = makeSession("u1", "pg1", "hello pg", 500);
+    await expect(store.updateSession(s1)).rejects.toBeInstanceOf(SessionNotFoundError);
+    await store.saveSession(s1);
+    expect((await store.loadSession("u1", "pg1"))?.messages[0].content).toBe("hello pg");
+
+    s1.messages.push({ id: "m2", role: "assistant", content: "ok", createdAt: 600 });
+    await store.updateSession(s1);
+    expect((await store.listSessions("u1", { search: "hello", limit: 5, offset: 0 })).length).toBe(1);
+    expect(await store.deleteSession("u1", "pg1")).toBe(true);
+  });
+});

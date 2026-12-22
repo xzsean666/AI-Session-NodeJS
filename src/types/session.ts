@@ -1,7 +1,34 @@
-import type { Message } from "./message.js";
+import type { Message, ToolCall } from "./message.js";
 import type { KnowledgeConfig } from "../knowledge/knowledge-manager.js";
-import type { EndpointTarget, ReasoningSetting, TargetInfo } from "./provider.js";
+import type {
+  EndpointTarget,
+  ReasoningSetting,
+  TargetInfo,
+  ToolChoice,
+  ToolDefinition,
+} from "./provider.js";
 import type { SessionMemoryOptions, SessionMemorySnapshot } from "./memory.js";
+import type { AIClientHooks, Logger } from "./telemetry.js";
+
+export interface ToolExecutionContext {
+  callId: string;
+  toolName: string;
+  userId: string;
+  sessionId: string;
+  signal?: AbortSignal;
+}
+
+export type ToolHandler = (
+  args: Record<string, unknown>,
+  context: ToolExecutionContext
+) => Promise<unknown> | unknown;
+
+/**
+ * Tool definition with an optional local `execute` handler for automatic agentic tool loops.
+ */
+export interface ToolSpec extends ToolDefinition {
+  execute?: ToolHandler;
+}
 
 export interface PinnedTargetInfo {
   index?: number;
@@ -39,13 +66,9 @@ export interface SessionOptions {
   userId: string;
   sessionId: string;
   /**
-   * System prompt string, path to a markdown/code file or directory, or KnowledgeConfig.
+   * System prompt string or `KnowledgeConfig` (`{ path }`, `{ content }`, or `{ files }`).
    */
   system?: string | KnowledgeConfig;
-  /**
-   * System prompt string or KnowledgeConfig (alias for system).
-   */
-  systemContext?: string | KnowledgeConfig;
   metadata?: Record<string, unknown>;
   /**
    * Explicit target index, baseUrl string, or EndpointTarget to pin this session to.
@@ -68,6 +91,23 @@ export interface SessionOptions {
    * - `SessionMemoryOptions`: full per-session memory options (`readTags`, `writeTags`, `allowSharedWrite`, etc.)
    */
   memory?: boolean | string[] | SessionMemoryOptions;
+  /**
+   * Default tools available for every turn in this session.
+   * When tools include an `execute` handler, `session.chat()` runs a bounded tool-calling loop automatically.
+   */
+  tools?: ToolSpec[];
+  /**
+   * Maximum number of automatic tool execution rounds per `chat()` call (default: 5).
+   */
+  maxToolRounds?: number;
+  /**
+   * Optional per-session lifecycle hooks (composed with client-level hooks).
+   */
+  hooks?: AIClientHooks;
+  /**
+   * Optional per-session logger.
+   */
+  logger?: Logger;
 }
 
 export interface SessionChatOptions {
@@ -78,6 +118,18 @@ export interface SessionChatOptions {
    * Override reasoning/thinking mode for this single turn (`false` to disable, `true` to enable, or effort/options).
    */
   reasoning?: ReasoningSetting;
+  /**
+   * Optional tools available for this turn (overrides session default tools).
+   */
+  tools?: ToolSpec[];
+  /**
+   * Controls how the model chooses among provided tools.
+   */
+  toolChoice?: ToolChoice;
+  /**
+   * Maximum automatic tool execution rounds for this turn (default: session setting or 5).
+   */
+  maxToolRounds?: number;
   customOptions?: Record<string, unknown>;
 }
 
@@ -86,6 +138,12 @@ export interface SessionChatResult {
   content: string;
   /** Optional reasoning/thinking text when reasoning mode is enabled and returned by the provider. */
   reasoning?: string;
+  /** Tool calls requested in the final assistant turn (when not auto-executed). */
+  toolCalls?: ToolCall[];
+  /** Number of automatic tool execution rounds completed during this turn. */
+  toolRounds?: number;
+  /** Stop reason reported by the provider. */
+  stopReason?: string;
   usage?: {
     promptTokens?: number;
     completionTokens?: number;
@@ -95,4 +153,23 @@ export interface SessionChatResult {
   cached?: boolean;
   target?: TargetInfo;
   raw?: unknown;
+}
+
+export interface SessionJsonOptions<T = unknown> extends SessionChatOptions {
+  /**
+   * Optional JSON Schema description injected as guidance (and `response_format` when supported).
+   */
+  schema?: Record<string, unknown>;
+  /**
+   * Optional runtime validator/parser (e.g. `(d) => zodSchema.parse(d)`).
+   */
+  validate?: (data: unknown) => T;
+  /**
+   * Number of corrective retry attempts if the model emits invalid JSON or fails validation (default: 1).
+   */
+  maxParseRetries?: number;
+}
+
+export interface SessionJsonResult<T> extends SessionChatResult {
+  data: T;
 }

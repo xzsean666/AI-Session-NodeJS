@@ -1,4 +1,16 @@
-import type { MessageRole, MessageContent } from "./message.js";
+import type { MessageRole, MessageContent, ToolCall } from "./message.js";
+import type { AIClientHooks, Logger } from "./telemetry.js";
+
+/**
+ * JSON Schema-based tool/function definition accepted across OpenAI, Anthropic, and Gemini.
+ */
+export interface ToolDefinition {
+  name: string;
+  description?: string;
+  parameters?: Record<string, unknown>;
+}
+
+export type ToolChoice = "auto" | "none" | "required" | { name: string };
 
 export type KnownProviderProtocol = "openai" | "anthropic" | "gemini";
 export type ProviderProtocol = KnownProviderProtocol | (string & {});
@@ -54,10 +66,6 @@ export interface LoadBalanceOptions {
    */
   sessionAffinity?: boolean;
   /**
-   * Alias for sessionAffinity.
-   */
-  pinSession?: boolean;
-  /**
    * Automatically re-pin to a new healthy target when the current pinned target encounters 429 or 5xx failures.
    * Defaults to true.
    */
@@ -81,7 +89,6 @@ export interface ProviderConfig {
   apiKey?: string;
   apiKeys?: string[];
   targets?: EndpointTarget[];
-  endpoints?: EndpointTarget[];
   model: string;
   headers?: Record<string, string>;
   fetch?: typeof fetch;
@@ -91,6 +98,14 @@ export interface ProviderConfig {
    * Can be overridden per client, session, or chat/stream call.
    */
   reasoning?: ReasoningSetting;
+  /**
+   * Optional structured logger for retries, failovers, and diagnostics.
+   */
+  logger?: Logger;
+  /**
+   * Optional fail-open lifecycle hooks.
+   */
+  hooks?: AIClientHooks;
   customOptions?: Record<string, unknown>;
 }
 
@@ -103,6 +118,9 @@ export interface Usage {
 export interface ChatMessage {
   role: MessageRole;
   content: MessageContent;
+  toolCalls?: ToolCall[];
+  toolCallId?: string;
+  name?: string;
 }
 
 export interface ProviderChatRequest {
@@ -112,6 +130,14 @@ export interface ProviderChatRequest {
   temperature?: number;
   maxTokens?: number;
   signal?: AbortSignal;
+  /**
+   * Optional tool/function definitions exposed to the model.
+   */
+  tools?: ToolDefinition[];
+  /**
+   * Controls how the model chooses among provided tools.
+   */
+  toolChoice?: ToolChoice;
   customOptions?: Record<string, unknown>;
   /**
    * Optional sessionId for session-based routing and session pinning.
@@ -140,6 +166,10 @@ export interface ProviderChatResponse {
   role: "assistant";
   /** Optional reasoning/thinking text returned separately from visible content. */
   reasoning?: string;
+  /** Optional tool calls requested by the model. */
+  toolCalls?: ToolCall[];
+  /** Optional provider stop reason (e.g. "stop", "tool_calls", "length"). */
+  stopReason?: string;
   usage?: Usage;
   target?: TargetInfo;
   raw?: unknown;
@@ -148,6 +178,8 @@ export interface ProviderChatResponse {
 export interface ProviderChunkResponse {
   delta: string;
   reasoning?: string;
+  toolCalls?: ToolCall[];
+  stopReason?: string;
   role?: "assistant";
   done: boolean;
   usage?: Usage;

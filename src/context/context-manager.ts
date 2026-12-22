@@ -103,8 +103,7 @@ export class ContextManager implements SessionContextBuilder {
       return Math.max(0, Math.min(Math.floor(session.compactedMessageCount), session.messages.length));
     }
 
-    // Legacy fallback when a summary was seeded without a cursor
-    return Math.max(0, session.messages.length - this.keepRecentMessages);
+    return 0;
   }
 
   /**

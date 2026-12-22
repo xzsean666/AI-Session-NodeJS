@@ -97,23 +97,31 @@ export class SQLiteStorage implements IStorage {
   }
 
   /**
-   * Get the current SQLite schema version (`PRAGMA user_version`).
+   * Get the schema version for a component (defaults to `session_storage`) from `ai_schema_migrations`.
    */
-  getSchemaVersion(): number {
+  getSchemaVersion(component: string = "session_storage"): number {
     try {
-      const row = this.db.prepare("PRAGMA user_version;").get() as { user_version?: number } | undefined;
-      return Number(row?.user_version ?? 0);
+      const row = this.db
+        .prepare("SELECT version FROM ai_schema_migrations WHERE component = ?")
+        .get(component) as { version?: number } | undefined;
+      return Number(row?.version ?? 0);
     } catch {
       return 0;
     }
   }
 
   /**
-   * Set the SQLite schema version (`PRAGMA user_version`).
+   * Set the schema version for `session_storage` in `ai_schema_migrations`.
    */
   setSchemaVersion(version: number): void {
     const safeVersion = Math.max(0, Math.floor(version));
-    this.db.exec(`PRAGMA user_version = ${safeVersion};`);
+    this.db
+      .prepare(
+        `INSERT INTO ai_schema_migrations (component, version, applied_at)
+         VALUES ('session_storage', ?, ?)
+         ON CONFLICT(component) DO UPDATE SET version = excluded.version, applied_at = excluded.applied_at`
+      )
+      .run(safeVersion, Date.now());
   }
 
   /**
@@ -203,26 +211,21 @@ export class SQLiteStorage implements IStorage {
       this.hasFTS5 = false;
     }
 
-    // 5. Independent component schema migration tracking (avoids PRAGMA user_version collisions)
+    // 5. Independent component schema migration tracking (single source of truth)
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS ai_schema_migrations (
         component TEXT PRIMARY KEY,
         version INTEGER NOT NULL,
         applied_at INTEGER NOT NULL
       );
-      INSERT INTO ai_schema_migrations (component, version, applied_at)
-      VALUES ('session_storage', 1, ${Date.now()})
-      ON CONFLICT(component) DO NOTHING;
     `);
-
-    // Initialize base schema version if unset (kept for backwards compatibility)
-    if (this.getSchemaVersion() < 1) {
-      try {
-        this.setSchemaVersion(1);
-      } catch {
-        // ignore
-      }
-    }
+    this.db
+      .prepare(
+        `INSERT INTO ai_schema_migrations (component, version, applied_at)
+         VALUES ('session_storage', 1, ?)
+         ON CONFLICT(component) DO NOTHING`
+      )
+      .run(Date.now());
   }
 
   /**

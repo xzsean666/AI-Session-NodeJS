@@ -11,6 +11,8 @@ import { Session, type SessionContextBuilder } from "../session/session.js";
 import { ContextManager, type ContextManagerOptions } from "../context/context-manager.js";
 import type { SessionOptions, SessionData } from "../types/session.js";
 import type { MemoryConfig } from "../types/memory.js";
+import type { AIClientHealth, AIClientHooks, Logger } from "../types/telemetry.js";
+import { safeInvokeHook } from "../types/telemetry.js";
 import type { IMemoryStorage } from "../storage/memory-storage-interface.js";
 import { SQLiteMemoryStorage } from "../storage/sqlite-memory-store.js";
 import { InMemoryMemoryStorage } from "../storage/memory-store-inmemory.js";
@@ -52,6 +54,29 @@ export interface AIClientOptions {
    * By default shares the same `node:sqlite` connection as `SQLiteStorage` (`./data/ai-session.db`).
    */
   memory?: boolean | MemoryConfig;
+  /**
+   * Optional fail-open lifecycle hooks for observability, tracing, and metrics.
+   */
+  hooks?: AIClientHooks;
+  /**
+   * Optional structured logger (silent by default).
+   */
+  logger?: Logger;
+}
+
+function composeHooks(a?: AIClientHooks, b?: AIClientHooks): AIClientHooks | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return {
+    onRequestStart: (e) => { safeInvokeHook(a.onRequestStart, e); safeInvokeHook(b.onRequestStart, e); },
+    onRequestEnd: (e) => { safeInvokeHook(a.onRequestEnd, e); safeInvokeHook(b.onRequestEnd, e); },
+    onRequestError: (e) => { safeInvokeHook(a.onRequestError, e); safeInvokeHook(b.onRequestError, e); },
+    onRetry: (e) => { safeInvokeHook(a.onRetry, e); safeInvokeHook(b.onRetry, e); },
+    onFailover: (e) => { safeInvokeHook(a.onFailover, e); safeInvokeHook(b.onFailover, e); },
+    onCacheHit: (e) => { safeInvokeHook(a.onCacheHit, e); safeInvokeHook(b.onCacheHit, e); },
+    onCompact: (e) => { safeInvokeHook(a.onCompact, e); safeInvokeHook(b.onCompact, e); },
+    onToolCall: (e) => { safeInvokeHook(a.onToolCall, e); safeInvokeHook(b.onToolCall, e); },
+  };
 }
 
 /**
@@ -63,6 +88,8 @@ export class AIClient {
   private readonly contextBuilder: SessionContextBuilder;
   private readonly memoryConfig?: MemoryConfig;
   private readonly defaultReasoning?: ReasoningSetting;
+  private readonly hooks?: AIClientHooks;
+  private readonly logger?: Logger;
   private memoryManager?: MemoryManager;
   private ownsMemoryStorage = false;
 
@@ -71,6 +98,9 @@ export class AIClient {
       throw new InvalidRequestError("AIClient requires a provider configuration or IProvider instance");
     }
 
+    this.hooks = options.hooks;
+    this.logger = options.logger;
+
     let rawProvider: IProvider;
 
     if ("chat" in options.provider && typeof options.provider.chat === "function") {
@@ -78,12 +108,14 @@ export class AIClient {
     } else {
       const cfg = options.provider as ProviderConfig;
       const isLoadBalanced =
-        (cfg.endpoints && cfg.endpoints.length > 0) ||
         (cfg.targets && cfg.targets.length > 0) ||
         (cfg.baseUrls && cfg.baseUrls.length > 1) ||
         (cfg.apiKeys && cfg.apiKeys.length > 1) ||
         Boolean(cfg.loadBalance) ||
         Boolean(options.sessionAffinity);
+
+      const mergedHooks = composeHooks(this.hooks, cfg.hooks);
+      const mergedLogger = cfg.logger ?? this.logger;
 
       if (isLoadBalanced) {
         rawProvider = new LoadBalancedProvider({
@@ -92,23 +124,28 @@ export class AIClient {
           cooldownMs: cfg.loadBalance?.cooldownMs,
           maxRetries: cfg.loadBalance?.maxRetries,
           sessionAffinity:
-            options.sessionAffinity ??
-            cfg.loadBalance?.sessionAffinity ??
-            cfg.loadBalance?.pinSession,
+            options.sessionAffinity ?? cfg.loadBalance?.sessionAffinity,
           repinOnFailover: cfg.loadBalance?.repinOnFailover,
+          failoverOnAuthError: cfg.loadBalance?.failoverOnAuthError,
           maxPinnedSessions: options.maxPinnedSessions ?? cfg.loadBalance?.maxPinnedSessions,
+          hooks: mergedHooks,
+          logger: mergedLogger,
         });
       } else {
-        rawProvider = ProviderManager.createProvider(cfg);
+        rawProvider = ProviderManager.createProvider({
+          ...cfg,
+          hooks: mergedHooks,
+          logger: mergedLogger,
+        });
       }
     }
 
     // Apply response-level caching if configured
     if (options.cache) {
       if (options.cache === true) {
-        this.provider = new CachedProvider(rawProvider);
+        this.provider = new CachedProvider(rawProvider, undefined, this.hooks);
       } else {
-        this.provider = new CachedProvider(rawProvider, options.cache);
+        this.provider = new CachedProvider(rawProvider, options.cache, this.hooks);
       }
     } else {
       this.provider = rawProvider;
@@ -227,17 +264,83 @@ export class AIClient {
       userId: options.userId,
       sessionId: options.sessionId,
       system: options.system,
-      systemContext: options.systemContext,
       metadata: options.metadata,
       pinnedTarget: options.pinnedTarget,
       pinSession: options.pinSession,
       reasoning: options.reasoning ?? this.defaultReasoning,
       memory: options.memory,
       memoryManager: manager,
+      tools: options.tools,
+      maxToolRounds: options.maxToolRounds,
+      hooks: composeHooks(this.hooks, options.hooks),
+      logger: options.logger ?? this.logger,
       storage: this.storage,
       provider: this.provider,
       contextBuilder: this.contextBuilder,
     });
+  }
+
+  /**
+   * Returns a live health and diagnostics snapshot (provider/load-balancer, cache, storage, memory).
+   */
+  async getHealth(): Promise<AIClientHealth> {
+    let loadBalancerHealth;
+    let cacheStats;
+
+    let curProvider: any = this.provider;
+    while (curProvider) {
+      if (curProvider instanceof CachedProvider && typeof curProvider.getCache === "function") {
+        cacheStats = curProvider.getCache().getStats();
+      }
+      if (curProvider instanceof LoadBalancedProvider && typeof curProvider.getHealth === "function") {
+        loadBalancerHealth = curProvider.getHealth();
+      }
+      if (typeof curProvider.getUnderlyingProvider === "function") {
+        curProvider = curProvider.getUnderlyingProvider();
+      } else {
+        break;
+      }
+    }
+
+    const sqlite = this.resolveSQLiteStorage();
+    const isCachedStorage = this.storage instanceof CachedStorage;
+    const kbStats = sqlite?.getKnowledgeStats();
+
+    let memoryHealth: AIClientHealth["memory"] = { enabled: false };
+    if (this.memoryManager) {
+      try {
+        const stats = await this.memoryManager.getStats();
+        memoryHealth = {
+          enabled: true,
+          totalMemories: stats.totalMemories,
+          activeMemories: stats.activeMemories,
+          tagCount: stats.tagCount,
+        };
+      } catch {
+        memoryHealth = { enabled: true };
+      }
+    }
+
+    const ok = !loadBalancerHealth || loadBalancerHealth.healthyTargets > 0;
+
+    return {
+      ok,
+      provider: {
+        protocol: this.provider.protocol,
+        loadBalancer: loadBalancerHealth,
+      },
+      cache: cacheStats,
+      storage: {
+        type: sqlite ? "sqlite" : this.storage.constructor?.name ?? "custom",
+        cachedSessions: isCachedStorage ? (this.storage as CachedStorage).cachedCount : undefined,
+        hasFTS5: kbStats?.hasFTS5,
+        schemaVersion: sqlite?.getSchemaVersion(),
+        indexedFiles: kbStats?.indexedFiles,
+        chunks: kbStats?.chunks,
+      },
+      memory: memoryHealth,
+      timestamp: Date.now(),
+    };
   }
 
   /**
@@ -267,8 +370,7 @@ export class AIClient {
     return this.session({
       userId,
       sessionId,
-      system: options?.system,
-      systemContext: existing.systemContext,
+      system: options?.system ?? existing.systemContext,
       metadata: existing.metadata,
       pinnedTarget: existing.pinnedTarget?.index ?? existing.pinnedTarget?.baseUrl,
       pinSession: options?.pinSession,

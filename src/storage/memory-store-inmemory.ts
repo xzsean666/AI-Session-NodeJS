@@ -1,4 +1,10 @@
-import { randomUUID } from "node:crypto";
+function generateMemoryId(): string {
+  if (typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.randomUUID === "function") {
+    return `mem_${globalThis.crypto.randomUUID()}`;
+  }
+  return `mem_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
+}
+
 import { extractQueryKeywords, normalizeKeywords } from "../memory/tag-utils.js";
 import type {
   KeywordDocFrequencyResult,
@@ -40,7 +46,7 @@ export class InMemoryMemoryStorage implements IMemoryStorage {
 
   save(input: MemoryRecordInput): MemoryRecord {
     const now = Date.now();
-    const id = input.id ?? `mem_${randomUUID()}`;
+    const id = input.id ?? generateMemoryId();
     const createdAt = input.createdAt ?? now;
     const updatedAt = input.updatedAt ?? createdAt;
 

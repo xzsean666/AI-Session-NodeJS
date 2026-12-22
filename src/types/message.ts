@@ -1,4 +1,12 @@
-export type MessageRole = "system" | "user" | "assistant";
+export type MessageRole = "system" | "user" | "assistant" | "tool";
+
+export interface ToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  /** Raw JSON string arguments when returned unparsed by an upstream model. */
+  rawArguments?: string;
+}
 
 export interface TextContentPart {
   type: "text";
@@ -24,6 +32,12 @@ export interface Message {
   id: string;
   role: MessageRole;
   content: MessageContent;
+  /** Optional tool calls requested by the assistant in this message. */
+  toolCalls?: ToolCall[];
+  /** For `role: "tool"` messages, correlates the result with the originating `ToolCall.id`. */
+  toolCallId?: string;
+  /** Optional tool or participant name. */
+  name?: string;
   createdAt: number;
   metadata?: Record<string, unknown>;
 }
@@ -33,6 +47,9 @@ export type MessageInput =
   | {
       role?: MessageRole;
       content: MessageContent;
+      toolCalls?: ToolCall[];
+      toolCallId?: string;
+      name?: string;
       metadata?: Record<string, unknown>;
     };
 

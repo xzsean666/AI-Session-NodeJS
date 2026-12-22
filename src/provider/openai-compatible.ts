@@ -4,8 +4,8 @@ import type {
   ProviderChatRequest,
   ProviderChatResponse,
   ProviderChunkResponse,
-  ChatMessage,
 } from "../types/provider.js";
+import type { ToolCall } from "../types/message.js";
 import { ProviderError, InvalidRequestError } from "../types/errors.js";
 import {
   handleProviderHttpError,
@@ -52,8 +52,8 @@ export class OpenAICompatibleProvider implements IProvider {
     return headers;
   }
 
-  private buildMessages(request: ProviderChatRequest): Array<{ role: string; content: any }> {
-    const messages: Array<{ role: string; content: any }> = [];
+  private buildMessages(request: ProviderChatRequest): Array<Record<string, any>> {
+    const messages: Array<Record<string, any>> = [];
 
     // Prepend system prompt if provided and not already the first system message
     if (request.system) {
@@ -68,10 +68,87 @@ export class OpenAICompatibleProvider implements IProvider {
     }
 
     for (const msg of request.messages) {
-      messages.push({ role: msg.role, content: msg.content });
+      if (msg.role === "tool") {
+        messages.push({
+          role: "tool",
+          tool_call_id: msg.toolCallId ?? "",
+          content: typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content),
+        });
+      } else if (msg.role === "assistant" && msg.toolCalls && msg.toolCalls.length > 0) {
+        messages.push({
+          role: "assistant",
+          content: msg.content || null,
+          tool_calls: msg.toolCalls.map((tc) => ({
+            id: tc.id,
+            type: "function",
+            function: {
+              name: tc.name,
+              arguments:
+                typeof tc.rawArguments === "string"
+                  ? tc.rawArguments
+                  : JSON.stringify(tc.arguments ?? {}),
+            },
+          })),
+        });
+      } else {
+        messages.push({ role: msg.role, content: msg.content });
+      }
     }
 
     return messages;
+  }
+
+  private applyToolsToPayload(
+    payload: Record<string, unknown>,
+    request: ProviderChatRequest
+  ): void {
+    if (request.tools && request.tools.length > 0 && payload.tools === undefined) {
+      payload.tools = request.tools.map((t) => ({
+        type: "function",
+        function: {
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters ?? { type: "object", properties: {} },
+        },
+      }));
+    }
+    if (request.toolChoice && payload.tool_choice === undefined) {
+      if (typeof request.toolChoice === "string") {
+        payload.tool_choice = request.toolChoice;
+      } else {
+        payload.tool_choice = {
+          type: "function",
+          function: { name: request.toolChoice.name },
+        };
+      }
+    }
+  }
+
+  private parseToolCalls(rawToolCalls: unknown): ToolCall[] | undefined {
+    if (!Array.isArray(rawToolCalls) || rawToolCalls.length === 0) {
+      return undefined;
+    }
+    return rawToolCalls.map((tc: any, idx: number) => {
+      const rawArgs =
+        typeof tc?.function?.arguments === "string"
+          ? tc.function.arguments
+          : JSON.stringify(tc?.function?.arguments ?? {});
+      let parsedArgs: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(rawArgs);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          parsedArgs = parsed as Record<string, unknown>;
+        }
+      } catch {
+        parsedArgs = {};
+      }
+      return {
+        id: tc?.id || `call_${idx}`,
+        name: tc?.function?.name || "",
+        arguments: parsedArgs,
+        rawArguments: rawArgs,
+      };
+    });
   }
 
   async chat(request: ProviderChatRequest): Promise<ProviderChatResponse> {
@@ -108,6 +185,8 @@ export class OpenAICompatibleProvider implements IProvider {
       }
     }
 
+    this.applyToolsToPayload(payload, request);
+
     const response = await executeProviderFetch(
       fetchFn,
       this.protocol,
@@ -120,7 +199,8 @@ export class OpenAICompatibleProvider implements IProvider {
       },
       retries,
       retryDelayMs,
-      timeoutMs
+      timeoutMs,
+      { hooks: this.config.hooks, logger: this.config.logger }
     );
 
     if (!response.ok) {
@@ -145,10 +225,7 @@ export class OpenAICompatibleProvider implements IProvider {
       choice?.message?.reasoning ||
       undefined;
     const reasoning = reasoningDisabled ? undefined : rawReasoning;
-    const content =
-      choice?.message?.content ||
-      (reasoningDisabled ? "" : rawReasoning) ||
-      "";
+    const content = choice?.message?.content ?? "";
     if (reasoning && typeof data === "object" && data !== null) {
       (data as any).reasoning = reasoning;
     }
@@ -160,10 +237,15 @@ export class OpenAICompatibleProvider implements IProvider {
         }
       : undefined;
 
+    const toolCalls = this.parseToolCalls(choice?.message?.tool_calls);
+    const stopReason = choice?.finish_reason ?? undefined;
+
     return {
       role: "assistant",
       content,
       reasoning,
+      toolCalls,
+      stopReason,
       usage,
       raw: data,
     };
@@ -211,6 +293,8 @@ export class OpenAICompatibleProvider implements IProvider {
       }
     }
 
+    this.applyToolsToPayload(payload, request);
+
     const response = await executeProviderFetch(
       fetchFn,
       this.protocol,
@@ -223,7 +307,8 @@ export class OpenAICompatibleProvider implements IProvider {
       },
       retries,
       retryDelayMs,
-      timeoutMs
+      timeoutMs,
+      { hooks: this.config.hooks, logger: this.config.logger }
     );
 
     if (!response.ok) {

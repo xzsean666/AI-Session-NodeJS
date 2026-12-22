@@ -65,7 +65,7 @@ All requests must include Bearer token in Authorization header.
     const session = ai.session({
       userId: "u1",
       sessionId: "s_file_test",
-      system: mdPath, // Pass file path directly
+      system: { path: mdPath }, // Explicit KnowledgeConfig object
     });
 
     const reply = await session.chat("How do I authenticate?");

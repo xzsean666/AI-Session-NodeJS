@@ -11,13 +11,24 @@ import type {
   TargetInfo,
 } from "../types/provider.js";
 import { AuthenticationError, InvalidRequestError, ProviderError, RateLimitError } from "../types/errors.js";
+import type { AIClientHooks, LoadBalancerHealth, Logger, TargetHealth } from "../types/telemetry.js";
+import { safeInvokeHook } from "../types/telemetry.js";
 import { ProviderManager } from "./provider-manager.js";
+
+interface TargetMetrics {
+  successCount: number;
+  failureCount: number;
+  consecutiveFailures: number;
+  totalLatencyMs: number;
+  lastError?: string;
+  lastSuccessAt?: number;
+  lastFailureAt?: number;
+}
 
 export interface LoadBalancedProviderOptions extends LoadBalanceOptions {
   protocol: ProviderProtocol;
   model: string;
   targets?: EndpointTarget[];
-  endpoints?: EndpointTarget[];
   baseUrl?: string;
   baseUrls?: string[];
   apiKey?: string;
@@ -25,6 +36,8 @@ export interface LoadBalancedProviderOptions extends LoadBalanceOptions {
   headers?: Record<string, string>;
   fetch?: typeof fetch;
   reasoning?: import("../types/provider.js").ReasoningSetting;
+  logger?: Logger;
+  hooks?: AIClientHooks;
   customOptions?: Record<string, unknown>;
 }
 
@@ -33,7 +46,6 @@ export interface LoadBalancedProviderOptions extends LoadBalanceOptions {
  */
 export function normalizeEndpointTargets(options: {
   targets?: EndpointTarget[];
-  endpoints?: EndpointTarget[];
   baseUrl?: string;
   baseUrls?: string[];
   apiKey?: string;
@@ -41,7 +53,7 @@ export function normalizeEndpointTargets(options: {
   headers?: Record<string, string>;
   customOptions?: Record<string, unknown>;
 }): EndpointTarget[] {
-  const explicitTargets = options.endpoints ?? options.targets;
+  const explicitTargets = options.targets;
   if (explicitTargets && explicitTargets.length > 0) {
     return explicitTargets.map((t) => ({
       protocol: t.protocol,
@@ -147,6 +159,9 @@ export class LoadBalancedProvider implements IProvider {
   private readonly maxPinnedSessions: number;
   private readonly cooldowns: Map<number, number> = new Map();
   private readonly pinnedSessions: Map<string, number> = new Map();
+  private readonly metrics: Map<number, TargetMetrics> = new Map();
+  private readonly logger?: Logger;
+  private readonly hooks?: AIClientHooks;
   private currentIndex = 0;
 
   constructor(options: LoadBalancedProviderOptions) {
@@ -164,12 +179,91 @@ export class LoadBalancedProvider implements IProvider {
     this.strategy = options.strategy ?? "round-robin";
     this.cooldownMs = options.cooldownMs ?? 30000;
     this.maxRetries = options.maxRetries ?? Math.max(this.targets.length, 1);
-    this.sessionAffinity = Boolean(options.sessionAffinity ?? options.pinSession);
+    this.sessionAffinity = Boolean(options.sessionAffinity);
     this.repinOnFailover = options.repinOnFailover !== false;
     this.failoverOnAuthError = options.failoverOnAuthError !== false;
     this.maxPinnedSessions = options.maxPinnedSessions ?? 10000;
+    this.logger = options.logger;
+    this.hooks = options.hooks;
     this.providers = [];
     this.rebuildProviders();
+  }
+
+  private getOrCreateMetrics(index: number): TargetMetrics {
+    let m = this.metrics.get(index);
+    if (!m) {
+      m = {
+        successCount: 0,
+        failureCount: 0,
+        consecutiveFailures: 0,
+        totalLatencyMs: 0,
+      };
+      this.metrics.set(index, m);
+    }
+    return m;
+  }
+
+  private recordTargetSuccess(index: number, latencyMs: number): void {
+    const m = this.getOrCreateMetrics(index);
+    m.successCount++;
+    m.consecutiveFailures = 0;
+    m.totalLatencyMs += Math.max(0, latencyMs);
+    m.lastSuccessAt = Date.now();
+  }
+
+  private recordTargetFailure(index: number, err: unknown): void {
+    const m = this.getOrCreateMetrics(index);
+    m.failureCount++;
+    m.consecutiveFailures++;
+    m.lastFailureAt = Date.now();
+    m.lastError = err instanceof Error ? err.message : String(err);
+  }
+
+  /**
+   * Returns a live health and latency snapshot across all load-balanced targets.
+   */
+  getHealth(): LoadBalancerHealth {
+    const now = Date.now();
+    let healthyTargets = 0;
+    let coolingDownTargets = 0;
+
+    const targets: TargetHealth[] = this.targets.map((t, index) => {
+      const cooldownUntil = this.cooldowns.get(index);
+      const isCooling = Boolean(cooldownUntil && now < cooldownUntil);
+      if (isCooling) {
+        coolingDownTargets++;
+      } else {
+        healthyTargets++;
+        if (cooldownUntil) this.cooldowns.delete(index);
+      }
+
+      const m = this.metrics.get(index);
+      const successCount = m?.successCount ?? 0;
+      return {
+        index,
+        baseUrl: t.baseUrl,
+        protocol: t.protocol ?? this.protocol,
+        model: t.model ?? this.model,
+        status: isCooling ? "cooling_down" : "healthy",
+        cooldownRemainingMs: isCooling && cooldownUntil ? Math.max(0, cooldownUntil - now) : 0,
+        successCount,
+        failureCount: m?.failureCount ?? 0,
+        consecutiveFailures: m?.consecutiveFailures ?? 0,
+        avgLatencyMs: successCount > 0 && m ? m.totalLatencyMs / successCount : 0,
+        lastError: m?.lastError,
+        lastSuccessAt: m?.lastSuccessAt,
+        lastFailureAt: m?.lastFailureAt,
+      };
+    });
+
+    return {
+      strategy: this.strategy,
+      totalTargets: this.targets.length,
+      healthyTargets,
+      coolingDownTargets,
+      pinnedSessions: this.pinnedSessions.size,
+      targets,
+    };
   }
 
   /**
@@ -186,6 +280,8 @@ export class LoadBalancedProvider implements IProvider {
         headers: target.headers,
         fetch: fetchFn,
         reasoning: this.rawOptions.reasoning,
+        logger: this.logger,
+        hooks: this.hooks,
         customOptions: {
           maxRetries: 0,
           ...target.customOptions,
@@ -329,7 +425,6 @@ export class LoadBalancedProvider implements IProvider {
     this.targets = normalizeEndpointTargets({
       ...this.rawOptions,
       targets,
-      endpoints: undefined,
     });
     this.rebuildProviders();
     this.cooldowns.clear();
@@ -521,8 +616,10 @@ export class LoadBalancedProvider implements IProvider {
       const provider = this.providers[targetIndex];
       const target = this.targets[targetIndex];
 
+      const startedAt = Date.now();
       try {
         const res = await provider.chat(request);
+        this.recordTargetSuccess(targetIndex, Date.now() - startedAt);
 
         // Update pinned target only on successful response
         if (sessionId && allowPinning) {
@@ -554,7 +651,22 @@ export class LoadBalancedProvider implements IProvider {
 
         // 429 RateLimit -> mark cooldown and try next target
         if (err instanceof RateLimitError) {
+          this.recordTargetFailure(targetIndex, err);
           this.markCooldown(targetIndex, this.cooldownMs);
+          safeInvokeHook(this.hooks?.onFailover, {
+            protocol: target.protocol ?? this.protocol,
+            sessionId,
+            fromIndex: targetIndex,
+            fromBaseUrl: target.baseUrl,
+            statusCode: err.statusCode,
+            reason: "rate_limit",
+            error: err,
+          });
+          this.logger?.warn?.("Failover after rate limit", {
+            targetIndex,
+            baseUrl: target.baseUrl,
+            sessionId,
+          });
           continue;
         }
 
@@ -564,20 +676,42 @@ export class LoadBalancedProvider implements IProvider {
             (t, idx) => idx !== targetIndex && !triedIndices.has(idx) && t.apiKey !== target.apiKey
           );
           if (hasAlternateKey) {
+            this.recordTargetFailure(targetIndex, err);
             this.markCooldown(targetIndex, this.cooldownMs);
+            safeInvokeHook(this.hooks?.onFailover, {
+              protocol: target.protocol ?? this.protocol,
+              sessionId,
+              fromIndex: targetIndex,
+              fromBaseUrl: target.baseUrl,
+              statusCode: err.statusCode,
+              reason: "auth_error",
+              error: err,
+            });
             continue;
           }
+          this.recordTargetFailure(targetIndex, err);
           throw err;
         }
 
         // 5xx Server Error or Network/Timeout failure -> mark cooldown and try next target
         if (err instanceof ProviderError) {
           if (err.statusCode === undefined || err.statusCode >= 500) {
+            this.recordTargetFailure(targetIndex, err);
             this.markCooldown(targetIndex, this.cooldownMs);
+            safeInvokeHook(this.hooks?.onFailover, {
+              protocol: target.protocol ?? this.protocol,
+              sessionId,
+              fromIndex: targetIndex,
+              fromBaseUrl: target.baseUrl,
+              statusCode: err.statusCode,
+              reason: err.statusCode === undefined ? "network_error" : "server_error",
+              error: err,
+            });
             continue;
           }
         }
 
+        this.recordTargetFailure(targetIndex, err);
         // Other non-retryable errors (e.g. 400 Bad Request)
         throw err;
       }
@@ -604,8 +738,10 @@ export class LoadBalancedProvider implements IProvider {
       const provider = this.providers[targetIndex];
       const target = this.targets[targetIndex];
 
+      const startedAt = Date.now();
       try {
         const stream = await provider.chatStream(request);
+        this.recordTargetSuccess(targetIndex, Date.now() - startedAt);
 
         if (sessionId && allowPinning) {
           if (this.repinOnFailover || !this.pinnedSessions.has(sessionId)) {
@@ -622,15 +758,18 @@ export class LoadBalancedProvider implements IProvider {
 
         return (async function* () {
           for await (const chunk of stream) {
-            const outRaw =
-              chunk.raw && typeof chunk.raw === "object" && !Array.isArray(chunk.raw)
-                ? { ...(chunk.raw as Record<string, unknown>), target: targetInfo, targetIndex }
-                : chunk.raw;
-            yield {
-              ...chunk,
-              target: targetInfo,
-              raw: outRaw,
-            };
+            if (chunk.raw && typeof chunk.raw === "object" && !Array.isArray(chunk.raw)) {
+              yield {
+                ...chunk,
+                target: targetInfo,
+                raw: { ...(chunk.raw as Record<string, unknown>), target: targetInfo, targetIndex },
+              };
+            } else {
+              yield {
+                ...chunk,
+                target: targetInfo,
+              };
+            }
           }
         })();
       } catch (err: unknown) {
@@ -641,7 +780,17 @@ export class LoadBalancedProvider implements IProvider {
         }
 
         if (err instanceof RateLimitError) {
+          this.recordTargetFailure(targetIndex, err);
           this.markCooldown(targetIndex, this.cooldownMs);
+          safeInvokeHook(this.hooks?.onFailover, {
+            protocol: target.protocol ?? this.protocol,
+            sessionId,
+            fromIndex: targetIndex,
+            fromBaseUrl: target.baseUrl,
+            statusCode: err.statusCode,
+            reason: "rate_limit",
+            error: err,
+          });
           continue;
         }
 
@@ -650,19 +799,41 @@ export class LoadBalancedProvider implements IProvider {
             (t, idx) => idx !== targetIndex && !triedIndices.has(idx) && t.apiKey !== target.apiKey
           );
           if (hasAlternateKey) {
+            this.recordTargetFailure(targetIndex, err);
             this.markCooldown(targetIndex, this.cooldownMs);
+            safeInvokeHook(this.hooks?.onFailover, {
+              protocol: target.protocol ?? this.protocol,
+              sessionId,
+              fromIndex: targetIndex,
+              fromBaseUrl: target.baseUrl,
+              statusCode: err.statusCode,
+              reason: "auth_error",
+              error: err,
+            });
             continue;
           }
+          this.recordTargetFailure(targetIndex, err);
           throw err;
         }
 
         if (err instanceof ProviderError) {
           if (err.statusCode === undefined || err.statusCode >= 500) {
+            this.recordTargetFailure(targetIndex, err);
             this.markCooldown(targetIndex, this.cooldownMs);
+            safeInvokeHook(this.hooks?.onFailover, {
+              protocol: target.protocol ?? this.protocol,
+              sessionId,
+              fromIndex: targetIndex,
+              fromBaseUrl: target.baseUrl,
+              statusCode: err.statusCode,
+              reason: err.statusCode === undefined ? "network_error" : "server_error",
+              error: err,
+            });
             continue;
           }
         }
 
+        this.recordTargetFailure(targetIndex, err);
         throw err;
       }
     }

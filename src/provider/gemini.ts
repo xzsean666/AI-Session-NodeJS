@@ -6,6 +6,7 @@ import type {
   ProviderChunkResponse,
   Usage,
 } from "../types/provider.js";
+import type { ToolCall } from "../types/message.js";
 import { ProviderError, InvalidRequestError } from "../types/errors.js";
 import {
   handleProviderHttpError,
@@ -83,6 +84,45 @@ export class GeminiProvider implements IProvider {
         } else {
           systemText = `${systemText}\n\n${txt}`;
         }
+      } else if (msg.role === "tool") {
+        const rawText = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
+        let parsedResp: Record<string, unknown> = { result: rawText };
+        try {
+          const maybeObj = JSON.parse(rawText);
+          if (maybeObj && typeof maybeObj === "object" && !Array.isArray(maybeObj)) {
+            parsedResp = maybeObj as Record<string, unknown>;
+          }
+        } catch {
+          // keep wrapped string result
+        }
+        contents.push({
+          role: "user",
+          parts: [
+            {
+              functionResponse: {
+                name: msg.name || "tool",
+                response: parsedResp,
+              },
+            } as any,
+          ],
+        });
+      } else if (msg.role === "assistant" && msg.toolCalls && msg.toolCalls.length > 0) {
+        const parts: Array<any> = [];
+        if (typeof msg.content === "string" && msg.content.length > 0) {
+          parts.push({ text: msg.content });
+        }
+        for (const tc of msg.toolCalls) {
+          parts.push({
+            functionCall: {
+              name: tc.name,
+              args: tc.arguments ?? {},
+            },
+          });
+        }
+        contents.push({
+          role: "model",
+          parts,
+        });
       } else {
         const geminiRole = msg.role === "assistant" ? "model" : "user";
         const parts: Array<any> = [];
@@ -200,6 +240,34 @@ export class GeminiProvider implements IProvider {
       payload.generationConfig = generationConfig;
     }
 
+    if (request.tools && request.tools.length > 0 && payload.tools === undefined) {
+      payload.tools = [
+        {
+          functionDeclarations: request.tools.map((t) => ({
+            name: t.name,
+            description: t.description,
+            parameters: t.parameters ?? { type: "object", properties: {} },
+          })),
+        },
+      ];
+      if (request.toolChoice && payload.toolConfig === undefined) {
+        if (request.toolChoice === "auto") {
+          payload.toolConfig = { functionCallingConfig: { mode: "AUTO" } };
+        } else if (request.toolChoice === "none") {
+          payload.toolConfig = { functionCallingConfig: { mode: "NONE" } };
+        } else if (request.toolChoice === "required") {
+          payload.toolConfig = { functionCallingConfig: { mode: "ANY" } };
+        } else if (typeof request.toolChoice === "object") {
+          payload.toolConfig = {
+            functionCallingConfig: {
+              mode: "ANY",
+              allowedFunctionNames: [request.toolChoice.name],
+            },
+          };
+        }
+      }
+    }
+
     const response = await executeProviderFetch(
       fetchFn,
       this.protocol,
@@ -212,7 +280,8 @@ export class GeminiProvider implements IProvider {
       },
       retries,
       retryDelayMs,
-      timeoutMs
+      timeoutMs,
+      { hooks: this.config.hooks, logger: this.config.logger }
     );
 
     if (!response.ok) {
@@ -236,7 +305,22 @@ export class GeminiProvider implements IProvider {
       : [];
     let textPart = "";
     let thoughtPart = "";
-    for (const part of parts) {
+    const toolCalls: ToolCall[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (part?.functionCall && typeof part.functionCall.name === "string") {
+        toolCalls.push({
+          id: part.functionCall.id || `gem_call_${i}`,
+          name: part.functionCall.name,
+          arguments:
+            part.functionCall.args &&
+            typeof part.functionCall.args === "object" &&
+            !Array.isArray(part.functionCall.args)
+              ? (part.functionCall.args as Record<string, unknown>)
+              : {},
+        });
+        continue;
+      }
       if (typeof part?.text !== "string") continue;
       if (part.thought) {
         thoughtPart += part.text;
@@ -244,7 +328,7 @@ export class GeminiProvider implements IProvider {
         textPart += part.text;
       }
     }
-    if (!textPart && parts.length > 0 && !parts[0]?.thought) {
+    if (!textPart && parts.length > 0 && !parts[0]?.thought && !parts[0]?.functionCall) {
       textPart = parts[0]?.text ?? "";
     }
     const reasoning =
@@ -263,6 +347,8 @@ export class GeminiProvider implements IProvider {
       role: "assistant",
       content: textPart,
       reasoning,
+      toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+      stopReason: firstCandidate?.finishReason ?? undefined,
       usage,
       raw: data,
     };
@@ -318,6 +404,34 @@ export class GeminiProvider implements IProvider {
       payload.generationConfig = generationConfig;
     }
 
+    if (request.tools && request.tools.length > 0 && payload.tools === undefined) {
+      payload.tools = [
+        {
+          functionDeclarations: request.tools.map((t) => ({
+            name: t.name,
+            description: t.description,
+            parameters: t.parameters ?? { type: "object", properties: {} },
+          })),
+        },
+      ];
+      if (request.toolChoice && payload.toolConfig === undefined) {
+        if (request.toolChoice === "auto") {
+          payload.toolConfig = { functionCallingConfig: { mode: "AUTO" } };
+        } else if (request.toolChoice === "none") {
+          payload.toolConfig = { functionCallingConfig: { mode: "NONE" } };
+        } else if (request.toolChoice === "required") {
+          payload.toolConfig = { functionCallingConfig: { mode: "ANY" } };
+        } else if (typeof request.toolChoice === "object") {
+          payload.toolConfig = {
+            functionCallingConfig: {
+              mode: "ANY",
+              allowedFunctionNames: [request.toolChoice.name],
+            },
+          };
+        }
+      }
+    }
+
     const response = await executeProviderFetch(
       fetchFn,
       this.protocol,
@@ -330,7 +444,8 @@ export class GeminiProvider implements IProvider {
       },
       retries,
       retryDelayMs,
-      timeoutMs
+      timeoutMs,
+      { hooks: this.config.hooks, logger: this.config.logger }
     );
 
     if (!response.ok) {

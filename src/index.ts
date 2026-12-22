@@ -3,7 +3,7 @@
  * A resilient Node.js/TypeScript AI Session SDK with automatic history persistence and context compaction.
  */
 
-export const VERSION = "0.1.0";
+export const VERSION = "1.0.0";
 
 // Types
 export * from "./types/message.js";
@@ -11,12 +11,16 @@ export * from "./types/session.js";
 export * from "./types/provider.js";
 export * from "./types/errors.js";
 export * from "./types/memory.js";
+export * from "./types/telemetry.js";
 
 // Storage
 export * from "./storage/storage.js";
 export * from "./storage/memory-storage.js";
 export * from "./storage/sqlite-storage.js";
 export * from "./storage/cached-storage.js";
+export * from "./storage/redis-storage.js";
+export * from "./storage/d1-storage.js";
+export * from "./storage/postgres-storage.js";
 export * from "./storage/memory-storage-interface.js";
 export * from "./storage/sqlite-memory-store.js";
 export * from "./storage/memory-store-inmemory.js";

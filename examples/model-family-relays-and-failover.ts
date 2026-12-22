@@ -10,7 +10,7 @@ export function createOpenAIClient() {
       protocol: "openai",
       model: "gpt-4o",
       // 同一模型系列，多个不同 BaseURL 与独立 API Key
-      endpoints: [
+      targets: [
         {
           // 主线路：OpenAI 官方直连
           baseUrl: "https://api.openai.com/v1",
@@ -48,7 +48,7 @@ export function createNvidiaClient() {
     provider: {
       protocol: "openai",
       model: "nvidia/llama-3.1-nemotron-70b-instruct",
-      endpoints: [
+      targets: [
         {
           // 主线路：NVIDIA 官方 NIM API
           baseUrl: "https://integrate.api.nvidia.com/v1",

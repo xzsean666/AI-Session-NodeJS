@@ -411,6 +411,107 @@ pnpm run build
 
 ---
 
+## Advanced Ecosystem Capabilities
+
+### Tool / Function Calling (OpenAI, Anthropic, Gemini)
+
+Attach `tools` with optional `execute` handlers to a `Session` or a single `chat()` call. The SDK translates wire formats across OpenAI, Anthropic, and Gemini automatically and runs a bounded multi-round tool loop (`maxToolRounds`, default `5`):
+
+```ts
+const session = ai.session({
+  userId: "u1",
+  sessionId: "agent-1",
+  tools: [
+    {
+      name: "get_weather",
+      description: "Get weather for a city",
+      parameters: {
+        type: "object",
+        properties: { city: { type: "string" } },
+        required: ["city"],
+      },
+      execute: async ({ city }) => ({ city, tempC: 22, condition: "sunny" }),
+    },
+  ],
+});
+
+const reply = await session.chat("What is the weather in Tokyo?");
+console.log(reply.content, reply.toolRounds);
+```
+
+### Structured JSON Output (`chatJson`)
+
+Use `session.chatJson<T>()` for tolerant JSON parsing, optional runtime validation (compatible with Zod `schema.parse`), and bounded corrective retries:
+
+```ts
+const res = await session.chatJson<{ name: string; score: number }>(
+  "Extract user name and score from: Alice got 95.",
+  {
+    schema: {
+      type: "object",
+      properties: { name: { type: "string" }, score: { type: "number" } },
+      required: ["name", "score"],
+    },
+    maxParseRetries: 1,
+  }
+);
+console.log(res.data); // { name: "Alice", score: 95 }
+```
+
+### Observability Hooks, Logger & Health Checks
+
+Pass fail-open `hooks` and a structured `logger` (compatible with `pino`/`winston`/`console`) into `AIClient`, and call `ai.getHealth()` for live diagnostics (load-balancer target latency & cooldowns, cache hit rate, SQLite FTS5 status, and memory stats):
+
+```ts
+const ai = new AIClient({
+  provider: { /* ... */ },
+  cache: true,
+  hooks: {
+    onRequestEnd: (e) => console.log(e.durationMs, e.usage),
+    onFailover: (e) => console.warn("failover:", e.fromBaseUrl, e.reason),
+    onCacheHit: (e) => console.log("cache hit:", e.key),
+    onToolCall: (e) => console.log(e.toolName, e.ok, e.durationMs),
+  },
+});
+
+const health = await ai.getHealth();
+console.log(health.ok, health.cache?.hitRate, health.provider.loadBalancer);
+```
+
+### Built-in Zero-Dependency Distributed Adapters
+
+In addition to `SQLiteStorage` and `MemoryStorage`, the SDK ships ready-to-use duck-typed adapters with zero extra runtime dependencies (compatible with `ioredis`/`node-redis`, Cloudflare D1, and `pg`):
+
+```ts
+import { RedisStorage, D1Storage, PostgresStorage } from "ai-session";
+
+// Redis (ioredis or node-redis v4+)
+const redisStorage = new RedisStorage(redisClient, { prefix: "app", ttlSeconds: 86400 });
+
+// Cloudflare D1
+const d1Storage = new D1Storage(env.DB);
+await d1Storage.init();
+
+// PostgreSQL (pg.Pool)
+const pgStorage = new PostgresStorage(pgPool);
+await pgStorage.init();
+```
+
+### Pure Runtime-Agnostic Entrypoint (`ai-session/core`)
+
+Import from `ai-session/core` in Edge/Worker environments to avoid bundling `node:sqlite`, `node:fs`, or `node:module`:
+
+```ts
+import {
+  MemoryStorage,
+  LoadBalancedProvider,
+  ContextManager,
+  ResponseCache,
+} from "ai-session/core";
+```
+
+---
+
 ## License
 
 MIT

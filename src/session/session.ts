@@ -6,7 +6,10 @@ import type {
   SessionOptions,
   SessionChatOptions,
   SessionChatResult,
+  SessionJsonOptions,
+  SessionJsonResult,
   PinnedTargetInfo,
+  ToolSpec,
 } from "../types/session.js";
 import type {
   ProviderChunkResponse,
@@ -14,11 +17,14 @@ import type {
   EndpointTarget,
   ReasoningSetting,
   TargetInfo,
+  ToolDefinition,
 } from "../types/provider.js";
+import type { AIClientHooks, Logger } from "../types/telemetry.js";
+import { safeInvokeHook } from "../types/telemetry.js";
 import { LoadBalancedProvider } from "../provider/load-balanced-provider.js";
 import { InvalidRequestError } from "../types/errors.js";
+import { parseTolerantMemoryJson } from "../memory/memory-extractor.js";
 import { SessionStream, type SessionStreamFinalResult } from "./session-stream.js";
-import * as fs from "node:fs";
 import {
   KnowledgeManager,
   type KnowledgeConfig,
@@ -52,30 +58,6 @@ export interface SessionContextBuilder {
 }
 
 /**
- * Heuristic check to avoid treating plain-text system prompts (e.g. "docs", "test", "app")
- * as local filesystem knowledge-base paths simply because a similarly named file exists in CWD.
- */
-function looksLikeFilesystemPath(value: string): boolean {
-  const trimmed = value.trim();
-  if (!trimmed || trimmed.includes("\n") || trimmed.includes("\r")) {
-    return false;
-  }
-  if (
-    trimmed.startsWith("./") ||
-    trimmed.startsWith("../") ||
-    trimmed.startsWith("/") ||
-    trimmed.startsWith("~/") ||
-    /^[a-zA-Z]:[\\/]/.test(trimmed) ||
-    trimmed.includes("/") ||
-    trimmed.includes("\\")
-  ) {
-    return true;
-  }
-  // Bare filename with known knowledge extension (e.g. "guide.md")
-  return /\.(md|markdown|txt|ts|tsx|js|jsx|json|ya?ml)$/i.test(trimmed);
-}
-
-/**
  * Session manages conversational state, persistence, and interactions for a single user/session.
  */
 export class Session {
@@ -89,6 +71,10 @@ export class Session {
   private explicitPinnedTarget?: number | string | EndpointTarget;
   private pinSessionOption?: boolean;
   private defaultReasoning?: ReasoningSetting;
+  private defaultTools?: ToolSpec[];
+  private defaultMaxToolRounds: number;
+  private hooks?: AIClientHooks;
+  private logger?: Logger;
   private data?: SessionData;
   private knowledgeManager?: KnowledgeManager;
   private memoryManager?: MemoryManager;
@@ -117,13 +103,16 @@ export class Session {
     userId: string;
     sessionId: string;
     system?: string | KnowledgeConfig;
-    systemContext?: string | KnowledgeConfig;
     metadata?: Record<string, unknown>;
     pinnedTarget?: number | string | EndpointTarget;
     pinSession?: boolean;
     reasoning?: ReasoningSetting;
     memory?: boolean | string[] | SessionMemoryOptions;
     memoryManager?: MemoryManager;
+    tools?: ToolSpec[];
+    maxToolRounds?: number;
+    hooks?: AIClientHooks;
+    logger?: Logger;
     storage: IStorage;
     provider: IProvider;
     contextBuilder?: SessionContextBuilder;
@@ -137,6 +126,10 @@ export class Session {
     this.explicitPinnedTarget = options.pinnedTarget;
     this.pinSessionOption = options.pinSession;
     this.defaultReasoning = options.reasoning;
+    this.defaultTools = options.tools;
+    this.defaultMaxToolRounds = options.maxToolRounds ?? 5;
+    this.hooks = options.hooks;
+    this.logger = options.logger;
     this.storage = options.storage;
     this.provider = options.provider;
     this.contextBuilder = options.contextBuilder;
@@ -187,7 +180,7 @@ export class Session {
       }
     }
 
-    const rawSystem = options.systemContext ?? options.system;
+    const rawSystem = options.system;
     if (
       rawSystem &&
       typeof rawSystem === "object" &&
@@ -195,15 +188,7 @@ export class Session {
     ) {
       this.knowledgeManager = new KnowledgeManager(rawSystem, this.storage);
     } else if (typeof rawSystem === "string") {
-      try {
-        if (looksLikeFilesystemPath(rawSystem) && fs.existsSync(rawSystem)) {
-          this.knowledgeManager = new KnowledgeManager({ path: rawSystem }, this.storage);
-        } else {
-          this.initialSystem = rawSystem;
-        }
-      } catch {
-        this.initialSystem = rawSystem;
-      }
+      this.initialSystem = rawSystem;
     }
   }
 
@@ -571,6 +556,15 @@ export class Session {
         systemPrompt = context.system;
       }
       compacted = context.compacted;
+      if (compacted) {
+        safeInvokeHook(this.hooks?.onCompact, {
+          userId: this.userId,
+          sessionId: this.sessionId,
+          compactedMessages: sessionData.compactedMessageCount ?? 0,
+          totalMessages: sessionData.messages.length,
+          summaryLength: sessionData.summary?.length ?? 0,
+        });
+      }
     } else {
       requestMessages = sessionData.messages.map((m) => ({
         role: m.role,
@@ -644,16 +638,36 @@ export class Session {
   }
 
   /**
-   * Send a chat message, invoke the provider, persist the conversation, and return the result.
+   * Send a chat message, invoke the provider, automatically execute tool calls (when handlers are provided),
+   * persist the conversation, and return the result.
    */
   async chat(input: MessageInput, options?: SessionChatOptions): Promise<SessionChatResult> {
     return this.acquireLock(async () => {
+      const startedAt = Date.now();
       const sessionData = await this.ensureLoaded();
+      const initialMessageCount = sessionData.messages.length;
       const userMessage = this.normalizeMessageInput(input);
 
       // Append user message to full history
       sessionData.messages.push(userMessage);
       sessionData.updatedAt = Date.now();
+
+      const effectiveTools = options?.tools ?? this.defaultTools;
+      const toolDefs: ToolDefinition[] | undefined =
+        effectiveTools && effectiveTools.length > 0
+          ? effectiveTools.map(({ name, description, parameters }) => ({
+              name,
+              description,
+              parameters,
+            }))
+          : undefined;
+      const toolMap = new Map<string, ToolSpec>();
+      if (effectiveTools) {
+        for (const t of effectiveTools) {
+          toolMap.set(t.name, t);
+        }
+      }
+      const maxToolRounds = Math.max(0, options?.maxToolRounds ?? this.defaultMaxToolRounds);
 
       const { requestMessages, systemPrompt, compacted, customOptions } = await this.buildTurnRequest(
         sessionData,
@@ -661,25 +675,143 @@ export class Session {
         options
       );
 
+      safeInvokeHook(this.hooks?.onRequestStart, {
+        userId: this.userId,
+        sessionId: this.sessionId,
+        protocol: this.provider.protocol,
+        streaming: false,
+        messageCount: requestMessages.length,
+      });
+
       const effectiveReasoning = options?.reasoning ?? this.defaultReasoning;
+      const loopMessages: ChatMessage[] = [...requestMessages];
+      let toolRounds = 0;
+      let totalToolCalls = 0;
       let response;
+
       try {
-        response = await this.provider.chat({
-          messages: requestMessages,
-          system: systemPrompt,
-          temperature: options?.temperature,
-          maxTokens: options?.maxTokens,
-          signal: options?.signal,
-          customOptions,
-          sessionId: this.sessionId,
-          userId: this.userId,
-          pinnedTarget: this.explicitPinnedTarget,
-          pinSession: this.pinSessionOption,
-          reasoning: effectiveReasoning,
-        });
+        while (true) {
+          response = await this.provider.chat({
+            messages: loopMessages,
+            system: systemPrompt,
+            temperature: options?.temperature,
+            maxTokens: options?.maxTokens,
+            signal: options?.signal,
+            tools: toolDefs,
+            toolChoice: options?.toolChoice,
+            customOptions,
+            sessionId: this.sessionId,
+            userId: this.userId,
+            pinnedTarget: this.explicitPinnedTarget,
+            pinSession: this.pinSessionOption,
+            reasoning: effectiveReasoning,
+          });
+
+          const requestedCalls = response.toolCalls;
+          const canExecute =
+            requestedCalls &&
+            requestedCalls.length > 0 &&
+            toolRounds < maxToolRounds &&
+            requestedCalls.some((tc) => typeof toolMap.get(tc.name)?.execute === "function");
+
+          if (!canExecute || !requestedCalls) {
+            break;
+          }
+
+          toolRounds++;
+          totalToolCalls += requestedCalls.length;
+
+          // Record assistant tool-call message in both loop context and persisted session history
+          const assistantCallMsg: Message = {
+            id: this.generateId(),
+            role: "assistant",
+            content: response.content,
+            toolCalls: requestedCalls,
+            createdAt: Date.now(),
+          };
+          sessionData.messages.push(assistantCallMsg);
+          loopMessages.push({
+            role: "assistant",
+            content: response.content,
+            toolCalls: requestedCalls,
+          });
+
+          for (const call of requestedCalls) {
+            const spec = toolMap.get(call.name);
+            const toolStart = Date.now();
+            let serializedResult: string;
+            let toolOk = true;
+            let toolErr: unknown;
+
+            if (!spec || typeof spec.execute !== "function") {
+              toolOk = false;
+              toolErr = new Error(`Tool "${call.name}" is not executable`);
+              serializedResult = JSON.stringify({ error: (toolErr as Error).message });
+            } else {
+              try {
+                const rawResult = await spec.execute(call.arguments ?? {}, {
+                  callId: call.id,
+                  toolName: call.name,
+                  userId: this.userId,
+                  sessionId: this.sessionId,
+                  signal: options?.signal,
+                });
+                serializedResult =
+                  typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult ?? null);
+              } catch (err) {
+                toolOk = false;
+                toolErr = err;
+                serializedResult = JSON.stringify({
+                  error: err instanceof Error ? err.message : String(err),
+                });
+                this.logger?.warn?.("Tool execution failed", {
+                  toolName: call.name,
+                  callId: call.id,
+                  sessionId: this.sessionId,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              }
+            }
+
+            safeInvokeHook(this.hooks?.onToolCall, {
+              userId: this.userId,
+              sessionId: this.sessionId,
+              round: toolRounds,
+              toolName: call.name,
+              callId: call.id,
+              durationMs: Date.now() - toolStart,
+              ok: toolOk,
+              error: toolErr,
+            });
+
+            const toolMsg: Message = {
+              id: this.generateId(),
+              role: "tool",
+              toolCallId: call.id,
+              name: call.name,
+              content: serializedResult,
+              createdAt: Date.now(),
+            };
+            sessionData.messages.push(toolMsg);
+            loopMessages.push({
+              role: "tool",
+              toolCallId: call.id,
+              name: call.name,
+              content: serializedResult,
+            });
+          }
+        }
       } catch (err) {
-        // Rollback user message if provider call fails to prevent dangling failed turns
-        sessionData.messages.pop();
+        // Rollback uncommitted messages from this turn if provider call fails
+        sessionData.messages.length = initialMessageCount;
+        safeInvokeHook(this.hooks?.onRequestError, {
+          userId: this.userId,
+          sessionId: this.sessionId,
+          protocol: this.provider.protocol,
+          streaming: false,
+          durationMs: Date.now() - startedAt,
+          error: err,
+        });
         throw err;
       }
 
@@ -698,6 +830,7 @@ export class Session {
         id: this.generateId(),
         role: "assistant",
         content: cleanContent,
+        toolCalls: response.toolCalls,
         createdAt: Date.now(),
       };
 
@@ -724,17 +857,103 @@ export class Session {
         });
       }
 
+      const cached = Boolean((response.raw as any)?.cached);
+      safeInvokeHook(this.hooks?.onRequestEnd, {
+        userId: this.userId,
+        sessionId: this.sessionId,
+        protocol: this.provider.protocol,
+        streaming: false,
+        durationMs: Date.now() - startedAt,
+        usage: response.usage,
+        cached,
+        compacted,
+        target: response.target,
+        toolCallCount: totalToolCalls,
+      });
+
       return {
         message: assistantMessage,
         content: cleanContent,
         reasoning: response.reasoning,
+        toolCalls: response.toolCalls,
+        toolRounds: toolRounds > 0 ? toolRounds : undefined,
+        stopReason: response.stopReason,
         usage: response.usage,
         compacted,
-        cached: Boolean((response.raw as any)?.cached),
+        cached,
         target: response.target,
         raw: response.raw,
       };
     });
+  }
+
+  /**
+   * Send a chat message expecting a structured JSON object response.
+   * Performs tolerant JSON extraction (markdown fence stripping / outer brace recovery),
+   * optional runtime validation (e.g. Zod `schema.parse`), and bounded corrective retries.
+   */
+  async chatJson<T = Record<string, unknown>>(
+    input: MessageInput,
+    options?: SessionJsonOptions<T>
+  ): Promise<SessionJsonResult<T>> {
+    const maxParseRetries = Math.max(0, options?.maxParseRetries ?? 1);
+    const schemaBlock = options?.schema
+      ? `\nMatch this JSON Schema strictly:\n${JSON.stringify(options.schema)}`
+      : "";
+    const jsonInstruction =
+      `Respond ONLY with a valid JSON value (no prose or explanation outside JSON).${schemaBlock}`;
+
+    const baseText =
+      typeof input === "string" ? input : extractTextFromContent(input.content);
+    const augmentedInput: MessageInput =
+      typeof input === "string"
+        ? `${baseText}\n\n${jsonInstruction}`
+        : {
+            ...input,
+            content: Array.isArray(input.content)
+              ? [...input.content, { type: "text", text: `\n\n${jsonInstruction}` }]
+              : `${input.content}\n\n${jsonInstruction}`,
+          };
+
+    const customOptions =
+      this.provider.protocol === "openai" && options?.customOptions?.response_format === undefined
+        ? { ...options?.customOptions, response_format: { type: "json_object" } }
+        : options?.customOptions;
+
+    let currentInput: MessageInput = augmentedInput;
+    let lastError: string | undefined;
+
+    for (let attempt = 0; attempt <= maxParseRetries; attempt++) {
+      const result = await this.chat(currentInput, {
+        ...options,
+        customOptions,
+      });
+
+      const parsed = parseTolerantMemoryJson(result.content);
+      if (parsed.ok) {
+        try {
+          const validated = options?.validate ? options.validate(parsed.data) : (parsed.data as T);
+          return {
+            ...result,
+            data: validated,
+          };
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : String(err);
+        }
+      } else {
+        lastError = parsed.reason;
+      }
+
+      if (attempt < maxParseRetries) {
+        currentInput =
+          `Your previous response was invalid JSON (${lastError}). ` +
+          `Please reply again with ONLY the corrected valid JSON.${schemaBlock}`;
+      }
+    }
+
+    throw new InvalidRequestError(
+      `Failed to parse structured JSON response after ${maxParseRetries + 1} attempt(s): ${lastError}`
+    );
   }
 
   /**
@@ -753,11 +972,20 @@ export class Session {
       sessionData.messages.push(userMessage);
       sessionData.updatedAt = Date.now();
 
-      const { requestMessages, systemPrompt, customOptions } = await this.buildTurnRequest(
+      const startedAt = Date.now();
+      const { requestMessages, systemPrompt, compacted, customOptions } = await this.buildTurnRequest(
         sessionData,
         userMessage,
         options
       );
+
+      safeInvokeHook(this.hooks?.onRequestStart, {
+        userId: this.userId,
+        sessionId: this.sessionId,
+        protocol: this.provider.protocol,
+        streaming: true,
+        messageCount: requestMessages.length,
+      });
 
       const effectiveReasoning = options?.reasoning ?? this.defaultReasoning;
       let stream: AsyncIterable<ProviderChunkResponse>;
@@ -777,6 +1005,14 @@ export class Session {
         });
       } catch (err) {
         sessionData.messages.pop();
+        safeInvokeHook(this.hooks?.onRequestError, {
+          userId: this.userId,
+          sessionId: this.sessionId,
+          protocol: this.provider.protocol,
+          streaming: true,
+          durationMs: Date.now() - startedAt,
+          error: err,
+        });
         throw err;
       }
 
@@ -872,6 +1108,18 @@ export class Session {
 
           completed = true;
 
+          safeInvokeHook(self.hooks?.onRequestEnd, {
+            userId: self.userId,
+            sessionId: self.sessionId,
+            protocol: self.provider.protocol,
+            streaming: true,
+            durationMs: Date.now() - startedAt,
+            usage: finalUsage,
+            cached: Boolean((lastRaw as any)?.cached),
+            compacted,
+            target: finalTarget,
+          });
+
           if (self.memoryManager && self.resolvedMemoryTags && !truncated) {
             await self.runPostTurnMemoryExtraction({
               userMessage,
@@ -915,6 +1163,14 @@ export class Session {
               sessionData.updatedAt = Date.now();
               await self.storage.saveSession(sessionData).catch(() => {});
             }
+          });
+          safeInvokeHook(self.hooks?.onRequestError, {
+            userId: self.userId,
+            sessionId: self.sessionId,
+            protocol: self.provider.protocol,
+            streaming: true,
+            durationMs: Date.now() - startedAt,
+            error: err,
           });
           throw err;
         } finally {
@@ -1277,7 +1533,7 @@ export class Session {
     return new Session({
       userId: this.userId,
       sessionId: targetSessionId,
-      systemContext: data.systemContext,
+      system: data.systemContext,
       metadata: forkedData.metadata,
       pinnedTarget: this.explicitPinnedTarget,
       pinSession: this.pinSessionOption,
