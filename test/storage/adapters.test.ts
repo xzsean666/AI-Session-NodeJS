@@ -86,6 +86,47 @@ describe("Built-in Distributed Storage Adapters", () => {
     expect(await store.deleteSession("u1", "s1")).toBe(false);
   });
 
+  it("RedisStorage uses { EX } options object for node-redis v4+ clients", async () => {
+    const calls: unknown[][] = [];
+    const mockNodeRedis: RedisLikeClient = {
+      isOpen: true,
+      get: async () => null,
+      set: async (...args: unknown[]) => {
+        calls.push(args);
+        return "OK";
+      },
+      del: async () => 1,
+      sAdd: async () => 1,
+    };
+
+    const store = new RedisStorage(mockNodeRedis, { prefix: "nr", ttlSeconds: 120 });
+    await store.saveSession(makeSession("u1", "s1", "hello node-redis", 1000));
+    expect(calls).toHaveLength(1);
+    expect(calls[0][0]).toBe("nr:s:u1:s1");
+    expect(calls[0][2]).toEqual({ EX: 120 });
+  });
+
+  it("D1Storage init() fallback creates both table and index when db.exec is absent", async () => {
+    const preparedSql: string[] = [];
+    const mockD1NoExec: D1LikeDatabase = {
+      prepare: (sql) => {
+        preparedSql.push(sql);
+        const stmt = {
+          bind: () => stmt,
+          first: async () => null,
+          run: async () => ({ success: true, meta: { changes: 0 } }),
+          all: async () => ({ results: [] }),
+        };
+        return stmt;
+      },
+    };
+
+    const store = new D1Storage(mockD1NoExec, { tableName: "edge_sessions" });
+    await store.init();
+    expect(preparedSql.some((s) => s.includes("CREATE TABLE IF NOT EXISTS edge_sessions"))).toBe(true);
+    expect(preparedSql.some((s) => s.includes("CREATE INDEX IF NOT EXISTS idx_edge_sessions_user_updated"))).toBe(true);
+  });
+
   it("D1Storage executes parameterized CRUD, init DDL, and validates tableName", async () => {
     expect(() => new D1Storage({} as any, { tableName: "bad; DROP TABLE" })).toThrow(InvalidRequestError);
 

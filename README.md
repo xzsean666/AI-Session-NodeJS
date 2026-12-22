@@ -485,7 +485,7 @@ In addition to `SQLiteStorage` and `MemoryStorage`, the SDK ships ready-to-use d
 ```ts
 import { RedisStorage, D1Storage, PostgresStorage } from "ai-session";
 
-// Redis (ioredis or node-redis v4+)
+// Redis (ioredis or node-redis v4+, auto-detects TTL syntax or set `flavor: "node-redis" | "ioredis"`)
 const redisStorage = new RedisStorage(redisClient, { prefix: "app", ttlSeconds: 86400 });
 
 // Cloudflare D1
@@ -499,7 +499,7 @@ await pgStorage.init();
 
 ### Pure Runtime-Agnostic Entrypoint (`ai-session/core`)
 
-Import from `ai-session/core` in Edge/Worker environments to avoid bundling `node:sqlite`, `node:fs`, or `node:module`:
+Import from `ai-session/core` in Edge/Worker environments — zero Node.js built-in imports (`node:sqlite`, `node:fs`, `node:module`, `node:path`, or `node:crypto`):
 
 ```ts
 import {

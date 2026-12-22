@@ -6,6 +6,8 @@ import { InvalidRequestError, SessionNotFoundError } from "../types/errors.js";
  * Minimal duck-typed Redis client interface compatible with both `ioredis` and `node-redis` (v4+).
  */
 export interface RedisLikeClient {
+  isOpen?: boolean;
+  isReady?: boolean;
   get(key: string): Promise<string | null>;
   set(key: string, value: string, ...args: any[]): Promise<unknown>;
   del(...keys: string[]): Promise<number>;
@@ -20,11 +22,20 @@ export interface RedisLikeClient {
   mget?(...keys: string[]): Promise<Array<string | null>>;
 }
 
+export type RedisClientFlavor = "auto" | "ioredis" | "node-redis";
+
 export interface RedisStorageOptions {
   /** Key prefix for all stored sessions. Defaults to `"ai-session"`. */
   prefix?: string;
   /** Optional TTL in seconds applied to session keys on save/update (0 or omitted = no expiry). */
   ttlSeconds?: number;
+  /**
+   * Client `SET` argument flavor for TTL expiry:
+   * - `"auto"` (default): uses `node-redis` v4+ `{ EX }` when `isOpen`/`isReady` is defined, otherwise `ioredis` `"EX", ttl`.
+   * - `"node-redis"`: always calls `set(key, value, { EX: ttl })`.
+   * - `"ioredis"`: always calls `set(key, value, "EX", ttl)`.
+   */
+  flavor?: RedisClientFlavor;
 }
 
 /**
@@ -35,6 +46,7 @@ export class RedisStorage implements IStorage {
   private readonly client: RedisLikeClient;
   private readonly prefix: string;
   private readonly ttlSeconds: number;
+  private readonly flavor: RedisClientFlavor;
 
   constructor(client: RedisLikeClient, options: RedisStorageOptions = {}) {
     if (!client) {
@@ -43,6 +55,7 @@ export class RedisStorage implements IStorage {
     this.client = client;
     this.prefix = (options.prefix ?? "ai-session").replace(/:+$/, "");
     this.ttlSeconds = options.ttlSeconds && options.ttlSeconds > 0 ? Math.floor(options.ttlSeconds) : 0;
+    this.flavor = options.flavor ?? "auto";
   }
 
   private sessionKey(userId: string, sessionId: string): string {
@@ -82,9 +95,19 @@ export class RedisStorage implements IStorage {
     return [];
   }
 
+  private usesNodeRedisOptions(): boolean {
+    if (this.flavor === "node-redis") return true;
+    if (this.flavor === "ioredis") return false;
+    return this.client.isOpen !== undefined || this.client.isReady !== undefined;
+  }
+
   private async setValue(key: string, payload: string): Promise<void> {
     if (this.ttlSeconds > 0) {
-      await this.client.set(key, payload, "EX", this.ttlSeconds);
+      if (this.usesNodeRedisOptions()) {
+        await this.client.set(key, payload, { EX: this.ttlSeconds });
+      } else {
+        await this.client.set(key, payload, "EX", this.ttlSeconds);
+      }
     } else {
       await this.client.set(key, payload);
     }

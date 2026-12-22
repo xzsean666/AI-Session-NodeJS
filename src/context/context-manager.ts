@@ -2,6 +2,7 @@ import type { IProvider } from "../provider/provider.js";
 import type { SessionData } from "../types/session.js";
 import type { ChatMessage } from "../types/provider.js";
 import type { SessionContextBuilder } from "../session/session.js";
+import { toChatMessage } from "../types/message.js";
 import {
   defaultTokenEstimator,
   estimateMessageTokens,
@@ -216,10 +217,7 @@ export class ContextManager implements SessionContextBuilder {
       const msg = candidateMessages[i];
       const msgTokens = this.getMessageTokens(msg);
       if (availableTokenBudget - msgTokens >= 0 || projectedMessages.length === 0) {
-        projectedMessages.unshift({
-          role: msg.role,
-          content: msg.content,
-        });
+        projectedMessages.unshift(toChatMessage(msg));
         availableTokenBudget -= msgTokens;
       } else {
         break;

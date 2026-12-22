@@ -246,10 +246,85 @@ describe("Ecosystem Upgrade Features", () => {
       const toolTokens = estimateMessageTokens(history[1]);
       expect(toolTokens).toBeGreaterThan(baseTokens);
     });
+
+    it("preserves tool metadata across follow-up turns, markdown export, fork, loadSession, chatStream, and unwinds cleanly on rollback", async () => {
+      const capturedRequests: any[] = [];
+      let callIdx = 0;
+
+      const provider: IProvider = {
+        protocol: "openai",
+        chat: async (req) => {
+          capturedRequests.push(req);
+          callIdx++;
+          if (callIdx === 1) {
+            return {
+              role: "assistant",
+              content: "",
+              toolCalls: [{ id: "call_99", name: "ping", arguments: { n: 1 } }],
+            };
+          }
+          if (callIdx === 2) {
+            return { role: "assistant", content: "pong 1" };
+          }
+          return { role: "assistant", content: "follow-up ok" };
+        },
+        chatStream: async function* (req) {
+          capturedRequests.push(req);
+          yield { delta: "streamed", done: true };
+        },
+      };
+
+      const storage = new MemoryStorage();
+      const pingTool = {
+        name: "ping",
+        parameters: { type: "object" },
+        execute: async ({ n }: Record<string, unknown>) => ({ pong: n }),
+      };
+
+      const client = new AIClient({ provider, storage });
+      const s1 = client.session({
+        userId: "u1",
+        sessionId: "s-multi-tool",
+        tools: [pingTool],
+      });
+
+      // Turn 1: executes tool call
+      await s1.chat("Run ping");
+      // Turn 2: follow-up must still carry toolCalls / toolCallId / name into provider request
+      await s1.chat("What happened?");
+      const followUpReq = capturedRequests[2];
+      expect(followUpReq.messages[1].toolCalls?.[0].id).toBe("call_99");
+      expect(followUpReq.messages[2].role).toBe("tool");
+      expect(followUpReq.messages[2].toolCallId).toBe("call_99");
+      expect(followUpReq.messages[2].name).toBe("ping");
+
+      // Markdown export renders tool role accurately
+      const md = await s1.export("markdown");
+      expect(md).toContain("🔧 Tool (ping)");
+      expect(md).not.toContain("### ⚙️ System");
+
+      // chatStream forwards tools & toolChoice
+      for await (const _ of await s1.chatStream("stream test", { toolChoice: "auto" })) {
+        // drain
+      }
+      expect(capturedRequests[3].tools?.[0].name).toBe("ping");
+      expect(capturedRequests[3].toolChoice).toBe("auto");
+
+      // Fork preserves tools & supports rollback of entire tool-calling turn
+      const forked = await s1.fork("s-forked", 4);
+      const rolled = await forked.rollback();
+      expect(rolled?.userMessage?.content).toBe("Run ping");
+      expect(rolled?.assistantMessage?.content).toBe("pong 1");
+      expect(await forked.getMessageCount()).toBe(0);
+
+      // loadSession accepts tools / hooks / logger
+      const loaded = await client.loadSession("u1", "s-multi-tool", { tools: [pingTool] });
+      expect(loaded).not.toBeNull();
+    });
   });
 
   describe("Session.chatJson structured output", () => {
-    it("recovers from malformed JSON with corrective retry and validates output", async () => {
+    it("recovers from malformed JSON with corrective retry, validates output, and keeps history clean", async () => {
       let attempt = 0;
       const client = new AIClient({
         provider: {
@@ -281,9 +356,13 @@ describe("Ecosystem Upgrade Features", () => {
 
       expect(attempt).toBe(2);
       expect(res.data).toEqual({ name: "Alice", score: 95 });
+      const history = await session.getHistory();
+      expect(history).toHaveLength(2);
+      expect(history[0].content).toBe("Extract user");
+      expect(history[1].content).toBe('```json\n{"name":"Alice","score":95}\n```');
     });
 
-    it("throws InvalidRequestError when JSON validation keeps failing", async () => {
+    it("throws InvalidRequestError and rolls back history when JSON validation keeps failing", async () => {
       const client = new AIClient({
         provider: {
           protocol: "mock",
@@ -297,6 +376,7 @@ describe("Ecosystem Upgrade Features", () => {
       await expect(session.chatJson("Extract", { maxParseRetries: 1 })).rejects.toBeInstanceOf(
         InvalidRequestError
       );
+      expect(await session.getMessageCount()).toBe(0);
     });
   });
 

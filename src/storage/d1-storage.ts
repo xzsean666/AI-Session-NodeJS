@@ -78,6 +78,12 @@ export class D1Storage implements IStorage {
           )`
         )
         .run();
+      await this.db
+        .prepare(
+          `CREATE INDEX IF NOT EXISTS idx_${this.tableName}_user_updated
+            ON ${this.tableName}(user_id, updated_at DESC)`
+        )
+        .run();
     }
   }
 

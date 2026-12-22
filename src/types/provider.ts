@@ -170,6 +170,8 @@ export interface ProviderChatResponse {
   toolCalls?: ToolCall[];
   /** Optional provider stop reason (e.g. "stop", "tool_calls", "length"). */
   stopReason?: string;
+  /** True when served from `ResponseCache` / `CachedProvider`. */
+  cached?: boolean;
   usage?: Usage;
   target?: TargetInfo;
   raw?: unknown;
@@ -182,6 +184,8 @@ export interface ProviderChunkResponse {
   stopReason?: string;
   role?: "assistant";
   done: boolean;
+  /** True when replayed from `ResponseCache` / `CachedProvider`. */
+  cached?: boolean;
   usage?: Usage;
   target?: TargetInfo;
   raw?: unknown;

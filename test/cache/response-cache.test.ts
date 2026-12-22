@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import { describe, it, expect, vi } from "vitest";
 import {
   ResponseCache,
   CachedProvider,
   AIClient,
+  sha256Hex,
   type IProvider,
   type ProviderChatRequest,
 } from "../../src/index.js";
@@ -173,6 +175,7 @@ describe("ResponseCache & CachedProvider", () => {
     expect(r1.target).toEqual(targetInfo);
     const r2 = await cachedProvider.chat(req);
     expect(r2.target).toEqual(targetInfo);
+    expect(r2.cached).toBe(true);
     expect((r2.raw as any)?.cached).toBe(true);
 
     const keySpy = vi.spyOn(cache, "generateKey");
@@ -180,5 +183,42 @@ describe("ResponseCache & CachedProvider", () => {
       // consume
     }
     expect(keySpy).toHaveBeenCalledTimes(0);
+  });
+
+  it("matches Node crypto SHA-256 and differentiates cache keys by tool fields", () => {
+    for (const sample of ["", "hello world", "你好，世界！🚀", "a".repeat(200)]) {
+      expect(sha256Hex(sample)).toBe(createHash("sha256").update(sample).digest("hex"));
+    }
+
+    const cache = new ResponseCache();
+    const base: ProviderChatRequest = {
+      model: "gpt-4o",
+      messages: [{ role: "user", content: "hi" }],
+    };
+    const withToolA = cache.generateKey(
+      { ...base, tools: [{ name: "tool_a", description: "A" }] },
+      "openai"
+    );
+    const withToolB = cache.generateKey(
+      { ...base, tools: [{ name: "tool_b", description: "B" }] },
+      "openai"
+    );
+    const withChoiceRequired = cache.generateKey(
+      { ...base, tools: [{ name: "tool_a", description: "A" }], toolChoice: "required" },
+      "openai"
+    );
+    const withToolMsg1 = cache.generateKey(
+      { ...base, messages: [{ role: "tool", toolCallId: "c1", name: "fn", content: "ok" }] },
+      "openai"
+    );
+    const withToolMsg2 = cache.generateKey(
+      { ...base, messages: [{ role: "tool", toolCallId: "c2", name: "fn", content: "ok" }] },
+      "openai"
+    );
+
+    expect(withToolA).not.toBe(cache.generateKey(base, "openai"));
+    expect(withToolA).not.toBe(withToolB);
+    expect(withToolA).not.toBe(withChoiceRequired);
+    expect(withToolMsg1).not.toBe(withToolMsg2);
   });
 });

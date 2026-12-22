@@ -28,6 +28,41 @@ export type MessageContentPart =
 
 export type MessageContent = string | MessageContentPart[];
 
+export interface MessageLike {
+  role: MessageRole;
+  content: MessageContent;
+  toolCalls?: ToolCall[];
+  toolCallId?: string;
+  name?: string;
+}
+
+/**
+ * Projects a persisted `Message` or message-like object into a protocol-safe
+ * chat message without dropping `toolCalls`, `toolCallId`, or `name`.
+ */
+export function toChatMessage(
+  msg: MessageLike,
+  options?: { cloneContent?: boolean }
+): MessageLike {
+  const projected: MessageLike = {
+    role: msg.role,
+    content:
+      options?.cloneContent && Array.isArray(msg.content)
+        ? structuredClone(msg.content)
+        : msg.content,
+  };
+  if (msg.toolCalls && msg.toolCalls.length > 0) {
+    projected.toolCalls = options?.cloneContent ? structuredClone(msg.toolCalls) : msg.toolCalls;
+  }
+  if (msg.toolCallId !== undefined) {
+    projected.toolCallId = msg.toolCallId;
+  }
+  if (msg.name !== undefined) {
+    projected.name = msg.name;
+  }
+  return projected;
+}
+
 export interface Message {
   id: string;
   role: MessageRole;

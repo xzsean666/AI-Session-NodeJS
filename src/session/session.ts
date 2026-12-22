@@ -1,6 +1,17 @@
 import type { IStorage } from "../storage/storage.js";
 import type { IProvider } from "../provider/provider.js";
-import { type Message, type MessageInput, type MessageRole, extractTextFromContent } from "../types/message.js";
+import {
+  type Message,
+  type MessageInput,
+  extractTextFromContent,
+  toChatMessage,
+} from "../types/message.js";
+import {
+  executeToolCall,
+  formatSessionAsMarkdown,
+  prepareTools,
+  rollbackLastTurn,
+} from "./session-helpers.js";
 import type {
   SessionData,
   SessionOptions,
@@ -77,6 +88,7 @@ export class Session {
   private logger?: Logger;
   private data?: SessionData;
   private knowledgeManager?: KnowledgeManager;
+  private initialKnowledgeConfig?: KnowledgeConfig;
   private memoryManager?: MemoryManager;
   private sessionMemoryOptions?: SessionMemoryOptions;
   private resolvedMemoryTags?: ResolvedSessionTags;
@@ -186,6 +198,7 @@ export class Session {
       typeof rawSystem === "object" &&
       ("path" in rawSystem || "files" in rawSystem || "content" in rawSystem)
     ) {
+      this.initialKnowledgeConfig = rawSystem;
       this.knowledgeManager = new KnowledgeManager(rawSystem, this.storage);
     } else if (typeof rawSystem === "string") {
       this.initialSystem = rawSystem;
@@ -291,13 +304,23 @@ export class Session {
       };
     }
 
-    return {
+    const msg: Message = {
       id,
       role: input.role || "user",
       content: input.content,
       createdAt: now,
       metadata: input.metadata,
     };
+    if (input.toolCalls && input.toolCalls.length > 0) {
+      msg.toolCalls = input.toolCalls;
+    }
+    if (input.toolCallId !== undefined) {
+      msg.toolCallId = input.toolCallId;
+    }
+    if (input.name !== undefined) {
+      msg.name = input.name;
+    }
+    return msg;
   }
 
   private buildMemorySnapshot(): SessionMemorySnapshot | undefined {
@@ -362,10 +385,7 @@ export class Session {
     maxContextTokens?: number,
     systemPrompt?: string
   ): ChatMessage[] {
-    const cloned = messages.map((m) => ({
-      role: m.role,
-      content: Array.isArray(m.content) ? structuredClone(m.content) : m.content,
-    }));
+    const cloned = messages.map((m) => toChatMessage(m, { cloneContent: true }));
 
     // Locate the last user message to attach the untrusted memory container right before it
     let lastUserIdx = -1;
@@ -566,10 +586,7 @@ export class Session {
         });
       }
     } else {
-      requestMessages = sessionData.messages.map((m) => ({
-        role: m.role,
-        content: m.content,
-      }));
+      requestMessages = sessionData.messages.map((m) => toChatMessage(m));
       if (this.knowledgeManager && sessionData.summary) {
         const summaryBlock = `[Previous Conversation Summary]\n${sessionData.summary}`;
         systemPrompt = systemPrompt ? `${systemPrompt}\n\n${summaryBlock}` : summaryBlock;
@@ -653,20 +670,7 @@ export class Session {
       sessionData.updatedAt = Date.now();
 
       const effectiveTools = options?.tools ?? this.defaultTools;
-      const toolDefs: ToolDefinition[] | undefined =
-        effectiveTools && effectiveTools.length > 0
-          ? effectiveTools.map(({ name, description, parameters }) => ({
-              name,
-              description,
-              parameters,
-            }))
-          : undefined;
-      const toolMap = new Map<string, ToolSpec>();
-      if (effectiveTools) {
-        for (const t of effectiveTools) {
-          toolMap.set(t.name, t);
-        }
-      }
+      const { toolDefs, toolMap } = prepareTools(effectiveTools);
       const maxToolRounds = Math.max(0, options?.maxToolRounds ?? this.defaultMaxToolRounds);
 
       const { requestMessages, systemPrompt, compacted, customOptions } = await this.buildTurnRequest(
@@ -737,51 +741,15 @@ export class Session {
           });
 
           for (const call of requestedCalls) {
-            const spec = toolMap.get(call.name);
-            const toolStart = Date.now();
-            let serializedResult: string;
-            let toolOk = true;
-            let toolErr: unknown;
-
-            if (!spec || typeof spec.execute !== "function") {
-              toolOk = false;
-              toolErr = new Error(`Tool "${call.name}" is not executable`);
-              serializedResult = JSON.stringify({ error: (toolErr as Error).message });
-            } else {
-              try {
-                const rawResult = await spec.execute(call.arguments ?? {}, {
-                  callId: call.id,
-                  toolName: call.name,
-                  userId: this.userId,
-                  sessionId: this.sessionId,
-                  signal: options?.signal,
-                });
-                serializedResult =
-                  typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult ?? null);
-              } catch (err) {
-                toolOk = false;
-                toolErr = err;
-                serializedResult = JSON.stringify({
-                  error: err instanceof Error ? err.message : String(err),
-                });
-                this.logger?.warn?.("Tool execution failed", {
-                  toolName: call.name,
-                  callId: call.id,
-                  sessionId: this.sessionId,
-                  error: err instanceof Error ? err.message : String(err),
-                });
-              }
-            }
-
-            safeInvokeHook(this.hooks?.onToolCall, {
+            const serializedResult = await executeToolCall({
+              call,
+              toolMap,
+              round: toolRounds,
               userId: this.userId,
               sessionId: this.sessionId,
-              round: toolRounds,
-              toolName: call.name,
-              callId: call.id,
-              durationMs: Date.now() - toolStart,
-              ok: toolOk,
-              error: toolErr,
+              signal: options?.signal,
+              hooks: this.hooks,
+              logger: this.logger,
             });
 
             const toolMsg: Message = {
@@ -857,7 +825,9 @@ export class Session {
         });
       }
 
-      const cached = Boolean((response.raw as any)?.cached);
+      const cached = Boolean(
+        response.cached ?? (response.raw as Record<string, unknown> | undefined)?.cached
+      );
       safeInvokeHook(this.hooks?.onRequestEnd, {
         userId: this.userId,
         sessionId: this.sessionId,
@@ -891,69 +861,193 @@ export class Session {
    * Send a chat message expecting a structured JSON object response.
    * Performs tolerant JSON extraction (markdown fence stripping / outer brace recovery),
    * optional runtime validation (e.g. Zod `schema.parse`), and bounded corrective retries.
+   *
+   * JSON schema instructions and failed retry turns are kept ephemeral so persisted session
+   * history stays clean (and rolled back completely if all attempts fail).
    */
   async chatJson<T = Record<string, unknown>>(
     input: MessageInput,
     options?: SessionJsonOptions<T>
   ): Promise<SessionJsonResult<T>> {
-    const maxParseRetries = Math.max(0, options?.maxParseRetries ?? 1);
-    const schemaBlock = options?.schema
-      ? `\nMatch this JSON Schema strictly:\n${JSON.stringify(options.schema)}`
-      : "";
-    const jsonInstruction =
-      `Respond ONLY with a valid JSON value (no prose or explanation outside JSON).${schemaBlock}`;
+    return this.acquireLock(async () => {
+      const startedAt = Date.now();
+      const maxParseRetries = Math.max(0, options?.maxParseRetries ?? 1);
+      const schemaBlock = options?.schema
+        ? `\nMatch this JSON Schema strictly:\n${JSON.stringify(options.schema)}`
+        : "";
+      const jsonInstruction =
+        `Respond ONLY with a valid JSON value (no prose or explanation outside JSON).${schemaBlock}`;
 
-    const baseText =
-      typeof input === "string" ? input : extractTextFromContent(input.content);
-    const augmentedInput: MessageInput =
-      typeof input === "string"
-        ? `${baseText}\n\n${jsonInstruction}`
-        : {
-            ...input,
-            content: Array.isArray(input.content)
-              ? [...input.content, { type: "text", text: `\n\n${jsonInstruction}` }]
-              : `${input.content}\n\n${jsonInstruction}`,
-          };
+      const sessionData = await this.ensureLoaded();
+      const initialMessageCount = sessionData.messages.length;
+      const userMessage = this.normalizeMessageInput(input);
 
-    const customOptions =
-      this.provider.protocol === "openai" && options?.customOptions?.response_format === undefined
-        ? { ...options?.customOptions, response_format: { type: "json_object" } }
-        : options?.customOptions;
+      // Persist ONLY the clean user prompt without verbose JSON schema instructions
+      sessionData.messages.push(userMessage);
+      sessionData.updatedAt = Date.now();
 
-    let currentInput: MessageInput = augmentedInput;
-    let lastError: string | undefined;
+      const customOptions =
+        this.provider.protocol === "openai" && options?.customOptions?.response_format === undefined
+          ? { ...options?.customOptions, response_format: { type: "json_object" } }
+          : options?.customOptions;
 
-    for (let attempt = 0; attempt <= maxParseRetries; attempt++) {
-      const result = await this.chat(currentInput, {
-        ...options,
-        customOptions,
-      });
+      const { requestMessages, systemPrompt, compacted } = await this.buildTurnRequest(
+        sessionData,
+        userMessage,
+        { ...options, customOptions }
+      );
 
-      const parsed = parseTolerantMemoryJson(result.content);
-      if (parsed.ok) {
-        try {
-          const validated = options?.validate ? options.validate(parsed.data) : (parsed.data as T);
-          return {
-            ...result,
-            data: validated,
-          };
-        } catch (err) {
-          lastError = err instanceof Error ? err.message : String(err);
+      // Attach JSON instruction ephemerally to the last user message in the outbound request only
+      const loopMessages: ChatMessage[] = requestMessages.map((m) =>
+        toChatMessage(m, { cloneContent: true })
+      );
+      let lastUserIdx = -1;
+      for (let i = loopMessages.length - 1; i >= 0; i--) {
+        if (loopMessages[i].role === "user") {
+          lastUserIdx = i;
+          break;
+        }
+      }
+      if (lastUserIdx !== -1) {
+        const target = loopMessages[lastUserIdx];
+        if (typeof target.content === "string") {
+          target.content = `${target.content}\n\n${jsonInstruction}`;
+        } else if (Array.isArray(target.content)) {
+          target.content = [...target.content, { type: "text", text: `\n\n${jsonInstruction}` }];
         }
       } else {
-        lastError = parsed.reason;
+        loopMessages.push({ role: "user", content: jsonInstruction });
       }
 
-      if (attempt < maxParseRetries) {
-        currentInput =
-          `Your previous response was invalid JSON (${lastError}). ` +
-          `Please reply again with ONLY the corrected valid JSON.${schemaBlock}`;
-      }
-    }
+      const effectiveTools = options?.tools ?? this.defaultTools;
+      const { toolDefs } = prepareTools(effectiveTools);
+      const effectiveReasoning = options?.reasoning ?? this.defaultReasoning;
 
-    throw new InvalidRequestError(
-      `Failed to parse structured JSON response after ${maxParseRetries + 1} attempt(s): ${lastError}`
-    );
+      safeInvokeHook(this.hooks?.onRequestStart, {
+        userId: this.userId,
+        sessionId: this.sessionId,
+        protocol: this.provider.protocol,
+        streaming: false,
+        messageCount: loopMessages.length,
+      });
+
+      let lastError: string | undefined;
+      try {
+        for (let attempt = 0; attempt <= maxParseRetries; attempt++) {
+          const response = await this.provider.chat({
+            messages: loopMessages,
+            system: systemPrompt,
+            temperature: options?.temperature,
+            maxTokens: options?.maxTokens,
+            signal: options?.signal,
+            tools: toolDefs,
+            toolChoice: options?.toolChoice,
+            customOptions,
+            sessionId: this.sessionId,
+            userId: this.userId,
+            pinnedTarget: this.explicitPinnedTarget,
+            pinSession: this.pinSessionOption,
+            reasoning: effectiveReasoning,
+          });
+
+          let cleanContent = response.content;
+          if (
+            this.memoryManager &&
+            this.resolvedMemoryTags &&
+            this.getEffectiveExtractMode() === "inline"
+          ) {
+            cleanContent = stripMemoryBlock(response.content, this.getEffectiveBoundaryTags()).cleanText;
+          }
+
+          const parsed = parseTolerantMemoryJson(cleanContent);
+          if (parsed.ok) {
+            try {
+              const validated = options?.validate
+                ? options.validate(parsed.data)
+                : (parsed.data as T);
+
+              const assistantMessage: Message = {
+                id: this.generateId(),
+                role: "assistant",
+                content: cleanContent,
+                createdAt: Date.now(),
+              };
+              sessionData.messages.push(assistantMessage);
+              sessionData.updatedAt = Date.now();
+
+              if (response.target) {
+                sessionData.pinnedTarget = {
+                  index: response.target.index,
+                  baseUrl: response.target.baseUrl,
+                  protocol: response.target.protocol,
+                  model: response.target.model,
+                };
+              }
+
+              await this.storage.saveSession(sessionData);
+
+              const cached = Boolean(
+                response.cached ?? (response.raw as Record<string, unknown> | undefined)?.cached
+              );
+              safeInvokeHook(this.hooks?.onRequestEnd, {
+                userId: this.userId,
+                sessionId: this.sessionId,
+                protocol: this.provider.protocol,
+                streaming: false,
+                durationMs: Date.now() - startedAt,
+                usage: response.usage,
+                cached,
+                compacted,
+                target: response.target,
+              });
+
+              return {
+                message: assistantMessage,
+                content: cleanContent,
+                reasoning: response.reasoning,
+                toolCalls: response.toolCalls,
+                stopReason: response.stopReason,
+                usage: response.usage,
+                compacted,
+                cached,
+                target: response.target,
+                raw: response.raw,
+                data: validated,
+              };
+            } catch (err) {
+              lastError = err instanceof Error ? err.message : String(err);
+            }
+          } else {
+            lastError = parsed.reason;
+          }
+
+          if (attempt < maxParseRetries) {
+            loopMessages.push({ role: "assistant", content: cleanContent });
+            loopMessages.push({
+              role: "user",
+              content:
+                `Your previous response was invalid JSON (${lastError}). ` +
+                `Please reply again with ONLY the corrected valid JSON.${schemaBlock}`,
+            });
+          }
+        }
+
+        throw new InvalidRequestError(
+          `Failed to parse structured JSON response after ${maxParseRetries + 1} attempt(s): ${lastError}`
+        );
+      } catch (err) {
+        sessionData.messages.length = initialMessageCount;
+        safeInvokeHook(this.hooks?.onRequestError, {
+          userId: this.userId,
+          sessionId: this.sessionId,
+          protocol: this.provider.protocol,
+          streaming: false,
+          durationMs: Date.now() - startedAt,
+          error: err,
+        });
+        throw err;
+      }
+    });
   }
 
   /**
@@ -987,6 +1081,8 @@ export class Session {
         messageCount: requestMessages.length,
       });
 
+      const effectiveTools = options?.tools ?? this.defaultTools;
+      const { toolDefs } = prepareTools(effectiveTools);
       const effectiveReasoning = options?.reasoning ?? this.defaultReasoning;
       let stream: AsyncIterable<ProviderChunkResponse>;
       try {
@@ -996,6 +1092,8 @@ export class Session {
           temperature: options?.temperature,
           maxTokens: options?.maxTokens,
           signal: options?.signal,
+          tools: toolDefs,
+          toolChoice: options?.toolChoice,
           customOptions,
           sessionId: this.sessionId,
           userId: this.userId,
@@ -1029,6 +1127,7 @@ export class Session {
         let finalUsage;
         let finalTarget: TargetInfo | undefined;
         let lastRaw: unknown;
+        let wasCached = false;
         let completed = false;
         let failed = false;
 
@@ -1042,6 +1141,9 @@ export class Session {
             }
             if (chunk.raw !== undefined) {
               lastRaw = chunk.raw;
+            }
+            if (chunk.cached) {
+              wasCached = true;
             }
 
             if (memoryFilter) {
@@ -1115,7 +1217,7 @@ export class Session {
             streaming: true,
             durationMs: Date.now() - startedAt,
             usage: finalUsage,
-            cached: Boolean((lastRaw as any)?.cached),
+            cached: wasCached || Boolean((lastRaw as Record<string, unknown> | undefined)?.cached),
             compacted,
             target: finalTarget,
           });
@@ -1467,19 +1569,9 @@ export class Session {
   async rollback(): Promise<{ userMessage?: Message; assistantMessage?: Message } | null> {
     return this.acquireLock(async () => {
       const data = await this.ensureLoaded();
-      if (data.messages.length === 0) {
+      const rolled = rollbackLastTurn(data.messages);
+      if (!rolled) {
         return null;
-      }
-
-      let assistantMessage: Message | undefined;
-      let userMessage: Message | undefined;
-
-      if (data.messages[data.messages.length - 1]?.role === "assistant") {
-        assistantMessage = data.messages.pop();
-      }
-
-      if (data.messages[data.messages.length - 1]?.role === "user") {
-        userMessage = data.messages.pop();
       }
 
       if (
@@ -1494,7 +1586,10 @@ export class Session {
       data.updatedAt = Date.now();
       await this.storage.saveSession(data);
 
-      return { userMessage, assistantMessage };
+      return {
+        userMessage: rolled.userMessage,
+        assistantMessage: rolled.assistantMessage,
+      };
     });
   }
 
@@ -1533,13 +1628,17 @@ export class Session {
     return new Session({
       userId: this.userId,
       sessionId: targetSessionId,
-      system: data.systemContext,
+      system: this.initialKnowledgeConfig ?? data.systemContext,
       metadata: forkedData.metadata,
       pinnedTarget: this.explicitPinnedTarget,
       pinSession: this.pinSessionOption,
       reasoning: this.defaultReasoning,
       memory: this.sessionMemoryOptions,
       memoryManager: this.memoryManager,
+      tools: this.defaultTools,
+      maxToolRounds: this.defaultMaxToolRounds,
+      hooks: this.hooks,
+      logger: this.logger,
       storage: this.storage,
       provider: this.provider,
       contextBuilder: this.contextBuilder,
@@ -1554,29 +1653,7 @@ export class Session {
     if (format === "json") {
       return JSON.stringify(data, null, 2);
     }
-
-    const lines: string[] = [
-      `# Conversation: ${this.sessionId}`,
-      `*User: ${this.userId} | Created: ${new Date(data.createdAt).toISOString()}*`,
-      "",
-    ];
-
-    if (data.systemContext) {
-      lines.push(`> **System Context:** ${data.systemContext}`, "");
-    }
-    if (data.summary) {
-      lines.push(`> **Summary:** ${data.summary}`, "");
-    }
-
-    for (const msg of data.messages) {
-      const time = msg.createdAt ? new Date(msg.createdAt).toLocaleTimeString() : "";
-      const icon = msg.role === "user" ? "👤 User" : msg.role === "assistant" ? "🤖 Assistant" : "⚙️ System";
-      lines.push(`### ${icon} ${time ? `(${time})` : ""}`);
-      lines.push(extractTextFromContent(msg.content));
-      lines.push("");
-    }
-
-    return lines.join("\n").trim();
+    return formatSessionAsMarkdown(data);
   }
 
   /**

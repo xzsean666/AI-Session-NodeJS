@@ -33,7 +33,13 @@ export function defaultTokenEstimator(text: string): number {
  * Estimates tokens for a single chat message including protocol frame overhead.
  */
 export function estimateMessageTokens(
-  message: { role: string; content: string | unknown; toolCalls?: Array<{ name?: string; arguments?: unknown; rawArguments?: string }> },
+  message: {
+    role: string;
+    content: string | unknown;
+    toolCalls?: Array<{ name?: string; arguments?: unknown; rawArguments?: string }>;
+    toolCallId?: string;
+    name?: string;
+  },
   estimator: TokenEstimatorFn = defaultTokenEstimator
 ): number {
   let contentTokens = 0;
@@ -64,6 +70,13 @@ export function estimateMessageTokens(
           : JSON.stringify(tc.arguments ?? {});
       contentTokens += estimator(argsStr) + 6;
     }
+  }
+
+  if (message.toolCallId) {
+    contentTokens += estimator(message.toolCallId) + 2;
+  }
+  if (message.name) {
+    contentTokens += estimator(message.name) + 1;
   }
 
   const roleTokens = estimator(message.role || "");

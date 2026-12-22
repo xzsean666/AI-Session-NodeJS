@@ -349,7 +349,10 @@ export class AIClient {
   async loadSession(
     userId: string,
     sessionId: string,
-    options?: Pick<SessionOptions, "reasoning" | "system" | "pinSession">
+    options?: Pick<
+      SessionOptions,
+      "reasoning" | "system" | "pinSession" | "tools" | "maxToolRounds" | "hooks" | "logger"
+    >
   ): Promise<Session | null> {
     const existing = await this.storage.loadSession(userId, sessionId);
     if (!existing) {
@@ -376,6 +379,10 @@ export class AIClient {
       pinSession: options?.pinSession,
       reasoning: options?.reasoning,
       memory: restoredMemory,
+      tools: options?.tools,
+      maxToolRounds: options?.maxToolRounds,
+      hooks: options?.hooks,
+      logger: options?.logger,
     });
   }
 
@@ -394,7 +401,11 @@ export class AIClient {
     if (this.memoryManager) {
       this.memoryManager.cancelPendingTimers();
       if (this.ownsMemoryStorage || this.memoryManager.storage instanceof SQLiteMemoryStorage) {
-        void this.memoryManager.storage.close();
+        Promise.resolve(this.memoryManager.storage.close()).catch((err) => {
+          this.logger?.warn?.("Failed to close memory storage", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
       }
     }
     if ("close" in this.storage && typeof (this.storage as any).close === "function") {
