@@ -790,6 +790,18 @@ export class MemoryManager {
   }
 
   /**
+   * Cancels any pending mirror export timers synchronously and marks the manager closed
+   * so synchronous client shutdown never leaks timers or writes to a closed DB.
+   */
+  cancelPendingTimers(): void {
+    this.closed = true;
+    for (const timer of this.mirrorTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.mirrorTimers.clear();
+  }
+
+  /**
    * Exports memories as Markdown (human-readable mirror) or JSON.
    */
   async export(options: MemoryExportOptions = {}): Promise<string> {

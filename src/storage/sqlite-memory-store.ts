@@ -284,6 +284,27 @@ export class SQLiteMemoryStorage implements IMemoryStorage {
     }
 
     try {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS ai_schema_migrations (
+          component TEXT PRIMARY KEY,
+          version INTEGER NOT NULL,
+          applied_at INTEGER NOT NULL
+        );
+      `);
+      this.db
+        .prepare(
+          `INSERT INTO ai_schema_migrations (component, version, applied_at)
+           VALUES ('persistent_memory', ?, ?)
+           ON CONFLICT(component) DO UPDATE SET
+             version = CASE WHEN excluded.version > ai_schema_migrations.version THEN excluded.version ELSE ai_schema_migrations.version END,
+             applied_at = CASE WHEN excluded.version > ai_schema_migrations.version THEN excluded.applied_at ELSE ai_schema_migrations.applied_at END`
+        )
+        .run(MEMORY_SCHEMA_VERSION, Date.now());
+    } catch {
+      // ignore if restricted
+    }
+
+    try {
       const row = this.db.prepare("PRAGMA user_version;").get() as { user_version?: number } | undefined;
       const version = Number(row?.user_version ?? 0);
       if (version < MEMORY_SCHEMA_VERSION) {

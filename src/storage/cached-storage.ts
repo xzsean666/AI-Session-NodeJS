@@ -106,15 +106,16 @@ export class CachedStorage implements IStorage {
       throw new InvalidRequestError("Session must contain valid userId and sessionId");
     }
 
+    // Write to underlying durable store first so failed writes never pollute L1 cache
+    await this.underlying.saveSession(session);
+
     const key = this.getCacheKey(session.userId, session.sessionId);
     this.setCacheEntry(key, session);
-
-    await this.underlying.saveSession(session);
   }
 
   async loadSession(userId: string, sessionId: string): Promise<SessionData | null> {
     if (!userId || !sessionId) {
-      throw new InvalidRequestError("userId and sessionId are required");
+      return null;
     }
 
     const key = this.getCacheKey(userId, sessionId);
@@ -145,24 +146,35 @@ export class CachedStorage implements IStorage {
       throw new InvalidRequestError("Session must contain valid userId and sessionId");
     }
 
+    // Persist first so errors (e.g. SessionNotFoundError) never leave phantom entries in L1 cache
+    await this.underlying.updateSession(session);
+
     const key = this.getCacheKey(session.userId, session.sessionId);
     this.setCacheEntry(key, session);
-
-    await this.underlying.updateSession(session);
   }
 
   async deleteSession(userId: string, sessionId: string): Promise<boolean> {
     if (!userId || !sessionId) {
-      throw new InvalidRequestError("userId and sessionId are required");
+      return false;
     }
 
+    const deleted = await this.underlying.deleteSession(userId, sessionId);
     const key = this.getCacheKey(userId, sessionId);
     this.memoryCache.delete(key);
-
-    return this.underlying.deleteSession(userId, sessionId);
+    return deleted;
   }
 
   async listSessions(userId: string, options?: ListSessionsOptions): Promise<SessionData[]> {
     return this.underlying.listSessions(userId, options);
+  }
+
+  /**
+   * Clear L1 cache and close the underlying storage if it exposes a `close()` method.
+   */
+  close(): void {
+    this.memoryCache.clear();
+    if ("close" in this.underlying && typeof (this.underlying as any).close === "function") {
+      (this.underlying as any).close();
+    }
   }
 }

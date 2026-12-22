@@ -8,6 +8,6 @@ export default defineConfig({
   sourcemap: true,
   splitting: false,
   platform: "node",
-  target: "node22",
+  target: "node20",
   external: ["node:sqlite"],
 });

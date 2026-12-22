@@ -30,6 +30,20 @@ interface CacheEntry {
   expiresAt: number;
 }
 
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(",")}}`;
+}
+
 /**
  * High-performance in-memory LRU Response Cache with TTL expiration.
  */
@@ -53,6 +67,18 @@ export class ResponseCache {
       return this.customKeyGen(request, protocol);
     }
 
+    let customOpts: Record<string, unknown> | undefined;
+    if (request.customOptions) {
+      const cleaned: Record<string, unknown> = { ...request.customOptions };
+      delete cleaned.noCache;
+      delete cleaned.maxRetries;
+      delete cleaned.retryDelayMs;
+      delete cleaned.timeoutMs;
+      if (Object.keys(cleaned).length > 0) {
+        customOpts = cleaned;
+      }
+    }
+
     const payload = {
       protocol,
       model: request.model ?? "",
@@ -60,10 +86,11 @@ export class ResponseCache {
       temperature: request.temperature,
       maxTokens: request.maxTokens,
       reasoning: resolveReasoningSetting(request.reasoning),
+      customOptions: customOpts,
       messages: request.messages.map((m) => ({ role: m.role, content: m.content })),
     };
 
-    return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+    return createHash("sha256").update(stableStringify(payload)).digest("hex");
   }
 
   /**
@@ -101,11 +128,16 @@ export class ResponseCache {
    * Store a chat response in the cache.
    */
   set(key: string, response: ProviderChatResponse, ttlMs?: number): void {
+    if (this.maxEntries <= 0) {
+      return;
+    }
     const ttl = ttlMs !== undefined ? ttlMs : this.defaultTtlMs;
     const expiresAt = ttl > 0 ? Date.now() + ttl : 0;
 
-    // Enforce max entries via LRU eviction
-    if (this.map.size >= this.maxEntries && !this.map.has(key)) {
+    // Refresh existing key order or evict LRU when full
+    if (this.map.has(key)) {
+      this.map.delete(key);
+    } else if (this.map.size >= this.maxEntries) {
       const oldestKey = this.map.keys().next().value;
       if (oldestKey !== undefined) {
         this.map.delete(oldestKey);
@@ -224,7 +256,17 @@ export class CachedProvider implements IProvider {
       const cached = this.cache.get(key);
       if (cached) {
         return (async function* () {
-          // Playback cached content in chunks
+          // Playback cached reasoning and content in chunks
+          if (cached.reasoning) {
+            yield {
+              delta: "",
+              reasoning: cached.reasoning,
+              role: "assistant",
+              done: false,
+              target: cached.target,
+              raw: { cached: true },
+            };
+          }
           const text = cached.content;
           const chunkSize = 20;
           for (let i = 0; i < text.length; i += chunkSize) {
@@ -253,12 +295,16 @@ export class CachedProvider implements IProvider {
 
     return (async function* () {
       let accumulatedContent = "";
+      let accumulatedReasoning = "";
       let finalUsage = undefined;
       let finalTarget = undefined;
       let finalRaw = undefined;
 
       for await (const chunk of underlyingStream) {
         accumulatedContent += chunk.delta || "";
+        if (chunk.reasoning) {
+          accumulatedReasoning += chunk.reasoning;
+        }
         if (chunk.usage) {
           finalUsage = chunk.usage;
         }
@@ -271,10 +317,11 @@ export class CachedProvider implements IProvider {
         yield chunk;
       }
 
-      if (!noCache && key && accumulatedContent.length > 0) {
+      if (!noCache && key && (accumulatedContent.length > 0 || accumulatedReasoning.length > 0)) {
         cache.set(key, {
           role: "assistant",
           content: accumulatedContent,
+          reasoning: accumulatedReasoning.length > 0 ? accumulatedReasoning : undefined,
           usage: finalUsage,
           target: finalTarget,
           raw: finalRaw,

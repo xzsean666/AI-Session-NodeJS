@@ -10,7 +10,7 @@ import type {
   ProviderProtocol,
   TargetInfo,
 } from "../types/provider.js";
-import { InvalidRequestError, ProviderError, RateLimitError } from "../types/errors.js";
+import { AuthenticationError, InvalidRequestError, ProviderError, RateLimitError } from "../types/errors.js";
 import { ProviderManager } from "./provider-manager.js";
 
 export interface LoadBalancedProviderOptions extends LoadBalanceOptions {
@@ -24,6 +24,7 @@ export interface LoadBalancedProviderOptions extends LoadBalanceOptions {
   apiKeys?: string[];
   headers?: Record<string, string>;
   fetch?: typeof fetch;
+  reasoning?: import("../types/provider.js").ReasoningSetting;
   customOptions?: Record<string, unknown>;
 }
 
@@ -142,6 +143,7 @@ export class LoadBalancedProvider implements IProvider {
   private readonly maxRetries: number;
   private readonly sessionAffinity: boolean;
   private readonly repinOnFailover: boolean;
+  private readonly failoverOnAuthError: boolean;
   private readonly maxPinnedSessions: number;
   private readonly cooldowns: Map<number, number> = new Map();
   private readonly pinnedSessions: Map<string, number> = new Map();
@@ -164,6 +166,7 @@ export class LoadBalancedProvider implements IProvider {
     this.maxRetries = options.maxRetries ?? Math.max(this.targets.length, 1);
     this.sessionAffinity = Boolean(options.sessionAffinity ?? options.pinSession);
     this.repinOnFailover = options.repinOnFailover !== false;
+    this.failoverOnAuthError = options.failoverOnAuthError !== false;
     this.maxPinnedSessions = options.maxPinnedSessions ?? 10000;
     this.providers = [];
     this.rebuildProviders();
@@ -182,6 +185,7 @@ export class LoadBalancedProvider implements IProvider {
         model: target.model ?? this.model,
         headers: target.headers,
         fetch: fetchFn,
+        reasoning: this.rawOptions.reasoning,
         customOptions: {
           maxRetries: 0,
           ...target.customOptions,
@@ -314,6 +318,14 @@ export class LoadBalancedProvider implements IProvider {
     if (!targets || targets.length === 0) {
       throw new InvalidRequestError("Must provide at least one target in updateTargets");
     }
+    const previousTargets = this.targets;
+    const previousPins = new Map<string, EndpointTarget>();
+    for (const [sessId, idx] of this.pinnedSessions.entries()) {
+      if (idx >= 0 && idx < previousTargets.length) {
+        previousPins.set(sessId, previousTargets[idx]);
+      }
+    }
+
     this.targets = normalizeEndpointTargets({
       ...this.rawOptions,
       targets,
@@ -323,9 +335,17 @@ export class LoadBalancedProvider implements IProvider {
     this.cooldowns.clear();
     this.currentIndex = 0;
 
-    for (const [sessId, idx] of this.pinnedSessions.entries()) {
-      if (idx >= this.targets.length) {
-        this.pinnedSessions.delete(sessId);
+    // Remap existing pinned sessions by matching endpoint identity instead of stale array index
+    this.pinnedSessions.clear();
+    for (const [sessId, prevTarget] of previousPins.entries()) {
+      const remappedIdx = this.targets.findIndex(
+        (t) =>
+          t.baseUrl === prevTarget.baseUrl &&
+          t.apiKey === prevTarget.apiKey &&
+          (t.protocol ?? this.protocol) === (prevTarget.protocol ?? this.protocol)
+      );
+      if (remappedIdx >= 0) {
+        this.pinnedSessions.set(sessId, remappedIdx);
       }
     }
   }
@@ -518,10 +538,9 @@ export class LoadBalancedProvider implements IProvider {
           model: target.model ?? this.model,
         };
         res.target = targetInfo;
-        if (res.raw && typeof res.raw === "object") {
-          (res.raw as any).target = targetInfo;
-          (res.raw as any).targetIndex = targetIndex;
-        } else {
+        if (res.raw && typeof res.raw === "object" && !Array.isArray(res.raw)) {
+          res.raw = { ...(res.raw as Record<string, unknown>), target: targetInfo, targetIndex };
+        } else if (res.raw === undefined) {
           res.raw = { target: targetInfo, targetIndex };
         }
 
@@ -539,7 +558,19 @@ export class LoadBalancedProvider implements IProvider {
           continue;
         }
 
-        // 5xx Server Error or Network connection failure -> mark cooldown and try next target
+        // 401/403 Auth failure -> failover only if another untried target has a distinct API key
+        if (err instanceof AuthenticationError && this.failoverOnAuthError) {
+          const hasAlternateKey = this.targets.some(
+            (t, idx) => idx !== targetIndex && !triedIndices.has(idx) && t.apiKey !== target.apiKey
+          );
+          if (hasAlternateKey) {
+            this.markCooldown(targetIndex, this.cooldownMs);
+            continue;
+          }
+          throw err;
+        }
+
+        // 5xx Server Error or Network/Timeout failure -> mark cooldown and try next target
         if (err instanceof ProviderError) {
           if (err.statusCode === undefined || err.statusCode >= 500) {
             this.markCooldown(targetIndex, this.cooldownMs);
@@ -591,12 +622,15 @@ export class LoadBalancedProvider implements IProvider {
 
         return (async function* () {
           for await (const chunk of stream) {
-            chunk.target = targetInfo;
-            if (chunk.raw && typeof chunk.raw === "object") {
-              (chunk.raw as any).target = targetInfo;
-              (chunk.raw as any).targetIndex = targetIndex;
-            }
-            yield chunk;
+            const outRaw =
+              chunk.raw && typeof chunk.raw === "object" && !Array.isArray(chunk.raw)
+                ? { ...(chunk.raw as Record<string, unknown>), target: targetInfo, targetIndex }
+                : chunk.raw;
+            yield {
+              ...chunk,
+              target: targetInfo,
+              raw: outRaw,
+            };
           }
         })();
       } catch (err: unknown) {
@@ -609,6 +643,17 @@ export class LoadBalancedProvider implements IProvider {
         if (err instanceof RateLimitError) {
           this.markCooldown(targetIndex, this.cooldownMs);
           continue;
+        }
+
+        if (err instanceof AuthenticationError && this.failoverOnAuthError) {
+          const hasAlternateKey = this.targets.some(
+            (t, idx) => idx !== targetIndex && !triedIndices.has(idx) && t.apiKey !== target.apiKey
+          );
+          if (hasAlternateKey) {
+            this.markCooldown(targetIndex, this.cooldownMs);
+            continue;
+          }
+          throw err;
         }
 
         if (err instanceof ProviderError) {

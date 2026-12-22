@@ -80,11 +80,14 @@ export class MemoryStreamFilter {
     if (!chunk) return "";
 
     let out = "";
-    const queue = chunk.split("");
-    let idx = 0;
+    // Cursor over `chunk` plus a tiny replay string for overlapping false-prefix recovery
+    // (avoids per-chunk array allocation and `Array.splice` churn on large HTML/XML streams).
+    let replay = "";
+    let replayIdx = 0;
+    let chunkIdx = 0;
 
-    while (idx < queue.length) {
-      const ch = queue[idx++];
+    while (replayIdx < replay.length || chunkIdx < chunk.length) {
+      const ch = replayIdx < replay.length ? replay[replayIdx++] : chunk[chunkIdx++];
 
       if (this.state === "CAPTURING") {
         this.captureBuffer += ch;
@@ -133,7 +136,8 @@ export class MemoryStreamFilter {
           this.state = "NORMAL";
           out += this.emitLiteralChar(first);
           if (rest.length > 0) {
-            queue.splice(idx, 0, ...rest.split(""));
+            replay = replayIdx < replay.length ? rest + replay.slice(replayIdx) : rest;
+            replayIdx = 0;
           }
         }
         continue;

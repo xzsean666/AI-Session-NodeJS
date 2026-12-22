@@ -243,7 +243,11 @@ export class AIClient {
   /**
    * Load an existing session if present in storage, otherwise returns null.
    */
-  async loadSession(userId: string, sessionId: string): Promise<Session | null> {
+  async loadSession(
+    userId: string,
+    sessionId: string,
+    options?: Pick<SessionOptions, "reasoning" | "system" | "pinSession">
+  ): Promise<Session | null> {
     const existing = await this.storage.loadSession(userId, sessionId);
     if (!existing) {
       return null;
@@ -263,9 +267,12 @@ export class AIClient {
     return this.session({
       userId,
       sessionId,
+      system: options?.system,
       systemContext: existing.systemContext,
       metadata: existing.metadata,
       pinnedTarget: existing.pinnedTarget?.index ?? existing.pinnedTarget?.baseUrl,
+      pinSession: options?.pinSession,
+      reasoning: options?.reasoning,
       memory: restoredMemory,
     });
   }
@@ -283,6 +290,7 @@ export class AIClient {
    */
   close(): void {
     if (this.memoryManager) {
+      this.memoryManager.cancelPendingTimers();
       if (this.ownsMemoryStorage || this.memoryManager.storage instanceof SQLiteMemoryStorage) {
         void this.memoryManager.storage.close();
       }

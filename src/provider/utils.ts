@@ -3,7 +3,46 @@ import {
   RateLimitError,
   ProviderError,
 } from "../types/errors.js";
-import type { ReasoningEffort, ReasoningSetting } from "../types/provider.js";
+import type { ProviderConfig, ProviderChatRequest, ReasoningEffort, ReasoningSetting } from "../types/provider.js";
+
+export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+
+export interface ExtractedProviderOptions {
+  customOptions: Record<string, unknown>;
+  retries: number;
+  retryDelayMs: number;
+  timeoutMs: number;
+}
+
+/**
+ * Extracts SDK-internal request control options (`noCache`, `maxRetries`, `retryDelayMs`, `timeoutMs`)
+ * so they are never leaked into upstream provider HTTP payloads.
+ */
+export function extractProviderRequestOptions(
+  config: Pick<ProviderConfig, "customOptions">,
+  request: Pick<ProviderChatRequest, "customOptions">
+): ExtractedProviderOptions {
+  const customOptions: Record<string, unknown> = {
+    ...config.customOptions,
+    ...request.customOptions,
+  };
+  delete customOptions.noCache;
+
+  const retries =
+    typeof customOptions.maxRetries === "number" ? customOptions.maxRetries : 2;
+  const retryDelayMs =
+    typeof customOptions.retryDelayMs === "number" ? customOptions.retryDelayMs : 1500;
+  const timeoutMs =
+    typeof customOptions.timeoutMs === "number"
+      ? customOptions.timeoutMs
+      : DEFAULT_REQUEST_TIMEOUT_MS;
+
+  delete customOptions.maxRetries;
+  delete customOptions.retryDelayMs;
+  delete customOptions.timeoutMs;
+
+  return { customOptions, retries, retryDelayMs, timeoutMs };
+}
 
 export interface ResolvedReasoningSetting {
   enabled: boolean;
@@ -165,23 +204,72 @@ export function sleepWithSignal(ms: number, signal?: AbortSignal | null): Promis
 }
 
 /**
- * Resilient fetch wrapper with automatic retry on transient errors (429 rate limit, 502/503/504)
- * and network connection drops with exponential backoff, jitter, and AbortSignal awareness.
+ * Resilient fetch wrapper with automatic retry on transient errors (429 rate limit, 500/502/503/504)
+ * and network connection drops with exponential backoff, jitter, connection release, and AbortSignal awareness.
  */
 export async function fetchWithRetry(
   fetchFn: typeof fetch,
   url: string,
   options: RequestInit,
   maxRetries: number = 2,
-  baseDelayMs: number = 1500
+  baseDelayMs: number = 1500,
+  timeoutMs: number = 0
 ): Promise<Response> {
   let attempt = 0;
   while (true) {
     attempt++;
     let response: Response;
+    let attemptController: AbortController | undefined;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+
+    const cleanupTimeout = () => {
+      if (timeoutTimer !== undefined) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = undefined;
+      }
+      if (attemptController && options.signal) {
+        options.signal.removeEventListener("abort", onCallerAbort);
+      }
+    };
+
+    const onCallerAbort = () => {
+      attemptController?.abort(options.signal?.reason);
+    };
+
+    let fetchOptions = options;
+    if (timeoutMs > 0) {
+      attemptController = new AbortController();
+      if (options.signal) {
+        if (options.signal.aborted) {
+          const abortErr = new Error("The operation was aborted");
+          abortErr.name = "AbortError";
+          throw abortErr;
+        }
+        options.signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        attemptController?.abort();
+      }, timeoutMs);
+      fetchOptions = { ...options, signal: attemptController.signal };
+    }
+
     try {
-      response = await fetchFn(url, options);
+      response = await fetchFn(url, fetchOptions);
+      cleanupTimeout();
     } catch (err: unknown) {
+      cleanupTimeout();
+      if (timedOut) {
+        const timeoutErr = new Error(`Request timed out after ${timeoutMs}ms`);
+        timeoutErr.name = "TimeoutError";
+        if (attempt <= maxRetries) {
+          const delay = Math.min(baseDelayMs * Math.pow(1.5, attempt - 1), 10000) + Math.floor(Math.random() * 150);
+          await sleepWithSignal(delay, options.signal);
+          continue;
+        }
+        throw timeoutErr;
+      }
       if (err instanceof Error && err.name === "AbortError") {
         throw err;
       }
@@ -207,6 +295,12 @@ export async function fetchWithRetry(
         response.status === 504)
     ) {
       const retryAfterMs = parseRetryAfter(response.headers?.get?.("retry-after") ?? null);
+      // Release underlying socket/body before retrying to prevent connection pool leaks
+      try {
+        await response.body?.cancel();
+      } catch {
+        // ignore cancel error
+      }
       const delay = retryAfterMs !== undefined
         ? Math.min(retryAfterMs, 30000)
         : Math.min(baseDelayMs * Math.pow(1.5, attempt - 1), 10000) + Math.floor(Math.random() * 150);
@@ -214,6 +308,36 @@ export async function fetchWithRetry(
       continue;
     }
     return response;
+  }
+}
+
+/**
+ * Shared provider HTTP execution wrapper with retry, timeout, AbortSignal passthrough,
+ * and typed `ProviderError` wrapping.
+ */
+export async function executeProviderFetch(
+  fetchFn: typeof fetch,
+  protocol: string,
+  endpoint: string,
+  options: RequestInit,
+  retries: number,
+  retryDelayMs: number,
+  timeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS
+): Promise<Response> {
+  try {
+    return await fetchWithRetry(fetchFn, endpoint, options, retries, retryDelayMs, timeoutMs);
+  } catch (err: unknown) {
+    if (err instanceof Error && err.name === "AbortError") {
+      throw err;
+    }
+    const detail =
+      err instanceof Error && err.name === "TimeoutError"
+        ? `Request timed out communicating with ${protocol} provider: ${err.message}`
+        : `Network error communicating with ${protocol} provider`;
+    throw new ProviderError(detail, {
+      protocol,
+      cause: err,
+    });
   }
 }
 

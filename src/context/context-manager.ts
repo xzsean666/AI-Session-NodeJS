@@ -85,12 +85,37 @@ export class ContextManager implements SessionContextBuilder {
   }
 
   /**
+   * Resolves how many leading messages have already been incorporated into `session.summary`.
+   */
+  private getCompactedCount(session: SessionData): number {
+    if (!session.summary) {
+      return 0;
+    }
+
+    if (session.lastCompactedMessageId) {
+      const idx = session.messages.findIndex((m) => m.id === session.lastCompactedMessageId);
+      if (idx !== -1) {
+        return idx + 1;
+      }
+    }
+
+    if (typeof session.compactedMessageCount === "number" && Number.isFinite(session.compactedMessageCount)) {
+      return Math.max(0, Math.min(Math.floor(session.compactedMessageCount), session.messages.length));
+    }
+
+    // Legacy fallback when a summary was seeded without a cursor
+    return Math.max(0, session.messages.length - this.keepRecentMessages);
+  }
+
+  /**
    * Estimate token usage for current session state.
+   * `totalTokens` reflects the active prompt budget (system + summary + uncompacted messages).
    */
   calculateSessionTokens(session: SessionData): {
     systemTokens: number;
     summaryTokens: number;
     messagesTokens: number;
+    uncompactedMessagesTokens: number;
     totalTokens: number;
   } {
     const systemTokens = session.systemContext
@@ -101,34 +126,43 @@ export class ContextManager implements SessionContextBuilder {
       ? this.tokenEstimator(session.summary) + 10 // extra overhead for summary framing
       : 0;
 
+    const compactedCount = this.getCompactedCount(session);
     let messagesTokens = 0;
-    for (const msg of session.messages) {
-      messagesTokens += this.getMessageTokens(msg);
+    let uncompactedMessagesTokens = 0;
+    for (let i = 0; i < session.messages.length; i++) {
+      const t = this.getMessageTokens(session.messages[i]);
+      messagesTokens += t;
+      if (i >= compactedCount) {
+        uncompactedMessagesTokens += t;
+      }
     }
 
-    const totalTokens = systemTokens + summaryTokens + messagesTokens;
+    const totalTokens = systemTokens + summaryTokens + uncompactedMessagesTokens;
     return {
       systemTokens,
       summaryTokens,
       messagesTokens,
+      uncompactedMessagesTokens,
       totalTokens,
     };
   }
 
   /**
-   * Check if the session should undergo compaction based on token budget and message count.
+   * Check if the session should undergo compaction based on active (uncompacted) token budget and message count.
    */
   shouldCompact(session: SessionData): boolean {
+    const compactedCount = this.getCompactedCount(session);
+    const uncompactedCount = session.messages.length - compactedCount;
+    if (uncompactedCount <= this.keepRecentMessages) {
+      return false;
+    }
     const { totalTokens } = this.calculateSessionTokens(session);
-    return (
-      totalTokens >= this.compactThresholdTokens &&
-      session.messages.length > this.keepRecentMessages
-    );
+    return totalTokens >= this.compactThresholdTokens;
   }
 
   /**
    * Build the prompt context for an upcoming provider chat request.
-   * Triggers compact if threshold is exceeded and autoCompact is enabled.
+   * Triggers incremental compaction if threshold is exceeded and autoCompact is enabled.
    */
   async buildContext(
     session: SessionData,
@@ -139,22 +173,26 @@ export class ContextManager implements SessionContextBuilder {
     compacted: boolean;
   }> {
     let compacted = false;
+    let compactedCount = this.getCompactedCount(session);
 
     if (this.autoCompact && this.shouldCompact(session)) {
-      const olderMessages = session.messages.slice(
-        0,
-        session.messages.length - this.keepRecentMessages
-      );
+      const compactEnd = session.messages.length - this.keepRecentMessages;
+      const olderMessages = session.messages.slice(compactedCount, compactEnd);
 
-      const newSummary = await summarizeConversation(
-        olderMessages,
-        session.summary,
-        provider,
-        this.compactPrompt
-      );
+      if (olderMessages.length > 0) {
+        const newSummary = await summarizeConversation(
+          olderMessages,
+          session.summary,
+          provider,
+          this.compactPrompt
+        );
 
-      session.summary = newSummary;
-      compacted = true;
+        session.summary = newSummary;
+        session.compactedMessageCount = compactEnd;
+        session.lastCompactedMessageId = session.messages[compactEnd - 1]?.id;
+        compactedCount = compactEnd;
+        compacted = true;
+      }
     }
 
     // Build system prompt projection
@@ -166,10 +204,9 @@ export class ContextManager implements SessionContextBuilder {
         : summaryBlock;
     }
 
-    // Select messages for context window
-    const candidateMessages = session.summary
-      ? session.messages.slice(session.messages.length - this.keepRecentMessages)
-      : session.messages;
+    // Project all uncompacted messages (falls back to all messages if no summary exists)
+    const candidateMessages =
+      compactedCount > 0 ? session.messages.slice(compactedCount) : session.messages;
 
     const projectedMessages: ChatMessage[] = [];
     const systemTokens = systemProjection ? this.tokenEstimator(systemProjection) : 0;

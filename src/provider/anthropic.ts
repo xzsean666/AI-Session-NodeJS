@@ -10,7 +10,8 @@ import { ProviderError, InvalidRequestError } from "../types/errors.js";
 import {
   handleProviderHttpError,
   iterateSSEEvents,
-  fetchWithRetry,
+  extractProviderRequestOptions,
+  executeProviderFetch,
   resolveReasoningSetting,
   reasoningEffortToBudgetTokens,
 } from "./utils.js";
@@ -89,6 +90,14 @@ export class AnthropicProvider implements IProvider {
                     },
                   };
                 }
+              } else if (url.startsWith("http://") || url.startsWith("https://")) {
+                return {
+                  type: "image",
+                  source: {
+                    type: "url",
+                    url,
+                  },
+                };
               }
             }
             return item;
@@ -138,15 +147,10 @@ export class AnthropicProvider implements IProvider {
 
     const { system, messages } = this.extractSystemAndMessages(request);
 
-    const customOptions = { ...this.config.customOptions, ...request.customOptions };
-    delete (customOptions as Record<string, unknown>).noCache;
-
-    const retries =
-      typeof customOptions.maxRetries === "number" ? (customOptions.maxRetries as number) : 2;
-    const retryDelayMs =
-      typeof customOptions.retryDelayMs === "number" ? (customOptions.retryDelayMs as number) : 1500;
-    delete (customOptions as Record<string, unknown>).maxRetries;
-    delete (customOptions as Record<string, unknown>).retryDelayMs;
+    const { customOptions, retries, retryDelayMs, timeoutMs } = extractProviderRequestOptions(
+      this.config,
+      request
+    );
 
     const reasoningSetting = resolveReasoningSetting(request.reasoning ?? this.config.reasoning);
     const payload: Record<string, unknown> = {
@@ -157,6 +161,7 @@ export class AnthropicProvider implements IProvider {
       ...customOptions,
     };
 
+    let thinkingEnabled = false;
     if (reasoningSetting && payload.thinking === undefined) {
       if (!reasoningSetting.enabled) {
         payload.thinking = { type: "disabled" };
@@ -164,6 +169,7 @@ export class AnthropicProvider implements IProvider {
         const budget =
           reasoningSetting.budgetTokens ?? reasoningEffortToBudgetTokens(reasoningSetting.effort);
         payload.thinking = { type: "enabled", budget_tokens: budget };
+        thinkingEnabled = true;
         if (Number(payload.max_tokens) <= budget) {
           payload.max_tokens = budget + 1024;
         }
@@ -173,33 +179,25 @@ export class AnthropicProvider implements IProvider {
     if (system) {
       payload.system = system;
     }
-    if (request.temperature !== undefined) {
+    // Anthropic rejects non-1 temperature when extended thinking is enabled
+    if (request.temperature !== undefined && (!thinkingEnabled || request.temperature === 1)) {
       payload.temperature = request.temperature;
     }
 
-    let response: Response;
-    try {
-      response = await fetchWithRetry(
-        fetchFn,
-        endpoint,
-        {
-          method: "POST",
-          headers,
-          body: JSON.stringify(payload),
-          signal: request.signal,
-        },
-        retries,
-        retryDelayMs
-      );
-    } catch (err: unknown) {
-      if (err instanceof Error && err.name === "AbortError") {
-        throw err;
-      }
-      throw new ProviderError(`Network error communicating with ${this.protocol} provider`, {
-        protocol: this.protocol,
-        cause: err,
-      });
-    }
+    const response = await executeProviderFetch(
+      fetchFn,
+      this.protocol,
+      endpoint,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: request.signal,
+      },
+      retries,
+      retryDelayMs,
+      timeoutMs
+    );
 
     if (!response.ok) {
       await handleProviderHttpError(response, this.protocol);
@@ -216,14 +214,19 @@ export class AnthropicProvider implements IProvider {
       });
     }
 
-    const textContent =
-      data.content?.find((c: any) => c.type === "text")?.text ??
-      data.content?.[0]?.text ??
-      "";
+    const blocks: any[] = Array.isArray(data.content) ? data.content : [];
+    const textContent = blocks
+      .filter((c) => c && c.type === "text" && typeof c.text === "string")
+      .map((c) => c.text)
+      .join("");
+    const joinedThinking = blocks
+      .filter((c) => c && c.type === "thinking" && typeof c.thinking === "string")
+      .map((c) => c.thinking)
+      .join("");
     const thinkingContent =
       reasoningSetting?.enabled === false
         ? undefined
-        : data.content?.find((c: any) => c.type === "thinking")?.thinking ?? undefined;
+        : joinedThinking || undefined;
 
     let usage: Usage | undefined;
     if (data.usage) {
@@ -257,15 +260,10 @@ export class AnthropicProvider implements IProvider {
 
     const { system, messages } = this.extractSystemAndMessages(request);
 
-    const customOptions = { ...this.config.customOptions, ...request.customOptions };
-    delete (customOptions as Record<string, unknown>).noCache;
-
-    const retries =
-      typeof customOptions.maxRetries === "number" ? (customOptions.maxRetries as number) : 2;
-    const retryDelayMs =
-      typeof customOptions.retryDelayMs === "number" ? (customOptions.retryDelayMs as number) : 1500;
-    delete (customOptions as Record<string, unknown>).maxRetries;
-    delete (customOptions as Record<string, unknown>).retryDelayMs;
+    const { customOptions, retries, retryDelayMs, timeoutMs } = extractProviderRequestOptions(
+      this.config,
+      request
+    );
 
     const reasoningSetting = resolveReasoningSetting(request.reasoning ?? this.config.reasoning);
     const reasoningDisabled = reasoningSetting?.enabled === false;
@@ -277,6 +275,7 @@ export class AnthropicProvider implements IProvider {
       ...customOptions,
     };
 
+    let thinkingEnabled = false;
     if (reasoningSetting && payload.thinking === undefined) {
       if (!reasoningSetting.enabled) {
         payload.thinking = { type: "disabled" };
@@ -284,6 +283,7 @@ export class AnthropicProvider implements IProvider {
         const budget =
           reasoningSetting.budgetTokens ?? reasoningEffortToBudgetTokens(reasoningSetting.effort);
         payload.thinking = { type: "enabled", budget_tokens: budget };
+        thinkingEnabled = true;
         if (Number(payload.max_tokens) <= budget) {
           payload.max_tokens = budget + 1024;
         }
@@ -293,33 +293,24 @@ export class AnthropicProvider implements IProvider {
     if (system) {
       payload.system = system;
     }
-    if (request.temperature !== undefined) {
+    if (request.temperature !== undefined && (!thinkingEnabled || request.temperature === 1)) {
       payload.temperature = request.temperature;
     }
 
-    let response: Response;
-    try {
-      response = await fetchWithRetry(
-        fetchFn,
-        endpoint,
-        {
-          method: "POST",
-          headers,
-          body: JSON.stringify(payload),
-          signal: request.signal,
-        },
-        retries,
-        retryDelayMs
-      );
-    } catch (err: unknown) {
-      if (err instanceof Error && err.name === "AbortError") {
-        throw err;
-      }
-      throw new ProviderError(`Network error communicating with ${this.protocol} provider`, {
-        protocol: this.protocol,
-        cause: err,
-      });
-    }
+    const response = await executeProviderFetch(
+      fetchFn,
+      this.protocol,
+      endpoint,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: request.signal,
+      },
+      retries,
+      retryDelayMs,
+      timeoutMs
+    );
 
     if (!response.ok) {
       await handleProviderHttpError(response, this.protocol);
@@ -356,7 +347,11 @@ export class AnthropicProvider implements IProvider {
         }
 
         if (parsed.type === "message_start" && parsed.message?.usage) {
-          promptTokens = parsed.message.usage.input_tokens ?? 0;
+          const u = parsed.message.usage;
+          promptTokens =
+            (u.input_tokens ?? 0) +
+            (u.cache_read_input_tokens ?? 0) +
+            (u.cache_creation_input_tokens ?? 0);
         }
 
         if (parsed.type === "content_block_delta" && parsed.delta?.text) {
@@ -399,6 +394,21 @@ export class AnthropicProvider implements IProvider {
           return;
         }
       }
+
+      // Emit final done chunk if stream closed without explicit message_stop event
+      yield {
+        delta: "",
+        role: "assistant",
+        done: true,
+        usage:
+          promptTokens > 0 || completionTokens > 0
+            ? {
+                promptTokens,
+                completionTokens,
+                totalTokens: promptTokens + completionTokens,
+              }
+            : undefined,
+      };
     })();
   }
 }

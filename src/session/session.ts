@@ -52,6 +52,30 @@ export interface SessionContextBuilder {
 }
 
 /**
+ * Heuristic check to avoid treating plain-text system prompts (e.g. "docs", "test", "app")
+ * as local filesystem knowledge-base paths simply because a similarly named file exists in CWD.
+ */
+function looksLikeFilesystemPath(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes("\n") || trimmed.includes("\r")) {
+    return false;
+  }
+  if (
+    trimmed.startsWith("./") ||
+    trimmed.startsWith("../") ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("~/") ||
+    /^[a-zA-Z]:[\\/]/.test(trimmed) ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\")
+  ) {
+    return true;
+  }
+  // Bare filename with known knowledge extension (e.g. "guide.md")
+  return /\.(md|markdown|txt|ts|tsx|js|jsx|json|ya?ml)$/i.test(trimmed);
+}
+
+/**
  * Session manages conversational state, persistence, and interactions for a single user/session.
  */
 export class Session {
@@ -172,7 +196,7 @@ export class Session {
       this.knowledgeManager = new KnowledgeManager(rawSystem, this.storage);
     } else if (typeof rawSystem === "string") {
       try {
-        if (fs.existsSync(rawSystem)) {
+        if (looksLikeFilesystemPath(rawSystem) && fs.existsSync(rawSystem)) {
           this.knowledgeManager = new KnowledgeManager({ path: rawSystem }, this.storage);
         } else {
           this.initialSystem = rawSystem;
@@ -715,6 +739,8 @@ export class Session {
 
   /**
    * Stream a chat response. Collects and persists the full assistant message upon completion.
+   * Ensures early consumer cancellation (`break`/`return`) cleanly rolls back or persists partial state
+   * and prevents concurrent turns from interleaving on the same session.
    */
   async chatStream(
     input: MessageInput,
@@ -767,6 +793,8 @@ export class Session {
         let finalUsage;
         let finalTarget: TargetInfo | undefined;
         let lastRaw: unknown;
+        let completed = false;
+        let failed = false;
 
         try {
           for await (const chunk of stream) {
@@ -842,6 +870,8 @@ export class Session {
             await self.storage.saveSession(sessionData);
           });
 
+          completed = true;
+
           if (self.memoryManager && self.resolvedMemoryTags && !truncated) {
             await self.runPostTurnMemoryExtraction({
               userMessage,
@@ -858,6 +888,7 @@ export class Session {
             });
           }
         } catch (err) {
+          failed = true;
           if (memoryFilter) {
             // Swallow any unclosed memory JSON on abort/error
             const { result } = memoryFilter.finish();
@@ -886,6 +917,35 @@ export class Session {
             }
           });
           throw err;
+        } finally {
+          // Handle early consumer cancellation (`break` / `return` out of `for await`)
+          if (!completed && !failed) {
+            if (memoryFilter) {
+              const { result } = memoryFilter.finish();
+              fullContent = result.cleanText;
+            }
+            const isAbort = Boolean(options?.signal?.aborted);
+            await self.acquireLock(async () => {
+              const userIdx = sessionData.messages.findIndex((m) => m.id === userMessage.id);
+              if (userIdx === -1) {
+                return;
+              }
+              if (fullContent.length === 0 && !isAbort) {
+                sessionData.messages.splice(userIdx, 1);
+              } else {
+                const partialAssistant: Message = {
+                  id: self.generateId(),
+                  role: "assistant",
+                  content: fullContent,
+                  createdAt: Date.now(),
+                  metadata: { interrupted: true, cancelled: true, aborted: isAbort },
+                };
+                sessionData.messages.push(partialAssistant);
+                sessionData.updatedAt = Date.now();
+                await self.storage.saveSession(sessionData).catch(() => {});
+              }
+            });
+          }
         }
       })();
     });
@@ -1038,6 +1098,8 @@ export class Session {
     const data = await this.ensureLoaded();
     data.messages = [];
     data.summary = undefined;
+    data.compactedMessageCount = undefined;
+    data.lastCompactedMessageId = undefined;
     data.updatedAt = Date.now();
     await this.storage.saveSession(data);
   }
@@ -1164,6 +1226,15 @@ export class Session {
         userMessage = data.messages.pop();
       }
 
+      if (
+        typeof data.compactedMessageCount === "number" &&
+        data.compactedMessageCount > data.messages.length
+      ) {
+        data.compactedMessageCount = data.messages.length;
+        data.lastCompactedMessageId =
+          data.messages.length > 0 ? data.messages[data.messages.length - 1].id : undefined;
+      }
+
       data.updatedAt = Date.now();
       await this.storage.saveSession(data);
 
@@ -1190,6 +1261,10 @@ export class Session {
       messages: structuredClone(sliceMessages),
       systemContext: data.systemContext,
       summary: upToMessageIndex === undefined ? data.summary : undefined,
+      compactedMessageCount:
+        upToMessageIndex === undefined ? data.compactedMessageCount : undefined,
+      lastCompactedMessageId:
+        upToMessageIndex === undefined ? data.lastCompactedMessageId : undefined,
       metadata: structuredClone(data.metadata),
       pinnedTarget: data.pinnedTarget ? structuredClone(data.pinnedTarget) : undefined,
       memoryConfig: data.memoryConfig ? structuredClone(data.memoryConfig) : undefined,

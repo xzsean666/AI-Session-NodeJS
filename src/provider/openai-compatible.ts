@@ -10,7 +10,8 @@ import { ProviderError, InvalidRequestError } from "../types/errors.js";
 import {
   handleProviderHttpError,
   iterateSSEEvents,
-  fetchWithRetry,
+  extractProviderRequestOptions,
+  executeProviderFetch,
   resolveReasoningSetting,
 } from "./utils.js";
 import { ProviderManager } from "./provider-manager.js";
@@ -83,14 +84,10 @@ export class OpenAICompatibleProvider implements IProvider {
       throw new InvalidRequestError("Model must be specified in request or provider config");
     }
 
-    const customOptions = { ...this.config.customOptions, ...request.customOptions };
-    delete (customOptions as Record<string, unknown>).noCache;
-    const retries =
-      typeof customOptions.maxRetries === "number" ? (customOptions.maxRetries as number) : 2;
-    const retryDelayMs =
-      typeof customOptions.retryDelayMs === "number" ? (customOptions.retryDelayMs as number) : 1500;
-    delete (customOptions as Record<string, unknown>).maxRetries;
-    delete (customOptions as Record<string, unknown>).retryDelayMs;
+    const { customOptions, retries, retryDelayMs, timeoutMs } = extractProviderRequestOptions(
+      this.config,
+      request
+    );
 
     const reasoningSetting = resolveReasoningSetting(request.reasoning ?? this.config.reasoning);
     const payload: Record<string, unknown> = {
@@ -111,29 +108,20 @@ export class OpenAICompatibleProvider implements IProvider {
       }
     }
 
-    let response: Response;
-    try {
-      response = await fetchWithRetry(
-        fetchFn,
-        endpoint,
-        {
-          method: "POST",
-          headers,
-          body: JSON.stringify(payload),
-          signal: request.signal,
-        },
-        retries,
-        retryDelayMs
-      );
-    } catch (err: unknown) {
-      if (err instanceof Error && err.name === "AbortError") {
-        throw err;
-      }
-      throw new ProviderError(`Network error communicating with ${this.protocol} provider`, {
-        protocol: this.protocol,
-        cause: err,
-      });
-    }
+    const response = await executeProviderFetch(
+      fetchFn,
+      this.protocol,
+      endpoint,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: request.signal,
+      },
+      retries,
+      retryDelayMs,
+      timeoutMs
+    );
 
     if (!response.ok) {
       await handleProviderHttpError(response, this.protocol);
@@ -191,24 +179,26 @@ export class OpenAICompatibleProvider implements IProvider {
       throw new InvalidRequestError("Model must be specified in request or provider config");
     }
 
-    const customOptions = { ...this.config.customOptions, ...request.customOptions };
-    delete (customOptions as Record<string, unknown>).noCache;
-    const retries =
-      typeof customOptions.maxRetries === "number" ? (customOptions.maxRetries as number) : 2;
-    const retryDelayMs =
-      typeof customOptions.retryDelayMs === "number" ? (customOptions.retryDelayMs as number) : 1500;
-    delete (customOptions as Record<string, unknown>).maxRetries;
-    delete (customOptions as Record<string, unknown>).retryDelayMs;
+    const { customOptions, retries, retryDelayMs, timeoutMs } = extractProviderRequestOptions(
+      this.config,
+      request
+    );
 
     const reasoningSetting = resolveReasoningSetting(request.reasoning ?? this.config.reasoning);
     const reasoningDisabled = reasoningSetting?.enabled === false;
+    const includeUsage =
+      customOptions.stream_options !== false && customOptions.stream_options !== null;
+    if (customOptions.stream_options === false || customOptions.stream_options === null) {
+      delete customOptions.stream_options;
+    }
+
     const payload: Record<string, unknown> = {
       model,
       messages: this.buildMessages(request),
       temperature: request.temperature,
       max_tokens: request.maxTokens,
       stream: true,
-      stream_options: { include_usage: true },
+      ...(includeUsage ? { stream_options: { include_usage: true } } : {}),
       ...customOptions,
     };
     if (reasoningSetting && payload.reasoning_effort === undefined) {
@@ -221,29 +211,20 @@ export class OpenAICompatibleProvider implements IProvider {
       }
     }
 
-    let response: Response;
-    try {
-      response = await fetchWithRetry(
-        fetchFn,
-        endpoint,
-        {
-          method: "POST",
-          headers,
-          body: JSON.stringify(payload),
-          signal: request.signal,
-        },
-        retries,
-        retryDelayMs
-      );
-    } catch (err: unknown) {
-      if (err instanceof Error && err.name === "AbortError") {
-        throw err;
-      }
-      throw new ProviderError(`Network error communicating with ${this.protocol} provider`, {
-        protocol: this.protocol,
-        cause: err,
-      });
-    }
+    const response = await executeProviderFetch(
+      fetchFn,
+      this.protocol,
+      endpoint,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: request.signal,
+      },
+      retries,
+      retryDelayMs,
+      timeoutMs
+    );
 
     if (!response.ok) {
       await handleProviderHttpError(response, this.protocol);

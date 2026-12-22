@@ -3,7 +3,7 @@
 A lightweight, resilient Node.js/TypeScript SDK for persistent AI sessions with multi-provider support and automatic context window compaction.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D18.0.0-green.svg)](https://nodejs.org/)
+[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20.0.0-green.svg)](https://nodejs.org/)
 
 ---
 
@@ -31,7 +31,8 @@ pnpm add git+https://github.com/xzsean666/AI-Session-NodeJS.git
 ```
 
 Requirements:
-- Node.js >= 20.0.0 (Node >= 22.5.0 recommended for native `node:sqlite`)
+- Node.js >= 20.0.0 (Node >= 22.5.0 required for default native `node:sqlite` persistence; older Node / Edge runtimes automatically fall back to in-memory storage or accept custom `IStorage`)
+- Cloudflare Workers: enable the `nodejs_compat` flag (see [docs/cloudflare-workers.md](docs/cloudflare-workers.md))
 - pnpm >= 8.0.0 / npm >= 9.0.0
 
 ---

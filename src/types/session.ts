@@ -16,6 +16,15 @@ export interface SessionData {
   systemContext?: string;
   messages: Message[];
   summary?: string;
+  /**
+   * Number of leading messages already incorporated into `summary`.
+   * Used by `ContextManager` to perform incremental compaction without re-summarizing older turns.
+   */
+  compactedMessageCount?: number;
+  /**
+   * ID of the last message incorporated into `summary`, allowing resilient cursor lookup.
+   */
+  lastCompactedMessageId?: string;
   metadata?: Record<string, unknown>;
   pinnedTarget?: PinnedTargetInfo;
   /**

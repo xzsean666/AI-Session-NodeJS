@@ -63,6 +63,11 @@ export interface LoadBalanceOptions {
    */
   repinOnFailover?: boolean;
   /**
+   * Automatically failover to another target on 401/403 authentication errors when targets use distinct API keys.
+   * Defaults to true (only triggers when another target has a different API key).
+   */
+  failoverOnAuthError?: boolean;
+  /**
    * Maximum number of pinned session mappings to retain in memory to prevent leaks.
    * Defaults to 10,000.
    */

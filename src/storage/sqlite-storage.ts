@@ -203,7 +203,19 @@ export class SQLiteStorage implements IStorage {
       this.hasFTS5 = false;
     }
 
-    // Initialize base schema version if unset
+    // 5. Independent component schema migration tracking (avoids PRAGMA user_version collisions)
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS ai_schema_migrations (
+        component TEXT PRIMARY KEY,
+        version INTEGER NOT NULL,
+        applied_at INTEGER NOT NULL
+      );
+      INSERT INTO ai_schema_migrations (component, version, applied_at)
+      VALUES ('session_storage', 1, ${Date.now()})
+      ON CONFLICT(component) DO NOTHING;
+    `);
+
+    // Initialize base schema version if unset (kept for backwards compatibility)
     if (this.getSchemaVersion() < 1) {
       try {
         this.setSchemaVersion(1);
@@ -589,9 +601,12 @@ export class SQLiteStorage implements IStorage {
     options?: { fallbackOnNoMatch?: boolean }
   ): KnowledgeChunk[] {
     const rawQuery = typeof query === "string" ? query : String(query ?? "");
-    const cleanedQuery = rawQuery.trim().replace(/['"^*]/g, " ");
-    if (!cleanedQuery) {
+    if (!rawQuery.trim()) {
       return this.getAllChunks(limit, scope);
+    }
+    const cleanedQuery = rawQuery.trim().replace(/['"^*]/g, " ");
+    if (!cleanedQuery.trim()) {
+      return options?.fallbackOnNoMatch ? this.getAllChunks(limit, scope) : [];
     }
 
     // Try FTS5 MATCH first

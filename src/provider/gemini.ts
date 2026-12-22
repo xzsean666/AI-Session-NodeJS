@@ -10,7 +10,8 @@ import { ProviderError, InvalidRequestError } from "../types/errors.js";
 import {
   handleProviderHttpError,
   iterateSSEEvents,
-  fetchWithRetry,
+  extractProviderRequestOptions,
+  executeProviderFetch,
   resolveReasoningSetting,
   reasoningEffortToBudgetTokens,
 } from "./utils.js";
@@ -182,14 +183,10 @@ export class GeminiProvider implements IProvider {
       }
     }
 
-    const customOptions = { ...this.config.customOptions, ...request.customOptions };
-    delete (customOptions as Record<string, unknown>).noCache;
-    const retries =
-      typeof customOptions.maxRetries === "number" ? (customOptions.maxRetries as number) : 2;
-    const retryDelayMs =
-      typeof customOptions.retryDelayMs === "number" ? (customOptions.retryDelayMs as number) : 1500;
-    delete (customOptions as Record<string, unknown>).maxRetries;
-    delete (customOptions as Record<string, unknown>).retryDelayMs;
+    const { customOptions, retries, retryDelayMs, timeoutMs } = extractProviderRequestOptions(
+      this.config,
+      request
+    );
 
     const payload: Record<string, unknown> = {
       contents,
@@ -203,29 +200,20 @@ export class GeminiProvider implements IProvider {
       payload.generationConfig = generationConfig;
     }
 
-    let response: Response;
-    try {
-      response = await fetchWithRetry(
-        fetchFn,
-        endpoint,
-        {
-          method: "POST",
-          headers,
-          body: JSON.stringify(payload),
-          signal: request.signal,
-        },
-        retries,
-        retryDelayMs
-      );
-    } catch (err: unknown) {
-      if (err instanceof Error && err.name === "AbortError") {
-        throw err;
-      }
-      throw new ProviderError(`Network error communicating with ${this.protocol} provider`, {
-        protocol: this.protocol,
-        cause: err,
-      });
-    }
+    const response = await executeProviderFetch(
+      fetchFn,
+      this.protocol,
+      endpoint,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: request.signal,
+      },
+      retries,
+      retryDelayMs,
+      timeoutMs
+    );
 
     if (!response.ok) {
       await handleProviderHttpError(response, this.protocol);
@@ -313,14 +301,10 @@ export class GeminiProvider implements IProvider {
       }
     }
 
-    const customOptions = { ...this.config.customOptions, ...request.customOptions };
-    delete (customOptions as Record<string, unknown>).noCache;
-    const retries =
-      typeof customOptions.maxRetries === "number" ? (customOptions.maxRetries as number) : 2;
-    const retryDelayMs =
-      typeof customOptions.retryDelayMs === "number" ? (customOptions.retryDelayMs as number) : 1500;
-    delete (customOptions as Record<string, unknown>).maxRetries;
-    delete (customOptions as Record<string, unknown>).retryDelayMs;
+    const { customOptions, retries, retryDelayMs, timeoutMs } = extractProviderRequestOptions(
+      this.config,
+      request
+    );
 
     const payload: Record<string, unknown> = {
       contents,
@@ -334,29 +318,20 @@ export class GeminiProvider implements IProvider {
       payload.generationConfig = generationConfig;
     }
 
-    let response: Response;
-    try {
-      response = await fetchWithRetry(
-        fetchFn,
-        endpoint,
-        {
-          method: "POST",
-          headers,
-          body: JSON.stringify(payload),
-          signal: request.signal,
-        },
-        retries,
-        retryDelayMs
-      );
-    } catch (err: unknown) {
-      if (err instanceof Error && err.name === "AbortError") {
-        throw err;
-      }
-      throw new ProviderError(`Network error communicating with ${this.protocol} provider`, {
-        protocol: this.protocol,
-        cause: err,
-      });
-    }
+    const response = await executeProviderFetch(
+      fetchFn,
+      this.protocol,
+      endpoint,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: request.signal,
+      },
+      retries,
+      retryDelayMs,
+      timeoutMs
+    );
 
     if (!response.ok) {
       await handleProviderHttpError(response, this.protocol);
@@ -369,6 +344,7 @@ export class GeminiProvider implements IProvider {
     }
 
     return (async function* () {
+      let lastUsage: Usage | undefined;
       for await (const event of iterateSSEEvents(response.body!)) {
         const dataStr = event.data?.trim();
         if (!dataStr) continue;
@@ -404,6 +380,9 @@ export class GeminiProvider implements IProvider {
               totalTokens: parsed.usageMetadata.totalTokenCount,
             }
           : undefined;
+        if (usage) {
+          lastUsage = usage;
+        }
 
         yield {
           delta: text,
@@ -418,6 +397,14 @@ export class GeminiProvider implements IProvider {
           return;
         }
       }
+
+      // Emit final done chunk if stream closed without explicit finishReason
+      yield {
+        delta: "",
+        role: "assistant",
+        done: true,
+        usage: lastUsage,
+      };
     })();
   }
 }
