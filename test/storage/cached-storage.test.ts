@@ -100,4 +100,37 @@ describe("CachedStorage", () => {
     const history = await loaded!.getHistory();
     expect(history).toHaveLength(2);
   });
+
+  it("evicts LRU entries on loadSession cache miss backfill", async () => {
+    const memory = new MemoryStorage();
+    const now = Date.now();
+    for (const id of ["s1", "s2", "s3"]) {
+      await memory.saveSession({
+        userId: "u-lru",
+        sessionId: id,
+        messages: [],
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    const cached = new CachedStorage(memory, { maxSessions: 2, ttlMs: 60000 });
+    await cached.loadSession("u-lru", "s1");
+    await cached.loadSession("u-lru", "s2");
+    expect(cached.cachedCount).toBe(2);
+
+    // Access s1 so s2 becomes the LRU entry
+    await cached.loadSession("u-lru", "s1");
+
+    // Miss on s3 must evict s2 and keep size capped at maxSessions=2
+    await cached.loadSession("u-lru", "s3");
+    expect(cached.cachedCount).toBe(2);
+
+    const spy = vi.spyOn(memory, "loadSession");
+    await cached.loadSession("u-lru", "s1");
+    expect(spy).toHaveBeenCalledTimes(0);
+
+    await cached.loadSession("u-lru", "s2");
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
 });

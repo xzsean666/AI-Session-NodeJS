@@ -81,3 +81,23 @@ SDK 只接收 `userId` 并用它隔离 Session；注册、登录、权限和用�
 3. **负载均衡即时故障转移**：将单节点 Provider 重试与多节点 `LoadBalancedProvider` 调度解耦，子 Provider 遇到 429 时禁用冗余 sleep 等待，毫秒级切换备用节点（测试套件与故障演练速度提升 75 倍）；
 4. **上下文与知识库记忆**：`ContextManager` 采用 `WeakMap` 缓存不可变历史消息的 Token 数量，杜绝多轮对话 $O(N^2)$ 计算退化；知识库未变动时自动复用内存 TOC 纲要，避免反复拉取大文本 Chunk；
 5. **高效流式与缓存复用**：`iterateSSEEvents` 采用游标切分避免全局正则 split；`CachedProvider.chat` 避免冷请求重复计算两次 SHA-256。
+
+## ADR-013：持久记忆采用 `node:sqlite` 双索引（关键词倒排 + FTS5 BM25 + RRF）与 `inline` 零泄露提取
+
+状态：Accepted（已实现并验证）
+
+为了在不破坏 SDK **零外部运行时依赖**（ADR-007）的前提下提供生产级跨会话持久记忆能力，决定：
+1. **默认存储复用 `./data/ai-session.db`**（通过 `SQLiteStorage.getRawDatabase()` 共享单连接并启用 `PRAGMA user_version` 与 `PRAGMA foreign_keys = ON`），同时支持 `memoryDbPath` 独立拆库；无 `node:sqlite` 环境平滑降级为 `InMemoryMemoryStorage`。
+2. **双索引解决中文 2 字词盲区与排序失真**：新建独立的 `ai_memories`、`ai_memory_tags`、`ai_memory_keywords`、`ai_memories_fts`、`ai_memory_events` 表族；使用结构化关键词倒排表精确/前缀命中 2 字中文词与英文错误码/ID，搭配 FTS5 `bm25()` 排序（探测无 FTS5 时平滑降级），通过 **RRF (`k=60`)** 融合排名并预留 `vectorSearch` / `embedder` / `reranker` 插件槽位（Phase 3 可无缝接入 `sqlite-vec` / `Vectorize`）。
+3. **默认 `extractMode: "inline"`，边界标签 `<<<AI_MEMORY>>>...<<<END_AI_MEMORY>>>`**：单次调用零额外 RTT，同时抽象 `IMemoryExtractor` 预留 `async` 副调用便宜小模型扩展；通过 `MemoryStreamFilter` 流式状态机保证客户端返回值、`getHistory()`、`export()` 绝对零泄露，且遵循 Fail-Open 原则（提取失败绝不中断主对话）。
+4. **有界回溯与分级衰减**：默认值对齐 LOCOMO / LongMemEval 甜点区（`topK=5`、`maxTopK=10`、`maxMemoryTokens=1200`、`maxCandidates=80`、`minScore=0.25`），结合泛词 IDF 降权与按 `kind` 分级的 Ebbinghaus 指数衰减（`episode: 14d`、`fact: 30d`、`decision: 60d`、`preference/rule: 180d`、`pinned: ∞`，保底 `0.3`）。
+5. **可选 Markdown 镜像默认关闭**：避免线上热路径磁盘 I/O，仅在显式配置 `mirrorDir` 或调用 `export()` 时输出人类可读镜像。
+
+## ADR-014：持久记忆 Scoped Tag 分级隔离、OWASP ASI06 防护与 `ephemeral-context` 注入策略
+
+状态：Accepted（已实现并验证）
+
+持久记忆不同于无状态问答，一旦发生跨租户串读或提示注入投毒，将成为跨会话持久化后门（OWASP ASI06）。因此决定：
+1. **Scoped Tag 分级命名空间**：裸 Tag 默认绑定私有域 `user:<userId>`；显式支持 `shared:<tag>`、`org:<id>:<tag>`、`project:<id>:<tag>`、`team:<id>:<tag>` 共享域；支持 `readTags` / `writeTags` 读写分离；**`allowSharedWrite` 默认 `false`**；跨 `scope` 写入绝不共享同一 `memory_id`；后台 `consolidate()` 严格按单一 `(scope, tag)` 分区执行。
+2. **读写双防线（OWASP ASI06）**：Write-Path 执行 Schema 白名单、长度截断、嵌套边界符剥离、元指令注入模式拦截及幂等去重（`source_msg_id + content_hash`）；Read-Path 将召回记忆视作不可信历史参考数据，包裹于 `<retrieved_memory_context>` 容器中。
+3. **KV Cache 友好注入（协同 ADR-011）**：固定不变的提取指令置于 System 尾段；动态召回记忆默认采用 **`injectionPosition: "ephemeral-context"`**，仅在发往 Provider 的临时请求视图中附于最后一条 user message 前方，绝不写入 `sessionData.messages`（并同步扣除上下文 Token 预算防止超窗），确保 `[静态 System + 全部历史]` 前缀 100% 稳定命中缓存。

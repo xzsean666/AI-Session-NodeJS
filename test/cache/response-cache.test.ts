@@ -147,4 +147,38 @@ describe("ResponseCache & CachedProvider", () => {
     expect(r1.content).toBe("Call #1");
     expect(callCount).toBe(1);
   });
+
+  it("preserves target metadata on cached hits and skips generateKey when stream uses noCache", async () => {
+    const targetInfo = { index: 1, baseUrl: "https://relay.example.com", protocol: "openai", model: "gpt-4o" };
+    const cache = new ResponseCache({ ttlMs: 10000 });
+    const mockProvider: IProvider = {
+      protocol: "openai",
+      chat: async () => ({
+        role: "assistant",
+        content: "cached with target",
+        target: targetInfo,
+      }),
+      chatStream: async function* () {
+        yield { delta: "hi", done: true, target: targetInfo };
+      },
+    };
+
+    const cachedProvider = new CachedProvider(mockProvider, cache);
+    const req: ProviderChatRequest = {
+      model: "gpt-4o",
+      messages: [{ role: "user", content: "target test" }],
+    };
+
+    const r1 = await cachedProvider.chat(req);
+    expect(r1.target).toEqual(targetInfo);
+    const r2 = await cachedProvider.chat(req);
+    expect(r2.target).toEqual(targetInfo);
+    expect((r2.raw as any)?.cached).toBe(true);
+
+    const keySpy = vi.spyOn(cache, "generateKey");
+    for await (const _ of await cachedProvider.chatStream({ ...req, customOptions: { noCache: true } })) {
+      // consume
+    }
+    expect(keySpy).toHaveBeenCalledTimes(0);
+  });
 });

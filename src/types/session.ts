@@ -1,6 +1,7 @@
 import type { Message } from "./message.js";
 import type { KnowledgeConfig } from "../knowledge/knowledge-manager.js";
-import type { EndpointTarget, TargetInfo } from "./provider.js";
+import type { EndpointTarget, ReasoningSetting, TargetInfo } from "./provider.js";
+import type { SessionMemoryOptions, SessionMemorySnapshot } from "./memory.js";
 
 export interface PinnedTargetInfo {
   index?: number;
@@ -17,6 +18,10 @@ export interface SessionData {
   summary?: string;
   metadata?: Record<string, unknown>;
   pinnedTarget?: PinnedTargetInfo;
+  /**
+   * Persisted non-sensitive memory configuration snapshot for restoring session tags on reload.
+   */
+  memoryConfig?: SessionMemorySnapshot;
   createdAt: number;
   updatedAt: number;
 }
@@ -42,18 +47,36 @@ export interface SessionOptions {
    * If omitted, follows the provider/client loadBalance configuration.
    */
   pinSession?: boolean;
+  /**
+   * Default reasoning/thinking mode for all turns in this session.
+   * Overrides the client/provider default and can itself be overridden per call.
+   */
+  reasoning?: ReasoningSetting;
+  /**
+   * Enable and configure persistent cross-session memory for this session.
+   * - `true`: enable with default private tag (`user:<userId>:default`)
+   * - `string[]`: enable with shorthand tags (supports `shared:`, `project:`, `org:`, `team:`, or bare private tags)
+   * - `SessionMemoryOptions`: full per-session memory options (`readTags`, `writeTags`, `allowSharedWrite`, etc.)
+   */
+  memory?: boolean | string[] | SessionMemoryOptions;
 }
 
 export interface SessionChatOptions {
   temperature?: number;
   maxTokens?: number;
   signal?: AbortSignal;
+  /**
+   * Override reasoning/thinking mode for this single turn (`false` to disable, `true` to enable, or effort/options).
+   */
+  reasoning?: ReasoningSetting;
   customOptions?: Record<string, unknown>;
 }
 
 export interface SessionChatResult {
   message: Message;
   content: string;
+  /** Optional reasoning/thinking text when reasoning mode is enabled and returned by the provider. */
+  reasoning?: string;
   usage?: {
     promptTokens?: number;
     completionTokens?: number;

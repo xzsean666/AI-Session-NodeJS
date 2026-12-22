@@ -3,6 +3,70 @@ import {
   RateLimitError,
   ProviderError,
 } from "../types/errors.js";
+import type { ReasoningEffort, ReasoningSetting } from "../types/provider.js";
+
+export interface ResolvedReasoningSetting {
+  enabled: boolean;
+  effort?: ReasoningEffort;
+  budgetTokens?: number;
+}
+
+/**
+ * Normalizes a flexible `ReasoningSetting` (`boolean | ReasoningEffort | ReasoningOptions`)
+ * into a canonical descriptor, or `undefined` when omitted (leaving provider defaults untouched).
+ */
+export function resolveReasoningSetting(
+  setting?: ReasoningSetting
+): ResolvedReasoningSetting | undefined {
+  if (setting === undefined) return undefined;
+
+  if (typeof setting === "boolean") {
+    return setting
+      ? { enabled: true }
+      : { enabled: false, effort: "none", budgetTokens: 0 };
+  }
+
+  if (typeof setting === "string") {
+    if (setting === "none") {
+      return { enabled: false, effort: "none", budgetTokens: 0 };
+    }
+    return { enabled: true, effort: setting };
+  }
+
+  const enabled =
+    setting.enabled !== undefined
+      ? setting.enabled
+      : setting.effort === "none" || setting.budgetTokens === 0
+        ? false
+        : true;
+
+  if (!enabled) {
+    return { enabled: false, effort: "none", budgetTokens: 0 };
+  }
+
+  return {
+    enabled: true,
+    effort: setting.effort && setting.effort !== "none" ? setting.effort : undefined,
+    budgetTokens: setting.budgetTokens,
+  };
+}
+
+/**
+ * Maps a `ReasoningEffort` level to a sensible token budget for providers that require `budget_tokens`.
+ */
+export function reasoningEffortToBudgetTokens(effort?: ReasoningEffort): number {
+  switch (effort) {
+    case "none":
+      return 0;
+    case "low":
+      return 1024;
+    case "high":
+      return 8192;
+    case "medium":
+    default:
+      return 2048;
+  }
+}
 
 /**
  * Parses HTTP error response from provider API and throws the corresponding typed error.
@@ -83,20 +147,20 @@ export function sleepWithSignal(ms: number, signal?: AbortSignal | null): Promis
       err.name = "AbortError";
       return reject(err);
     }
+
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error("The operation was aborted");
+      err.name = "AbortError";
+      reject(err);
+    };
+
     const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
 
-    signal?.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        const err = new Error("The operation was aborted");
-        err.name = "AbortError";
-        reject(err);
-      },
-      { once: true }
-    );
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 

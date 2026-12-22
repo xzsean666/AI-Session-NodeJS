@@ -10,12 +10,23 @@ export * from "./types/message.js";
 export * from "./types/session.js";
 export * from "./types/provider.js";
 export * from "./types/errors.js";
+export * from "./types/memory.js";
 
 // Storage
 export * from "./storage/storage.js";
 export * from "./storage/memory-storage.js";
 export * from "./storage/sqlite-storage.js";
 export * from "./storage/cached-storage.js";
+export * from "./storage/memory-storage-interface.js";
+export * from "./storage/sqlite-memory-store.js";
+export * from "./storage/memory-store-inmemory.js";
+
+// Persistent Memory
+export * from "./memory/tag-utils.js";
+export * from "./memory/memory-stream-filter.js";
+export * from "./memory/memory-extractor.js";
+export * from "./memory/memory-retriever.js";
+export * from "./memory/memory-manager.js";
 
 // Knowledge Base & Chunker
 export * from "./knowledge/markdown-chunker.js";

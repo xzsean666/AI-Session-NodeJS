@@ -7,7 +7,13 @@ import type {
   Usage,
 } from "../types/provider.js";
 import { ProviderError, InvalidRequestError } from "../types/errors.js";
-import { handleProviderHttpError, iterateSSEEvents, fetchWithRetry } from "./utils.js";
+import {
+  handleProviderHttpError,
+  iterateSSEEvents,
+  fetchWithRetry,
+  resolveReasoningSetting,
+  reasoningEffortToBudgetTokens,
+} from "./utils.js";
 import { ProviderManager } from "./provider-manager.js";
 
 /**
@@ -164,6 +170,18 @@ export class GeminiProvider implements IProvider {
       generationConfig.maxOutputTokens = request.maxTokens;
     }
 
+    const reasoningSetting = resolveReasoningSetting(request.reasoning ?? this.config.reasoning);
+    if (reasoningSetting && generationConfig.thinkingConfig === undefined) {
+      if (!reasoningSetting.enabled) {
+        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+      } else if (reasoningSetting.budgetTokens !== undefined || reasoningSetting.effort) {
+        generationConfig.thinkingConfig = {
+          thinkingBudget:
+            reasoningSetting.budgetTokens ?? reasoningEffortToBudgetTokens(reasoningSetting.effort),
+        };
+      }
+    }
+
     const customOptions = { ...this.config.customOptions, ...request.customOptions };
     delete (customOptions as Record<string, unknown>).noCache;
     const retries =
@@ -225,7 +243,24 @@ export class GeminiProvider implements IProvider {
     }
 
     const firstCandidate = data.candidates?.[0];
-    const textPart = firstCandidate?.content?.parts?.[0]?.text ?? "";
+    const parts: any[] = Array.isArray(firstCandidate?.content?.parts)
+      ? firstCandidate.content.parts
+      : [];
+    let textPart = "";
+    let thoughtPart = "";
+    for (const part of parts) {
+      if (typeof part?.text !== "string") continue;
+      if (part.thought) {
+        thoughtPart += part.text;
+      } else {
+        textPart += part.text;
+      }
+    }
+    if (!textPart && parts.length > 0 && !parts[0]?.thought) {
+      textPart = parts[0]?.text ?? "";
+    }
+    const reasoning =
+      reasoningSetting?.enabled === false ? undefined : thoughtPart || undefined;
 
     let usage: Usage | undefined;
     if (data.usageMetadata) {
@@ -239,6 +274,7 @@ export class GeminiProvider implements IProvider {
     return {
       role: "assistant",
       content: textPart,
+      reasoning,
       usage,
       raw: data,
     };
@@ -262,6 +298,19 @@ export class GeminiProvider implements IProvider {
     }
     if (request.maxTokens !== undefined) {
       generationConfig.maxOutputTokens = request.maxTokens;
+    }
+
+    const reasoningSetting = resolveReasoningSetting(request.reasoning ?? this.config.reasoning);
+    const reasoningDisabled = reasoningSetting?.enabled === false;
+    if (reasoningSetting && generationConfig.thinkingConfig === undefined) {
+      if (!reasoningSetting.enabled) {
+        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+      } else if (reasoningSetting.budgetTokens !== undefined || reasoningSetting.effort) {
+        generationConfig.thinkingConfig = {
+          thinkingBudget:
+            reasoningSetting.budgetTokens ?? reasoningEffortToBudgetTokens(reasoningSetting.effort),
+        };
+      }
     }
 
     const customOptions = { ...this.config.customOptions, ...request.customOptions };
@@ -332,7 +381,19 @@ export class GeminiProvider implements IProvider {
         }
 
         const candidate = parsed.candidates?.[0];
-        const text = candidate?.content?.parts?.[0]?.text ?? "";
+        const parts: any[] = Array.isArray(candidate?.content?.parts)
+          ? candidate.content.parts
+          : [];
+        let text = "";
+        let thought = "";
+        for (const part of parts) {
+          if (typeof part?.text !== "string") continue;
+          if (part.thought) {
+            thought += part.text;
+          } else {
+            text += part.text;
+          }
+        }
         const finishReason = candidate?.finishReason;
         const isDone = Boolean(finishReason && finishReason !== "null");
 
@@ -346,6 +407,7 @@ export class GeminiProvider implements IProvider {
 
         yield {
           delta: text,
+          reasoning: reasoningDisabled ? undefined : (thought || undefined),
           role: "assistant",
           done: isDone,
           usage,

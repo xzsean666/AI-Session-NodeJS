@@ -14,6 +14,7 @@ A lightweight, resilient Node.js/TypeScript SDK for persistent AI sessions with 
 - 💾 **Default SQLite Persistence**: Uses Node.js native `node:sqlite` (Node >= 22.5) with zero external runtime dependencies. Automatically stores sessions and history at `./data/ai-session.db`.
 - 📚 **Markdown & Code Knowledge Base**: Pass a `.md` file or directory path directly into `system`. Built-in Markdown heading chunking, TOC outline generation, and incremental SQLite change detection.
 - 🔍 **FTS5 RAG & Token Optimization**: Built-in full-text search with dynamic relevant chunk injection (`mode: "rag"`), saving up to 95% of prompt tokens.
+- 🧠 **Persistent Cross-Session Memory (Scoped Tags)**: Opt-in `memory` flag with zero-leak inline extraction (`<<<AI_MEMORY>>>...<<<END_AI_MEMORY>>>`), dual-index RRF retrieval (keyword inverted index + FTS5 BM25), kind-tiered Ebbinghaus decay, `ephemeral-context` KV-cache-friendly injection, `readTags`/`writeTags` separation (`allowSharedWrite: false` default), and OWASP ASI06 prompt-injection protection.
 - 🧹 **Automatic Context Compaction**: Automatically monitors Token budgets and generates concise summaries of older conversation turns while keeping the complete history intact.
 - ⚡ **Full Streaming & Non-Streaming**: First-class async iterator support for SSE streams with automatic turn persistence upon completion.
 - 🔌 **Pluggable Storage Abstraction**: Ships with built-in `SQLiteStorage` (default) and `MemoryStorage`, plus an `IStorage` interface for custom databases (Redis, PostgreSQL, MongoDB).
@@ -159,6 +160,36 @@ const ai = new AIClient({
 });
 ```
 
+### 4. Reasoning / Thinking Mode Control (推理模式开关)
+
+Control reasoning/thinking globally at instantiation (`AIClientOptions.reasoning` / `ProviderConfig.reasoning`), per session (`SessionOptions.reasoning`), or per turn (`SessionChatOptions.reasoning`):
+
+- `false` / `"none"`: disable reasoning (OpenAI/NIM `reasoning_effort: "none"`, Anthropic `thinking: { type: "disabled" }`, Gemini `thinkingBudget: 0`).
+- `true`: enable reasoning with default effort/budget.
+- `"low" | "medium" | "high"`: enable with explicit effort level.
+- `{ enabled, effort, budgetTokens }`: fine-grained control.
+
+```ts
+// Default OFF globally
+const ai = new AIClient({
+  provider: { protocol: "openai", baseUrl: "...", apiKey: "...", model: "..." },
+  reasoning: false,
+});
+
+const session = ai.session({ userId: "u1", sessionId: "s1" });
+
+// Fast non-reasoning reply (inherits default: false)
+const fast = await session.chat("Reply PONG");
+
+// Turn ON reasoning for a single turn
+const deep = await session.chat("Solve 17 * 19", { reasoning: true });
+console.log(deep.reasoning, deep.content);
+
+// Session with default ON, override OFF for one turn
+const thinkSession = ai.session({ userId: "u1", sessionId: "s2", reasoning: "high" });
+const quick = await thinkSession.chat("Say OK", { reasoning: false });
+```
+
 ---
 
 ## Load Balancing & Session Pinning (负载均衡与会话锁定)
@@ -208,6 +239,34 @@ console.log("当前锁定信息:", session1.getPinnedTargetInfo());
 // session1.pinTarget("https://node-2.gpu-cluster.internal/v1"); // 手动改绑
 // session1.unpinTarget(); // 解除锁定
 ```
+
+---
+
+## Persistent Memory & Scoped Tags (跨会话持久记忆)
+
+Enable cross-session persistent memory with a single `memory` flag. By default it shares the existing `node:sqlite` database (`./data/ai-session.db`) with zero extra runtime dependencies:
+
+- **Zero-Leak Inline Extraction**: Extracts durable facts/preferences inside hidden `<<<AI_MEMORY>>>...<<<END_AI_MEMORY>>>` blocks using a streaming state machine (`MemoryStreamFilter`). Hidden blocks never leak into `chat()`, `chatStream()`, `stream()`, `getHistory()`, or `export()`.
+- **Scoped Tag Isolation & Read/Write Separation**: Bare tags bind to `user:<userId>`. Shared scopes (`shared:`, `org:`, `project:`, `team:`) are supported with `allowSharedWrite: false` by default.
+- **Dual-Index RRF Retrieval**: Combines a normalized keyword inverted index (2-char Chinese words & exact IDs/error codes) with SQLite FTS5 `bm25()`, fused via `RRF(k=60)`, IDF noise downweighting, and kind-tiered Ebbinghaus decay (`pinned` never decays or prunes).
+- **KV-Cache Friendly & OWASP ASI06 Safe**: Static extraction instructions stay at the system prompt tail; dynamically retrieved memories inject via `ephemeral-context` wrapped in `<retrieved_memory_context>` without mutating persisted history.
+
+```ts
+const s1 = ai.session({
+  userId: "u1",
+  sessionId: "s1",
+  memory: {
+    readTags: ["shared:company-sop", "coding"],
+    writeTags: ["coding"], // shared writes blocked unless allowSharedWrite: true
+  },
+});
+
+await s1.chat("I prefer TypeScript strict mode and dark theme.");
+const recalled = await s1.recall("dark theme");
+console.log(await ai.memory.getStats("user:u1"));
+```
+
+See [examples/persistent-memory.ts](examples/persistent-memory.ts) and [docs/cloudflare-workers.md](docs/cloudflare-workers.md) for full lifecycle governance and Phase 3 `D1MemoryStorage` / `Vectorize` extension templates.
 
 ---
 

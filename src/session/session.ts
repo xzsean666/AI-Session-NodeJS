@@ -8,7 +8,13 @@ import type {
   SessionChatResult,
   PinnedTargetInfo,
 } from "../types/session.js";
-import type { ProviderChunkResponse, ChatMessage, EndpointTarget, TargetInfo } from "../types/provider.js";
+import type {
+  ProviderChunkResponse,
+  ChatMessage,
+  EndpointTarget,
+  ReasoningSetting,
+  TargetInfo,
+} from "../types/provider.js";
 import { LoadBalancedProvider } from "../provider/load-balanced-provider.js";
 import { InvalidRequestError } from "../types/errors.js";
 import { SessionStream, type SessionStreamFinalResult } from "./session-stream.js";
@@ -18,6 +24,21 @@ import {
   type KnowledgeConfig,
   type SyncResult,
 } from "../knowledge/knowledge-manager.js";
+import {
+  DEFAULT_MEMORY_DEFAULTS,
+  type MemoryHooks,
+  type MemoryKind,
+  type MemoryRecord,
+  type MemoryRetrievalOptions,
+  type ResolvedSessionTags,
+  type ScoredMemory,
+  type SessionMemoryOptions,
+  type SessionMemorySnapshot,
+} from "../types/memory.js";
+import type { MemoryManager } from "../memory/memory-manager.js";
+import { MemoryStreamFilter, stripMemoryBlock } from "../memory/memory-stream-filter.js";
+import { resolveSessionTags } from "../memory/tag-utils.js";
+import { defaultTokenEstimator } from "../context/token-estimator.js";
 
 export interface SessionContextBuilder {
   buildContext(
@@ -43,8 +64,13 @@ export class Session {
   private initialMetadata?: Record<string, unknown>;
   private explicitPinnedTarget?: number | string | EndpointTarget;
   private pinSessionOption?: boolean;
+  private defaultReasoning?: ReasoningSetting;
   private data?: SessionData;
   private knowledgeManager?: KnowledgeManager;
+  private memoryManager?: MemoryManager;
+  private sessionMemoryOptions?: SessionMemoryOptions;
+  private resolvedMemoryTags?: ResolvedSessionTags;
+  private pendingMemoryOps = new Set<Promise<void>>();
   private opLock: Promise<void> = Promise.resolve();
 
   private async acquireLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -71,6 +97,9 @@ export class Session {
     metadata?: Record<string, unknown>;
     pinnedTarget?: number | string | EndpointTarget;
     pinSession?: boolean;
+    reasoning?: ReasoningSetting;
+    memory?: boolean | string[] | SessionMemoryOptions;
+    memoryManager?: MemoryManager;
     storage: IStorage;
     provider: IProvider;
     contextBuilder?: SessionContextBuilder;
@@ -83,9 +112,45 @@ export class Session {
     this.initialMetadata = options.metadata;
     this.explicitPinnedTarget = options.pinnedTarget;
     this.pinSessionOption = options.pinSession;
+    this.defaultReasoning = options.reasoning;
     this.storage = options.storage;
     this.provider = options.provider;
     this.contextBuilder = options.contextBuilder;
+
+    // Configure persistent memory if enabled on this session
+    if (options.memory && options.memoryManager) {
+      this.memoryManager = options.memoryManager;
+      let memOpts: SessionMemoryOptions;
+      if (options.memory === true) {
+        memOpts = { enabled: true };
+      } else if (Array.isArray(options.memory)) {
+        memOpts = { enabled: true, tags: options.memory };
+      } else {
+        memOpts = { enabled: options.memory.enabled !== false, ...options.memory };
+      }
+
+      if (memOpts.enabled !== false) {
+        const allowSharedWrite =
+          memOpts.allowSharedWrite ??
+          memOpts.security?.allowSharedWrite ??
+          this.memoryManager.config.security?.allowSharedWrite ??
+          DEFAULT_MEMORY_DEFAULTS.allowSharedWrite;
+        const maxTags =
+          memOpts.security?.maxTagsPerSession ??
+          this.memoryManager.config.security?.maxTagsPerSession ??
+          DEFAULT_MEMORY_DEFAULTS.maxTagsPerSession;
+
+        this.resolvedMemoryTags = resolveSessionTags(this.userId, {
+          tags: memOpts.tags,
+          readTags: memOpts.readTags,
+          writeTags: memOpts.writeTags,
+          defaultTags: this.memoryManager.config.defaultTags,
+          allowSharedWrite,
+          maxTags,
+        });
+        this.sessionMemoryOptions = { ...memOpts, allowSharedWrite };
+      }
+    }
 
     if (this.explicitPinnedTarget !== undefined) {
       const lb = this.getUnderlyingLoadBalancedProvider();
@@ -159,6 +224,12 @@ export class Session {
         await this.storage.saveSession(this.data);
       }
 
+      const memSnapshot = this.buildMemorySnapshot();
+      if (memSnapshot && !this.data.memoryConfig) {
+        this.data.memoryConfig = memSnapshot;
+        await this.storage.saveSession(this.data);
+      }
+
       // Re-activate previously pinned target from persistent session data if not explicitly set
       if (this.data.pinnedTarget && this.explicitPinnedTarget === undefined) {
         const lb = this.getUnderlyingLoadBalancedProvider();
@@ -188,6 +259,7 @@ export class Session {
       messages: [],
       summary: undefined,
       metadata: this.initialMetadata ? { ...this.initialMetadata } : {},
+      memoryConfig: this.buildMemorySnapshot(),
       createdAt: now,
       updatedAt: now,
     };
@@ -219,6 +291,334 @@ export class Session {
     };
   }
 
+  private buildMemorySnapshot(): SessionMemorySnapshot | undefined {
+    if (!this.sessionMemoryOptions || this.sessionMemoryOptions.enabled === false) {
+      return undefined;
+    }
+    return {
+      enabled: true,
+      tags: this.sessionMemoryOptions.tags,
+      readTags: this.sessionMemoryOptions.readTags,
+      writeTags: this.sessionMemoryOptions.writeTags,
+      extractMode: this.sessionMemoryOptions.extractMode,
+      injectionPosition: this.sessionMemoryOptions.injectionPosition,
+      allowSharedWrite: this.sessionMemoryOptions.allowSharedWrite,
+    };
+  }
+
+  private getEffectiveMemoryHooks(): MemoryHooks | undefined {
+    const globalHooks = this.memoryManager?.config.hooks;
+    const sessionHooks = this.sessionMemoryOptions?.hooks;
+    if (!globalHooks) return sessionHooks;
+    if (!sessionHooks) return globalHooks;
+    return {
+      onMemoryRetrieved: (info) => {
+        try { globalHooks.onMemoryRetrieved?.(info); } catch {}
+        try { sessionHooks.onMemoryRetrieved?.(info); } catch {}
+      },
+      onMemoryExtracted: (info) => {
+        try { globalHooks.onMemoryExtracted?.(info); } catch {}
+        try { sessionHooks.onMemoryExtracted?.(info); } catch {}
+      },
+      onMemoryError: (info) => {
+        try { globalHooks.onMemoryError?.(info); } catch {}
+        try { sessionHooks.onMemoryError?.(info); } catch {}
+      },
+    };
+  }
+
+  private getEffectiveBoundaryTags() {
+    return this.sessionMemoryOptions?.boundaryTags ?? this.memoryManager?.config.boundaryTags;
+  }
+
+  private getEffectiveExtractMode() {
+    const override = this.sessionMemoryOptions?.extractMode;
+    const extractor = this.memoryManager?.getExtractor(override);
+    return extractor?.mode ?? override ?? this.memoryManager?.config.extractMode ?? DEFAULT_MEMORY_DEFAULTS.extractMode;
+  }
+
+  private getPreviousUserText(messages: Message[], currentMsgId: string): string | undefined {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.role === "user" && m.id !== currentMsgId) {
+        return extractTextFromContent(m.content);
+      }
+    }
+    return undefined;
+  }
+
+  private injectEphemeralMemoryIntoMessages(
+    messages: ChatMessage[],
+    memoryBlock: string,
+    maxContextTokens?: number,
+    systemPrompt?: string
+  ): ChatMessage[] {
+    const cloned = messages.map((m) => ({
+      role: m.role,
+      content: Array.isArray(m.content) ? structuredClone(m.content) : m.content,
+    }));
+
+    // Locate the last user message to attach the untrusted memory container right before it
+    let lastUserIdx = -1;
+    for (let i = cloned.length - 1; i >= 0; i--) {
+      if (cloned[i].role === "user") {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx === -1) return cloned;
+
+    const target = cloned[lastUserIdx];
+    if (typeof target.content === "string") {
+      target.content = `${memoryBlock}\n\n${target.content}`;
+    } else if (Array.isArray(target.content)) {
+      target.content = [{ type: "text", text: `${memoryBlock}\n\n` }, ...target.content];
+    }
+
+    // Drop oldest non-final messages if combined prompt would overflow maxContextTokens
+    if (maxContextTokens !== undefined) {
+      const memTokens = defaultTokenEstimator(memoryBlock) + 8;
+      const sysTokens = systemPrompt ? defaultTokenEstimator(systemPrompt) : 0;
+      let total = sysTokens + memTokens;
+      for (const m of messages) {
+        total += defaultTokenEstimator(extractTextFromContent(m.content)) + 4;
+      }
+      while (total > maxContextTokens && cloned.length > 1 && lastUserIdx > 0) {
+        const dropped = cloned.shift()!;
+        lastUserIdx--;
+        total -= defaultTokenEstimator(extractTextFromContent(dropped.content)) + 4;
+      }
+    }
+
+    return cloned;
+  }
+
+  private async runPostTurnMemoryExtraction(params: {
+    userMessage: Message;
+    assistantRawText?: string;
+    extractedJsonText?: string | null;
+    truncated?: boolean;
+  }): Promise<void> {
+    if (!this.memoryManager || !this.resolvedMemoryTags || this.resolvedMemoryTags.writeTags.length === 0) {
+      return;
+    }
+
+    const manager = this.memoryManager;
+    const hooks = this.getEffectiveMemoryHooks();
+    const extractor = manager.getExtractor(this.sessionMemoryOptions?.extractMode);
+    const security = {
+      ...manager.config.security,
+      ...this.sessionMemoryOptions?.security,
+      allowSharedWrite:
+        this.sessionMemoryOptions?.allowSharedWrite ??
+        this.sessionMemoryOptions?.security?.allowSharedWrite ??
+        manager.config.security?.allowSharedWrite ??
+        DEFAULT_MEMORY_DEFAULTS.allowSharedWrite,
+    };
+
+    const userText = extractTextFromContent(params.userMessage.content);
+
+    const task = (async () => {
+      try {
+        const result = await extractor.extract({
+          userId: this.userId,
+          sessionId: this.sessionId,
+          sourceMsgId: params.userMessage.id,
+          userText,
+          assistantRawText: params.assistantRawText,
+          extractedJsonText: params.extractedJsonText,
+          truncated: params.truncated,
+          writeTags: this.resolvedMemoryTags!.writeTags,
+          security,
+          onError: hooks?.onMemoryError,
+        });
+
+        if (!result.ok) {
+          try {
+            hooks?.onMemoryExtracted?.({
+              userId: this.userId,
+              sessionId: this.sessionId,
+              mode: extractor.mode,
+              skipped: false,
+              reason: result.reason,
+            });
+          } catch {}
+          return;
+        }
+
+        if (result.skipped) {
+          try {
+            hooks?.onMemoryExtracted?.({
+              userId: this.userId,
+              sessionId: this.sessionId,
+              mode: extractor.mode,
+              skipped: true,
+              reason: result.reason,
+            });
+          } catch {}
+          return;
+        }
+
+        try {
+          hooks?.onMemoryExtracted?.({
+            userId: this.userId,
+            sessionId: this.sessionId,
+            mode: extractor.mode,
+            candidate: result.candidate,
+            skipped: false,
+          });
+        } catch {}
+
+        await manager.ingest(result.candidate, {
+          allowSharedWrite: security.allowSharedWrite,
+          enableConflictResolution:
+            this.sessionMemoryOptions?.retention?.enableConflictResolution ??
+            manager.config.retention?.enableConflictResolution,
+          maxEntriesPerTag:
+            this.sessionMemoryOptions?.retention?.maxEntriesPerTag ??
+            manager.config.retention?.maxEntriesPerTag,
+          dedupJaccardThreshold:
+            this.sessionMemoryOptions?.retention?.dedupJaccardThreshold ??
+            manager.config.retention?.dedupJaccardThreshold,
+          hooks,
+        });
+      } catch (err) {
+        try {
+          hooks?.onMemoryError?.({
+            stage: "extract",
+            error: err,
+            detail: "Post-turn memory pipeline failed",
+          });
+        } catch {}
+      }
+    })();
+
+    this.pendingMemoryOps.add(task);
+    task.finally(() => {
+      this.pendingMemoryOps.delete(task);
+    });
+
+    // Inline mode parses locally + writes to local SQLite (<0.5ms) so subsequent turns never race.
+    // Async mode runs out-of-band without blocking the reply.
+    if (extractor.mode === "inline") {
+      await task;
+    }
+  }
+
+  /**
+   * Builds the provider request messages and system prompt for a single turn.
+   * Shared by both `chat()` and `chatStream()` to avoid drift.
+   */
+  private async buildTurnRequest(
+    sessionData: SessionData,
+    userMessage: Message,
+    options?: SessionChatOptions
+  ): Promise<{
+    requestMessages: ChatMessage[];
+    systemPrompt?: string;
+    compacted: boolean;
+    customOptions?: Record<string, unknown>;
+  }> {
+    let requestMessages: ChatMessage[];
+    let systemPrompt = sessionData.systemContext;
+    let compacted = false;
+    let customOptions = options?.customOptions;
+
+    if (this.knowledgeManager) {
+      const { systemPrompt: dynamicSystem } = await this.knowledgeManager.buildSystemContext(
+        extractTextFromContent(userMessage.content),
+        {
+          history: sessionData.messages,
+          summary: sessionData.summary,
+        }
+      );
+      systemPrompt = dynamicSystem;
+    }
+
+    if (this.contextBuilder) {
+      const context = await this.contextBuilder.buildContext(sessionData, this.provider);
+      requestMessages = context.messages;
+      if (this.knowledgeManager) {
+        if (sessionData.summary) {
+          const summaryBlock = `[Previous Conversation Summary]\n${sessionData.summary}`;
+          systemPrompt = systemPrompt ? `${systemPrompt}\n\n${summaryBlock}` : summaryBlock;
+        }
+      } else if (context.system !== undefined) {
+        systemPrompt = context.system;
+      }
+      compacted = context.compacted;
+    } else {
+      requestMessages = sessionData.messages.map((m) => ({
+        role: m.role,
+        content: m.content,
+      }));
+      if (this.knowledgeManager && sessionData.summary) {
+        const summaryBlock = `[Previous Conversation Summary]\n${sessionData.summary}`;
+        systemPrompt = systemPrompt ? `${systemPrompt}\n\n${summaryBlock}` : summaryBlock;
+      }
+    }
+
+    // Persistent memory retrieval + KV-cache-friendly injection
+    if (this.memoryManager && this.resolvedMemoryTags) {
+      const manager = this.memoryManager;
+      const extractor = manager.getExtractor(this.sessionMemoryOptions?.extractMode);
+      const hooks = this.getEffectiveMemoryHooks();
+      const injectionPosition =
+        this.sessionMemoryOptions?.injectionPosition ??
+        manager.config.injectionPosition ??
+        DEFAULT_MEMORY_DEFAULTS.injectionPosition;
+
+      // 1. Append static extraction instruction to system tail (byte-identical across turns!)
+      if (extractor.mode === "inline") {
+        const instruction = extractor.buildInstruction({
+          boundaryTags: this.getEffectiveBoundaryTags(),
+          customExtractRules:
+            this.sessionMemoryOptions?.customExtractRules ?? manager.config.customExtractRules,
+          extractPrompt: this.sessionMemoryOptions?.extractPrompt ?? manager.config.extractPrompt,
+        });
+        if (instruction) {
+          systemPrompt = systemPrompt ? `${systemPrompt}\n\n${instruction}` : instruction;
+        }
+        // Prevent ResponseCache from serving/storing responses containing inline memory blocks
+        customOptions = { ...customOptions, noCache: true };
+      }
+
+      // 2. Retrieve bounded relevant memories across readTags
+      const retrievalOpts: MemoryRetrievalOptions = {
+        ...manager.config.retrieval,
+        ...this.sessionMemoryOptions?.retrieval,
+      };
+      const retrieved = await manager.retriever.retrieve({
+        query: extractTextFromContent(userMessage.content),
+        readTags: this.resolvedMemoryTags.readTags,
+        previousUserText: this.getPreviousUserText(sessionData.messages, userMessage.id),
+        userId: this.userId,
+        sessionId: this.sessionId,
+        options: retrievalOpts,
+        hooks,
+      });
+
+      // 3. Inject dynamic memories according to configured position
+      if (retrieved.formattedContext) {
+        if (injectionPosition === "ephemeral-context") {
+          const maxTokens = (this.contextBuilder as any)?.maxContextTokens as number | undefined;
+          requestMessages = this.injectEphemeralMemoryIntoMessages(
+            requestMessages,
+            retrieved.formattedContext,
+            maxTokens,
+            systemPrompt
+          );
+        } else {
+          systemPrompt = systemPrompt
+            ? `${systemPrompt}\n\n${retrieved.formattedContext}`
+            : retrieved.formattedContext;
+        }
+      }
+    }
+
+    return { requestMessages, systemPrompt, compacted, customOptions };
+  }
+
   /**
    * Send a chat message, invoke the provider, persist the conversation, and return the result.
    */
@@ -231,44 +631,13 @@ export class Session {
       sessionData.messages.push(userMessage);
       sessionData.updatedAt = Date.now();
 
-      let requestMessages: ChatMessage[];
-      let systemPrompt = sessionData.systemContext;
-      let compacted = false;
+      const { requestMessages, systemPrompt, compacted, customOptions } = await this.buildTurnRequest(
+        sessionData,
+        userMessage,
+        options
+      );
 
-      if (this.knowledgeManager) {
-        const { systemPrompt: dynamicSystem } = await this.knowledgeManager.buildSystemContext(
-          extractTextFromContent(userMessage.content),
-          {
-            history: sessionData.messages,
-            summary: sessionData.summary,
-          }
-        );
-        systemPrompt = dynamicSystem;
-      }
-
-      if (this.contextBuilder) {
-        const context = await this.contextBuilder.buildContext(sessionData, this.provider);
-        requestMessages = context.messages;
-        if (this.knowledgeManager) {
-          if (sessionData.summary) {
-            const summaryBlock = `[Previous Conversation Summary]\n${sessionData.summary}`;
-            systemPrompt = systemPrompt ? `${systemPrompt}\n\n${summaryBlock}` : summaryBlock;
-          }
-        } else if (context.system !== undefined) {
-          systemPrompt = context.system;
-        }
-        compacted = context.compacted;
-      } else {
-        requestMessages = sessionData.messages.map((m) => ({
-          role: m.role,
-          content: m.content,
-        }));
-        if (this.knowledgeManager && sessionData.summary) {
-          const summaryBlock = `[Previous Conversation Summary]\n${sessionData.summary}`;
-          systemPrompt = systemPrompt ? `${systemPrompt}\n\n${summaryBlock}` : summaryBlock;
-        }
-      }
-
+      const effectiveReasoning = options?.reasoning ?? this.defaultReasoning;
       let response;
       try {
         response = await this.provider.chat({
@@ -277,11 +646,12 @@ export class Session {
           temperature: options?.temperature,
           maxTokens: options?.maxTokens,
           signal: options?.signal,
-          customOptions: options?.customOptions,
+          customOptions,
           sessionId: this.sessionId,
           userId: this.userId,
           pinnedTarget: this.explicitPinnedTarget,
           pinSession: this.pinSessionOption,
+          reasoning: effectiveReasoning,
         });
       } catch (err) {
         // Rollback user message if provider call fails to prevent dangling failed turns
@@ -289,10 +659,21 @@ export class Session {
         throw err;
       }
 
+      let cleanContent = response.content;
+      let extractedJson: string | null = null;
+      let truncated = false;
+
+      if (this.memoryManager && this.resolvedMemoryTags && this.getEffectiveExtractMode() === "inline") {
+        const stripped = stripMemoryBlock(response.content, this.getEffectiveBoundaryTags());
+        cleanContent = stripped.cleanText;
+        extractedJson = stripped.capturedJson;
+        truncated = stripped.truncated;
+      }
+
       const assistantMessage: Message = {
         id: this.generateId(),
         role: "assistant",
-        content: response.content,
+        content: cleanContent,
         createdAt: Date.now(),
       };
 
@@ -310,9 +691,19 @@ export class Session {
 
       await this.storage.saveSession(sessionData);
 
+      if (this.memoryManager && this.resolvedMemoryTags) {
+        await this.runPostTurnMemoryExtraction({
+          userMessage,
+          assistantRawText: cleanContent,
+          extractedJsonText: extractedJson,
+          truncated,
+        });
+      }
+
       return {
         message: assistantMessage,
-        content: response.content,
+        content: cleanContent,
+        reasoning: response.reasoning,
         usage: response.usage,
         compacted,
         cached: Boolean((response.raw as any)?.cached),
@@ -336,44 +727,13 @@ export class Session {
       sessionData.messages.push(userMessage);
       sessionData.updatedAt = Date.now();
 
-      let requestMessages: ChatMessage[];
-      let systemPrompt = sessionData.systemContext;
-      let compacted = false;
+      const { requestMessages, systemPrompt, customOptions } = await this.buildTurnRequest(
+        sessionData,
+        userMessage,
+        options
+      );
 
-      if (this.knowledgeManager) {
-        const { systemPrompt: dynamicSystem } = await this.knowledgeManager.buildSystemContext(
-          extractTextFromContent(userMessage.content),
-          {
-            history: sessionData.messages,
-            summary: sessionData.summary,
-          }
-        );
-        systemPrompt = dynamicSystem;
-      }
-
-      if (this.contextBuilder) {
-        const context = await this.contextBuilder.buildContext(sessionData, this.provider);
-        requestMessages = context.messages;
-        if (this.knowledgeManager) {
-          if (sessionData.summary) {
-            const summaryBlock = `[Previous Conversation Summary]\n${sessionData.summary}`;
-            systemPrompt = systemPrompt ? `${systemPrompt}\n\n${summaryBlock}` : summaryBlock;
-          }
-        } else if (context.system !== undefined) {
-          systemPrompt = context.system;
-        }
-        compacted = context.compacted;
-      } else {
-        requestMessages = sessionData.messages.map((m) => ({
-          role: m.role,
-          content: m.content,
-        }));
-        if (this.knowledgeManager && sessionData.summary) {
-          const summaryBlock = `[Previous Conversation Summary]\n${sessionData.summary}`;
-          systemPrompt = systemPrompt ? `${systemPrompt}\n\n${summaryBlock}` : summaryBlock;
-        }
-      }
-
+      const effectiveReasoning = options?.reasoning ?? this.defaultReasoning;
       let stream: AsyncIterable<ProviderChunkResponse>;
       try {
         stream = await this.provider.chatStream({
@@ -382,11 +742,12 @@ export class Session {
           temperature: options?.temperature,
           maxTokens: options?.maxTokens,
           signal: options?.signal,
-          customOptions: options?.customOptions,
+          customOptions,
           sessionId: this.sessionId,
           userId: this.userId,
           pinnedTarget: this.explicitPinnedTarget,
           pinSession: this.pinSessionOption,
+          reasoning: effectiveReasoning,
         });
       } catch (err) {
         sessionData.messages.pop();
@@ -394,64 +755,136 @@ export class Session {
       }
 
       const self = this;
+      const useInlineFilter =
+        Boolean(this.memoryManager && this.resolvedMemoryTags) &&
+        this.getEffectiveExtractMode() === "inline";
+      const memoryFilter = useInlineFilter
+        ? new MemoryStreamFilter(this.getEffectiveBoundaryTags())
+        : null;
 
       return (async function* () {
         let fullContent = "";
         let finalUsage;
         let finalTarget: TargetInfo | undefined;
+        let lastRaw: unknown;
 
         try {
           for await (const chunk of stream) {
-            if (chunk.delta) {
-              fullContent += chunk.delta;
-            }
             if (chunk.usage) {
               finalUsage = chunk.usage;
             }
             if (chunk.target) {
               finalTarget = chunk.target;
             }
-            yield chunk;
+            if (chunk.raw !== undefined) {
+              lastRaw = chunk.raw;
+            }
+
+            if (memoryFilter) {
+              const safeDelta = chunk.delta ? memoryFilter.push(chunk.delta) : "";
+              if (safeDelta) {
+                fullContent += safeDelta;
+              }
+              if (safeDelta || chunk.reasoning || chunk.done || chunk.usage) {
+                yield {
+                  ...chunk,
+                  delta: safeDelta,
+                };
+              }
+            } else {
+              if (chunk.delta) {
+                fullContent += chunk.delta;
+              }
+              yield chunk;
+            }
           }
 
-          const assistantMessage: Message = {
-            id: self.generateId(),
-            role: "assistant",
-            content: fullContent,
-            createdAt: Date.now(),
-          };
+          let capturedJson: string | null = null;
+          let truncated = false;
 
-          sessionData.messages.push(assistantMessage);
-          sessionData.updatedAt = Date.now();
-
-          if (finalTarget) {
-            sessionData.pinnedTarget = {
-              index: finalTarget.index,
-              baseUrl: finalTarget.baseUrl,
-              protocol: finalTarget.protocol,
-              model: finalTarget.model,
-            };
+          if (memoryFilter) {
+            const { flushed, result } = memoryFilter.finish();
+            if (flushed) {
+              fullContent += flushed;
+              yield {
+                delta: flushed,
+                role: "assistant" as const,
+                done: false,
+                target: finalTarget,
+                raw: lastRaw,
+              };
+            }
+            fullContent = result.cleanText;
+            capturedJson = result.capturedJson;
+            truncated = result.truncated;
           }
 
-          await self.storage.saveSession(sessionData);
-        } catch (err) {
-          const isAbort =
-            (err instanceof Error && err.name === "AbortError") || options?.signal?.aborted;
-          if (fullContent.length === 0 && !isAbort) {
-            sessionData.messages.pop();
-          } else {
-            // Keep user message and record partial assistant turn
-            const partialAssistant: Message = {
+          await self.acquireLock(async () => {
+            const assistantMessage: Message = {
               id: self.generateId(),
               role: "assistant",
               content: fullContent,
               createdAt: Date.now(),
-              metadata: { interrupted: true, aborted: Boolean(isAbort) },
             };
-            sessionData.messages.push(partialAssistant);
+
+            sessionData.messages.push(assistantMessage);
             sessionData.updatedAt = Date.now();
-            await self.storage.saveSession(sessionData).catch(() => {});
+
+            if (finalTarget) {
+              sessionData.pinnedTarget = {
+                index: finalTarget.index,
+                baseUrl: finalTarget.baseUrl,
+                protocol: finalTarget.protocol,
+                model: finalTarget.model,
+              };
+            }
+
+            await self.storage.saveSession(sessionData);
+          });
+
+          if (self.memoryManager && self.resolvedMemoryTags && !truncated) {
+            await self.runPostTurnMemoryExtraction({
+              userMessage,
+              assistantRawText: fullContent,
+              extractedJsonText: capturedJson,
+              truncated: false,
+            });
+          } else if (self.memoryManager && self.resolvedMemoryTags && truncated) {
+            await self.runPostTurnMemoryExtraction({
+              userMessage,
+              assistantRawText: fullContent,
+              extractedJsonText: null,
+              truncated: true,
+            });
           }
+        } catch (err) {
+          if (memoryFilter) {
+            // Swallow any unclosed memory JSON on abort/error
+            const { result } = memoryFilter.finish();
+            fullContent = result.cleanText;
+          }
+          const isAbort =
+            (err instanceof Error && err.name === "AbortError") || options?.signal?.aborted;
+          await self.acquireLock(async () => {
+            if (fullContent.length === 0 && !isAbort) {
+              const idx = sessionData.messages.findIndex((m) => m.id === userMessage.id);
+              if (idx !== -1) {
+                sessionData.messages.splice(idx, 1);
+              }
+            } else {
+              // Keep user message and record partial assistant turn
+              const partialAssistant: Message = {
+                id: self.generateId(),
+                role: "assistant",
+                content: fullContent,
+                createdAt: Date.now(),
+                metadata: { interrupted: true, aborted: Boolean(isAbort) },
+              };
+              sessionData.messages.push(partialAssistant);
+              sessionData.updatedAt = Date.now();
+              await self.storage.saveSession(sessionData).catch(() => {});
+            }
+          });
           throw err;
         }
       })();
@@ -475,6 +908,83 @@ export class Session {
    */
   getKnowledgeManager(): KnowledgeManager | undefined {
     return this.knowledgeManager;
+  }
+
+  /**
+   * Access attached MemoryManager instance, if memory is enabled for this session.
+   */
+  getMemoryManager(): MemoryManager | undefined {
+    return this.memoryManager;
+  }
+
+  /**
+   * Manually persist a memory into this session's configured write tags (or explicit tags).
+   */
+  async remember(input: {
+    summary: string;
+    keywords?: string[];
+    kind?: MemoryKind;
+    importance?: number;
+    pinned?: boolean;
+    tags?: string[];
+    supersedesHint?: string;
+    metadata?: Record<string, unknown>;
+    expiresAt?: number;
+  }): Promise<MemoryRecord[]> {
+    if (!this.memoryManager || !this.resolvedMemoryTags) {
+      throw new InvalidRequestError("Persistent memory is not enabled on this session");
+    }
+    const targetTags = input.tags ?? this.resolvedMemoryTags.writeTags.map((t) => t.raw);
+    return this.memoryManager.add({
+      userId: this.userId,
+      tags: targetTags,
+      summary: input.summary,
+      keywords: input.keywords,
+      kind: input.kind,
+      importance: input.importance,
+      pinned: input.pinned,
+      supersedesHint: input.supersedesHint,
+      metadata: input.metadata,
+      expiresAt: input.expiresAt,
+      allowSharedWrite: this.sessionMemoryOptions?.allowSharedWrite,
+    });
+  }
+
+  /**
+   * Manually retrieve memories relevant to `query` from this session's configured read tags.
+   */
+  async recall(
+    query: string,
+    options?: MemoryRetrievalOptions
+  ): Promise<ScoredMemory[]> {
+    if (!this.memoryManager || !this.resolvedMemoryTags) {
+      return [];
+    }
+    const res = await this.memoryManager.retriever.retrieve({
+      query,
+      readTags: this.resolvedMemoryTags.readTags,
+      userId: this.userId,
+      sessionId: this.sessionId,
+      options: {
+        ...this.sessionMemoryOptions?.retrieval,
+        ...options,
+      },
+      hooks: this.getEffectiveMemoryHooks(),
+      recordHits: false,
+    });
+    return res.memories;
+  }
+
+  /**
+   * Waits for any in-flight memory extraction and persistence operations for this session.
+   */
+  async flushMemory(): Promise<void> {
+    if (this.pendingMemoryOps.size > 0) {
+      await Promise.allSettled(Array.from(this.pendingMemoryOps));
+    }
+    if (this.memoryManager) {
+      await this.memoryManager.flush();
+    }
   }
 
   /**
@@ -682,6 +1192,7 @@ export class Session {
       summary: upToMessageIndex === undefined ? data.summary : undefined,
       metadata: structuredClone(data.metadata),
       pinnedTarget: data.pinnedTarget ? structuredClone(data.pinnedTarget) : undefined,
+      memoryConfig: data.memoryConfig ? structuredClone(data.memoryConfig) : undefined,
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
@@ -695,6 +1206,9 @@ export class Session {
       metadata: forkedData.metadata,
       pinnedTarget: this.explicitPinnedTarget,
       pinSession: this.pinSessionOption,
+      reasoning: this.defaultReasoning,
+      memory: this.sessionMemoryOptions,
+      memoryManager: this.memoryManager,
       storage: this.storage,
       provider: this.provider,
       contextBuilder: this.contextBuilder,
@@ -736,6 +1250,7 @@ export class Session {
 
   /**
    * Release resources, close active watchers, and unpin targets.
+   * For guaranteed drain of pending async memory writes, await `flushMemory()` first.
    */
   close(): void {
     if (this.knowledgeManager) {

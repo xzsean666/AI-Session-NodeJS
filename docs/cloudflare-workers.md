@@ -474,3 +474,98 @@ Cloudflare 原生提供了 `Workers AI`（文本嵌入模型）和 `Vectorize`�
 3. **保持 `nodejs_compat` 启用**：
    - 依赖 `node:crypto` 等原生 API，请确保 `wrangler.jsonc` 中包含 `"compatibility_flags": ["nodejs_compat"]`。
 
+---
+
+## 九、 Phase 3 扩展指南：Cloudflare D1 持久记忆存储与 Vectorize 混合检索
+
+在边缘 Serverless 环境下，SDK 默认会自动降级为 `InMemoryMemoryStorage`。如需在 Cloudflare Workers 中实现跨请求、跨会话持久记忆，可实现 `IMemoryStorage` 接口并接入 **Cloudflare D1**（可选挂载 **Vectorize** 到 `retrieval.vectorSearch` 插件槽位）。
+
+### 1. D1 持久记忆 Migration SQL
+
+```sql
+CREATE TABLE IF NOT EXISTS ai_memories (
+  id                TEXT PRIMARY KEY,
+  scope             TEXT NOT NULL,
+  summary           TEXT NOT NULL,
+  kind              TEXT NOT NULL DEFAULT 'fact',
+  importance        REAL NOT NULL DEFAULT 0.5,
+  pinned            INTEGER NOT NULL DEFAULT 0,
+  status            TEXT NOT NULL DEFAULT 'active',
+  supersedes_id     TEXT,
+  content_hash      TEXT NOT NULL,
+  tokens            INTEGER NOT NULL DEFAULT 0,
+  source_user_id    TEXT,
+  source_session_id TEXT,
+  source_msg_id     TEXT,
+  keywords_json     TEXT NOT NULL DEFAULT '[]',
+  metadata_json     TEXT NOT NULL DEFAULT '{}',
+  hit_count         INTEGER NOT NULL DEFAULT 0,
+  last_accessed_at  INTEGER,
+  expires_at        INTEGER,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memories_scope_status_time ON ai_memories(scope, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_memories_scope_hash ON ai_memories(scope, content_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_source_msg_unique
+  ON ai_memories(scope, source_msg_id, content_hash) WHERE source_msg_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS ai_memory_tags (
+  memory_id  TEXT NOT NULL,
+  scope      TEXT NOT NULL,
+  tag        TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (memory_id, scope, tag),
+  FOREIGN KEY (memory_id) REFERENCES ai_memories(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_memory_tags_lookup ON ai_memory_tags(scope, tag, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ai_memory_keywords (
+  memory_id TEXT NOT NULL,
+  scope     TEXT NOT NULL,
+  keyword   TEXT NOT NULL,
+  weight    REAL NOT NULL DEFAULT 1.0,
+  PRIMARY KEY (memory_id, scope, keyword),
+  FOREIGN KEY (memory_id) REFERENCES ai_memories(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_memory_keywords_lookup ON ai_memory_keywords(scope, keyword, memory_id);
+
+CREATE TABLE IF NOT EXISTS ai_memory_events (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  memory_id  TEXT NOT NULL,
+  scope      TEXT NOT NULL,
+  action     TEXT NOT NULL,
+  detail     TEXT,
+  created_at INTEGER NOT NULL
+);
+```
+
+### 2. 接入 `D1MemoryStorage` 与 `Vectorize` 插件槽位
+
+```ts
+import { AIClient, type IMemoryStorage } from "ai-session";
+
+// 实现 IMemoryStorage（支持异步 Promise 返回值）并注入 AIClientOptions.memory.storage
+const ai = new AIClient({
+  provider: { protocol: "openai", apiKey: env.AI_API_KEY, model: "gpt-4o" },
+  storage: new D1SessionStorage(env.DB),
+  memory: {
+    enabled: true,
+    storage: new D1MemoryStorage(env.DB) as IMemoryStorage,
+    retrieval: {
+      // 可选：接入 Cloudflare Vectorize / sqlite-vec / pgvector 实现三路 RRF 语义融合
+      vectorSearch: async (query, limit, scope, tags) => {
+        const embedding = await env.AI.run("@cf/baai/bge-base-en-v1.5", { text: [query] });
+        const matches = await env.VECTORIZE.query(embedding.data[0], {
+          topK: limit,
+          filter: { scope },
+        });
+        return matches.matches.map((m: any) => ({ memoryId: m.id, score: m.score }));
+      },
+    },
+  },
+});
+```
+
+> 💡 在 Node.js 环境中，也可通过同一 `retrieval.vectorSearch` / `retrieval.embedder` / `retrieval.reranker` 插件槽位零侵入挂载 `sqlite-vec` 或 cross-encoder 重排模型。
+

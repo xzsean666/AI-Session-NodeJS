@@ -7,7 +7,13 @@ import type {
   Usage,
 } from "../types/provider.js";
 import { ProviderError, InvalidRequestError } from "../types/errors.js";
-import { handleProviderHttpError, iterateSSEEvents, fetchWithRetry } from "./utils.js";
+import {
+  handleProviderHttpError,
+  iterateSSEEvents,
+  fetchWithRetry,
+  resolveReasoningSetting,
+  reasoningEffortToBudgetTokens,
+} from "./utils.js";
 import { ProviderManager } from "./provider-manager.js";
 
 /**
@@ -142,6 +148,7 @@ export class AnthropicProvider implements IProvider {
     delete (customOptions as Record<string, unknown>).maxRetries;
     delete (customOptions as Record<string, unknown>).retryDelayMs;
 
+    const reasoningSetting = resolveReasoningSetting(request.reasoning ?? this.config.reasoning);
     const payload: Record<string, unknown> = {
       model,
       max_tokens: request.maxTokens ?? 4096,
@@ -149,6 +156,19 @@ export class AnthropicProvider implements IProvider {
       stream: false,
       ...customOptions,
     };
+
+    if (reasoningSetting && payload.thinking === undefined) {
+      if (!reasoningSetting.enabled) {
+        payload.thinking = { type: "disabled" };
+      } else {
+        const budget =
+          reasoningSetting.budgetTokens ?? reasoningEffortToBudgetTokens(reasoningSetting.effort);
+        payload.thinking = { type: "enabled", budget_tokens: budget };
+        if (Number(payload.max_tokens) <= budget) {
+          payload.max_tokens = budget + 1024;
+        }
+      }
+    }
 
     if (system) {
       payload.system = system;
@@ -200,6 +220,10 @@ export class AnthropicProvider implements IProvider {
       data.content?.find((c: any) => c.type === "text")?.text ??
       data.content?.[0]?.text ??
       "";
+    const thinkingContent =
+      reasoningSetting?.enabled === false
+        ? undefined
+        : data.content?.find((c: any) => c.type === "thinking")?.thinking ?? undefined;
 
     let usage: Usage | undefined;
     if (data.usage) {
@@ -215,6 +239,7 @@ export class AnthropicProvider implements IProvider {
     return {
       role: "assistant",
       content: textContent,
+      reasoning: thinkingContent,
       usage,
       raw: data,
     };
@@ -242,6 +267,8 @@ export class AnthropicProvider implements IProvider {
     delete (customOptions as Record<string, unknown>).maxRetries;
     delete (customOptions as Record<string, unknown>).retryDelayMs;
 
+    const reasoningSetting = resolveReasoningSetting(request.reasoning ?? this.config.reasoning);
+    const reasoningDisabled = reasoningSetting?.enabled === false;
     const payload: Record<string, unknown> = {
       model,
       max_tokens: request.maxTokens ?? 4096,
@@ -249,6 +276,19 @@ export class AnthropicProvider implements IProvider {
       stream: true,
       ...customOptions,
     };
+
+    if (reasoningSetting && payload.thinking === undefined) {
+      if (!reasoningSetting.enabled) {
+        payload.thinking = { type: "disabled" };
+      } else {
+        const budget =
+          reasoningSetting.budgetTokens ?? reasoningEffortToBudgetTokens(reasoningSetting.effort);
+        payload.thinking = { type: "enabled", budget_tokens: budget };
+        if (Number(payload.max_tokens) <= budget) {
+          payload.max_tokens = budget + 1024;
+        }
+      }
+    }
 
     if (system) {
       payload.system = system;
@@ -322,6 +362,18 @@ export class AnthropicProvider implements IProvider {
         if (parsed.type === "content_block_delta" && parsed.delta?.text) {
           yield {
             delta: parsed.delta.text,
+            role: "assistant",
+            done: false,
+            raw: parsed,
+          };
+        } else if (
+          !reasoningDisabled &&
+          parsed.type === "content_block_delta" &&
+          parsed.delta?.thinking
+        ) {
+          yield {
+            delta: "",
+            reasoning: parsed.delta.thinking,
             role: "assistant",
             done: false,
             raw: parsed,

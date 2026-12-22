@@ -54,6 +54,7 @@ export interface KnowledgeChunk {
 export class SQLiteStorage implements IStorage {
   public readonly dbPath: string;
   private db: any;
+  private hasFTS5 = false;
   private readonly statements = new Map<string, any>();
 
   constructor(options: SQLiteStorageOptions = {}) {
@@ -87,16 +88,63 @@ export class SQLiteStorage implements IStorage {
     return stmt;
   }
 
+  /**
+   * Expose the underlying `DatabaseSync` instance so companion stores
+   * (such as `SQLiteMemoryStorage`) can share a single connection and avoid WAL lock contention.
+   */
+  getRawDatabase(): any {
+    return this.db;
+  }
+
+  /**
+   * Get the current SQLite schema version (`PRAGMA user_version`).
+   */
+  getSchemaVersion(): number {
+    try {
+      const row = this.db.prepare("PRAGMA user_version;").get() as { user_version?: number } | undefined;
+      return Number(row?.user_version ?? 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * Set the SQLite schema version (`PRAGMA user_version`).
+   */
+  setSchemaVersion(version: number): void {
+    const safeVersion = Math.max(0, Math.floor(version));
+    this.db.exec(`PRAGMA user_version = ${safeVersion};`);
+  }
+
+  /**
+   * Whether the underlying SQLite build supports FTS5 full-text search.
+   */
+  supportsFTS5(): boolean {
+    return this.hasFTS5;
+  }
+
+  /**
+   * Return lightweight knowledge base health statistics.
+   */
+  getKnowledgeStats(): { indexedFiles: number; chunks: number; hasFTS5: boolean } {
+    return {
+      indexedFiles: this.indexedFileCount,
+      chunks: this.chunkCount,
+      hasFTS5: this.hasFTS5,
+    };
+  }
+
   private initTables(): void {
-    // Enable WAL mode and performance PRAGMAs for concurrent access
+    // Enable WAL mode, foreign keys, and performance PRAGMAs for concurrent access
     try {
       this.db.exec("PRAGMA journal_mode = WAL;");
       this.db.exec("PRAGMA busy_timeout = 5000;");
       this.db.exec("PRAGMA synchronous = NORMAL;");
       this.db.exec("PRAGMA cache_size = -64000;");
       this.db.exec("PRAGMA temp_store = MEMORY;");
+      this.db.exec("PRAGMA foreign_keys = ON;");
     } catch {
-      // ignore in memory
+      // ignore unsupported pragmas in restricted environments
     }
 
     // 1. Session storage table
@@ -149,8 +197,19 @@ export class SQLiteStorage implements IStorage {
           file_path UNINDEXED
         );
       `);
+      this.hasFTS5 = true;
     } catch {
       // If FTS5 is not compiled in some custom SQLite build, continue gracefully
+      this.hasFTS5 = false;
+    }
+
+    // Initialize base schema version if unset
+    if (this.getSchemaVersion() < 1) {
+      try {
+        this.setSchemaVersion(1);
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -555,16 +614,19 @@ export class SQLiteStorage implements IStorage {
         }
       }
 
-      const words = Array.from(wordSet);
+      const words = Array.from(wordSet)
+        .map((w) => w.replace(/["'^*()\-:+]/g, "").trim())
+        .filter((w) => w.length > 0 && !/^(AND|OR|NOT|NEAR)$/i.test(w));
 
       if (words.length > 0) {
-        const ftsQuery = words.map((w) => `"${w}"*`).join(" OR ");
+        const ftsQuery = words.map((w) => `"${w.replace(/"/g, '""')}"*`).join(" OR ");
         const stmt = scope !== undefined
           ? this.getStatement(`
               SELECT c.id, c.file_path, c.heading, c.content, c.tokens, c.scope
               FROM ai_knowledge_fts f
               JOIN ai_knowledge_chunks c ON c.id = f.rowid
               WHERE ai_knowledge_fts MATCH ? AND c.scope = ?
+              ORDER BY bm25(ai_knowledge_fts)
               LIMIT ?
             `)
           : this.getStatement(`
@@ -572,6 +634,7 @@ export class SQLiteStorage implements IStorage {
               FROM ai_knowledge_fts f
               JOIN ai_knowledge_chunks c ON c.id = f.rowid
               WHERE ai_knowledge_fts MATCH ?
+              ORDER BY bm25(ai_knowledge_fts)
               LIMIT ?
             `);
 

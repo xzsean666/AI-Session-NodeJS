@@ -177,4 +177,35 @@ describe("SQLiteStorage", () => {
 
     storage.close();
   });
+
+  it("exposes raw database, tracks schema version, enables FTS5 bm25 ordering, and sanitizes operators", () => {
+    const storage = new SQLiteStorage({ dbPath: ":memory:" });
+    expect(storage.getRawDatabase()).toBeTruthy();
+    expect(storage.getSchemaVersion()).toBeGreaterThanOrEqual(1);
+    expect(storage.supportsFTS5()).toBe(true);
+    expect(storage.getKnowledgeStats()).toEqual({
+      indexedFiles: 0,
+      chunks: 0,
+      hasFTS5: true,
+    });
+
+    storage.saveChunks("docs/ranking.md", [
+      {
+        heading: "docs/ranking.md > General Overview",
+        content: "This section mentions refund once in passing.",
+        tokens: 10,
+      },
+      {
+        heading: "docs/ranking.md > Refund Policy",
+        content: "Refund refund refund rules: full refund within 7 days.",
+        tokens: 15,
+      },
+    ]);
+
+    const ranked = storage.searchChunks("refund OR NOT \"bad*\"", 5);
+    expect(ranked.length).toBeGreaterThanOrEqual(1);
+    expect(ranked[0].heading).toContain("Refund Policy");
+
+    storage.close();
+  });
 });

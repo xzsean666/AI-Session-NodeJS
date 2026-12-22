@@ -15,6 +15,27 @@ export interface EndpointTarget {
 
 export type LoadBalanceStrategy = "round-robin" | "random" | "weighted" | "priority";
 
+/**
+ * Unified reasoning / thinking effort level across providers.
+ * - `"none"`: disable reasoning/thinking
+ * - `"low" | "medium" | "high"`: enable reasoning with the requested depth
+ */
+export type ReasoningEffort = "none" | "low" | "medium" | "high";
+
+export interface ReasoningOptions {
+  /** Enable (`true`) or disable (`false`) reasoning/thinking mode. */
+  enabled?: boolean;
+  /** Optional reasoning effort level (OpenAI / NVIDIA NIM / compatible). */
+  effort?: ReasoningEffort;
+  /** Optional explicit thinking token budget (Anthropic / Gemini). */
+  budgetTokens?: number;
+}
+
+/**
+ * Flexible reasoning mode configuration accepted at client, provider, session, or per-call level.
+ */
+export type ReasoningSetting = boolean | ReasoningEffort | ReasoningOptions;
+
 export interface TargetInfo {
   index: number;
   baseUrl: string;
@@ -60,6 +81,11 @@ export interface ProviderConfig {
   headers?: Record<string, string>;
   fetch?: typeof fetch;
   loadBalance?: LoadBalanceOptions;
+  /**
+   * Default reasoning/thinking mode for requests sent through this provider.
+   * Can be overridden per client, session, or chat/stream call.
+   */
+  reasoning?: ReasoningSetting;
   customOptions?: Record<string, unknown>;
 }
 
@@ -98,11 +124,17 @@ export interface ProviderChatRequest {
    * Per-request override for session pinning. Set false to bypass pinning for this specific request.
    */
   pinSession?: boolean;
+  /**
+   * Per-request override for reasoning/thinking mode (`false` disables, `true` enables, or effort/options).
+   */
+  reasoning?: ReasoningSetting;
 }
 
 export interface ProviderChatResponse {
   content: string;
   role: "assistant";
+  /** Optional reasoning/thinking text returned separately from visible content. */
+  reasoning?: string;
   usage?: Usage;
   target?: TargetInfo;
   raw?: unknown;

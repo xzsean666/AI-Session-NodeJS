@@ -5,6 +5,7 @@ import type {
   ProviderChatResponse,
   ProviderChunkResponse,
 } from "../types/provider.js";
+import { resolveReasoningSetting } from "../provider/utils.js";
 
 export interface ResponseCacheOptions {
   /**
@@ -58,6 +59,7 @@ export class ResponseCache {
       system: request.system ?? "",
       temperature: request.temperature,
       maxTokens: request.maxTokens,
+      reasoning: resolveReasoningSetting(request.reasoning),
       messages: request.messages.map((m) => ({ role: m.role, content: m.content })),
     };
 
@@ -83,7 +85,9 @@ export class ResponseCache {
     return {
       role: "assistant",
       content: entry.response.content,
+      reasoning: entry.response.reasoning,
       usage: entry.response.usage ? { ...entry.response.usage } : undefined,
+      target: entry.response.target ? { ...entry.response.target } : undefined,
       raw: {
         ...(typeof entry.response.raw === "object" && entry.response.raw !== null
           ? (entry.response.raw as Record<string, unknown>)
@@ -112,7 +116,9 @@ export class ResponseCache {
       response: {
         role: "assistant",
         content: response.content,
+        reasoning: response.reasoning,
         usage: response.usage ? { ...response.usage } : undefined,
+        target: response.target ? { ...response.target } : undefined,
         raw: response.raw,
       },
       expiresAt,
@@ -211,9 +217,10 @@ export class CachedProvider implements IProvider {
 
   async chatStream(request: ProviderChatRequest): Promise<AsyncIterable<ProviderChunkResponse>> {
     const noCache = Boolean(request.customOptions?.noCache);
-    const key = this.cache.generateKey(request, this.protocol);
+    let key: string | undefined;
 
     if (!noCache) {
+      key = this.cache.generateKey(request, this.protocol);
       const cached = this.cache.get(key);
       if (cached) {
         return (async function* () {
@@ -225,6 +232,7 @@ export class CachedProvider implements IProvider {
               delta: text.slice(i, i + chunkSize),
               role: "assistant",
               done: false,
+              target: cached.target,
               raw: { cached: true },
             };
           }
@@ -233,6 +241,7 @@ export class CachedProvider implements IProvider {
             role: "assistant",
             done: true,
             usage: cached.usage,
+            target: cached.target,
             raw: { cached: true },
           };
         })();
@@ -245,6 +254,7 @@ export class CachedProvider implements IProvider {
     return (async function* () {
       let accumulatedContent = "";
       let finalUsage = undefined;
+      let finalTarget = undefined;
       let finalRaw = undefined;
 
       for await (const chunk of underlyingStream) {
@@ -252,17 +262,21 @@ export class CachedProvider implements IProvider {
         if (chunk.usage) {
           finalUsage = chunk.usage;
         }
+        if (chunk.target) {
+          finalTarget = chunk.target;
+        }
         if (chunk.raw) {
           finalRaw = chunk.raw;
         }
         yield chunk;
       }
 
-      if (!noCache && accumulatedContent.length > 0) {
+      if (!noCache && key && accumulatedContent.length > 0) {
         cache.set(key, {
           role: "assistant",
           content: accumulatedContent,
           usage: finalUsage,
+          target: finalTarget,
           raw: finalRaw,
         });
       }

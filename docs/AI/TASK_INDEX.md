@@ -18,5 +18,13 @@
 | [TASK-012](tasks/TASK-012.md) | 实现 SQLite 原生持久化存储 (SQLiteStorage) 与 FTS5 支持 | TASK-004, TASK-011 | DONE |
 | [TASK-013](tasks/TASK-013.md) | 实现 Markdown/代码知识库、增量缓存与动态 RAG 检索 | TASK-012 | DONE |
 | [TASK-014](tasks/TASK-014.md) | 实现多节点负载均衡下的 Session Pinning（会话亲和性与 API 端点锁定） | TASK-008, TASK-011 | DONE |
+| [TASK-015](tasks/TASK-015.md) | 定义持久记忆核心类型体系、Scoped Tag 权限模型与 `IMemoryStorage` 接口 | 无 | DONE |
+| [TASK-021](tasks/TASK-021.md) | 存量代码审计优化专项（SQLite BM25/连接复用、LRU 漏淘汰、Cache 短路、Abort 清理、上下文构建去重） | 无 | DONE |
+| [TASK-016](tasks/TASK-016.md) | 实现 `SQLiteMemoryStorage`（双索引 + BM25 + 降级探测）与 `InMemoryMemoryStorage` | TASK-015, TASK-021 | DONE |
+| [TASK-017](tasks/TASK-017.md) | 实现 `MemoryStreamFilter` 流式零泄露状态机与 `MemoryExtractor`（`inline` 默认 + `async` 槽位） | TASK-015 | DONE |
+| [TASK-018](tasks/TASK-018.md) | 实现 `MemoryRetriever`（三路 RRF + IDF + 分级衰减 + 硬上限）与 `MemoryManager` 全生命周期维护 | TASK-016, TASK-017 | DONE |
+| [TASK-019](tasks/TASK-019.md) | 集成 `Session` / `AIClient`（Flag 启动、KV Cache 友好注入、串行队列与零泄露持久化） | TASK-018, TASK-021 | DONE |
+| [TASK-020](tasks/TASK-020.md) | 安全加固（OWASP ASI06）、1000+ Fuzz 测试、LOCOMO 风格回放与千级记忆性能基准验证 | TASK-019 | DONE |
+| [TASK-022](tasks/TASK-022.md) | 完成公共导出、示例、README、`ARCHITECTURE.md`、ADR-013/014 与 Phase 3 扩展指南 | TASK-020 | DONE |
 
-全部任务均已完成并通过全量验证。
+TASK-001 ~ TASK-022 已全部完成并通过测试验证；完整设计基线见 [PERSISTENT_MEMORY_PLAN.md](PERSISTENT_MEMORY_PLAN.md)。

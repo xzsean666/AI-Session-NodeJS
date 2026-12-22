@@ -61,6 +61,28 @@ export class CachedStorage implements IStorage {
     return structuredClone(session);
   }
 
+  private setCacheEntry(key: string, session: SessionData): void {
+    if (this.maxSessions <= 0) {
+      return;
+    }
+    const expiresAt = this.defaultTtlMs > 0 ? Date.now() + this.defaultTtlMs : 0;
+
+    if (this.memoryCache.has(key)) {
+      this.memoryCache.delete(key);
+    } else {
+      while (this.memoryCache.size >= this.maxSessions) {
+        const oldestKey = this.memoryCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.memoryCache.delete(oldestKey);
+      }
+    }
+
+    this.memoryCache.set(key, {
+      session: this.cloneSession(session),
+      expiresAt,
+    });
+  }
+
   getUnderlyingStorage(): IStorage {
     return this.underlying;
   }
@@ -85,20 +107,7 @@ export class CachedStorage implements IStorage {
     }
 
     const key = this.getCacheKey(session.userId, session.sessionId);
-    const expiresAt = this.defaultTtlMs > 0 ? Date.now() + this.defaultTtlMs : 0;
-
-    // Maintain LRU size
-    if (this.memoryCache.size >= this.maxSessions && !this.memoryCache.has(key)) {
-      const oldestKey = this.memoryCache.keys().next().value;
-      if (oldestKey !== undefined) {
-        this.memoryCache.delete(oldestKey);
-      }
-    }
-
-    this.memoryCache.set(key, {
-      session: this.cloneSession(session),
-      expiresAt,
-    });
+    this.setCacheEntry(key, session);
 
     await this.underlying.saveSession(session);
   }
@@ -124,11 +133,7 @@ export class CachedStorage implements IStorage {
     // Cache miss -> read from underlying storage
     const session = await this.underlying.loadSession(userId, sessionId);
     if (session) {
-      const expiresAt = this.defaultTtlMs > 0 ? Date.now() + this.defaultTtlMs : 0;
-      this.memoryCache.set(key, {
-        session: this.cloneSession(session),
-        expiresAt,
-      });
+      this.setCacheEntry(key, session);
       return this.cloneSession(session);
     }
 
@@ -141,12 +146,7 @@ export class CachedStorage implements IStorage {
     }
 
     const key = this.getCacheKey(session.userId, session.sessionId);
-    const expiresAt = this.defaultTtlMs > 0 ? Date.now() + this.defaultTtlMs : 0;
-
-    this.memoryCache.set(key, {
-      session: this.cloneSession(session),
-      expiresAt,
-    });
+    this.setCacheEntry(key, session);
 
     await this.underlying.updateSession(session);
   }

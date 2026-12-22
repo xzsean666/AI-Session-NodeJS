@@ -7,7 +7,12 @@ import type {
   ChatMessage,
 } from "../types/provider.js";
 import { ProviderError, InvalidRequestError } from "../types/errors.js";
-import { handleProviderHttpError, iterateSSEEvents, fetchWithRetry } from "./utils.js";
+import {
+  handleProviderHttpError,
+  iterateSSEEvents,
+  fetchWithRetry,
+  resolveReasoningSetting,
+} from "./utils.js";
 import { ProviderManager } from "./provider-manager.js";
 
 /**
@@ -87,7 +92,8 @@ export class OpenAICompatibleProvider implements IProvider {
     delete (customOptions as Record<string, unknown>).maxRetries;
     delete (customOptions as Record<string, unknown>).retryDelayMs;
 
-    const payload = {
+    const reasoningSetting = resolveReasoningSetting(request.reasoning ?? this.config.reasoning);
+    const payload: Record<string, unknown> = {
       model,
       messages: this.buildMessages(request),
       temperature: request.temperature,
@@ -95,6 +101,15 @@ export class OpenAICompatibleProvider implements IProvider {
       stream: false,
       ...customOptions,
     };
+    if (reasoningSetting && payload.reasoning_effort === undefined) {
+      if (!reasoningSetting.enabled) {
+        payload.reasoning_effort = "none";
+      } else if (reasoningSetting.effort) {
+        payload.reasoning_effort = reasoningSetting.effort;
+      } else {
+        payload.reasoning_effort = "medium";
+      }
+    }
 
     let response: Response;
     try {
@@ -136,13 +151,15 @@ export class OpenAICompatibleProvider implements IProvider {
     }
 
     const choice = data.choices?.[0];
-    const reasoning =
+    const reasoningDisabled = reasoningSetting?.enabled === false;
+    const rawReasoning =
       choice?.message?.reasoning_content ||
       choice?.message?.reasoning ||
       undefined;
+    const reasoning = reasoningDisabled ? undefined : rawReasoning;
     const content =
       choice?.message?.content ||
-      reasoning ||
+      (reasoningDisabled ? "" : rawReasoning) ||
       "";
     if (reasoning && typeof data === "object" && data !== null) {
       (data as any).reasoning = reasoning;
@@ -158,6 +175,7 @@ export class OpenAICompatibleProvider implements IProvider {
     return {
       role: "assistant",
       content,
+      reasoning,
       usage,
       raw: data,
     };
@@ -182,7 +200,9 @@ export class OpenAICompatibleProvider implements IProvider {
     delete (customOptions as Record<string, unknown>).maxRetries;
     delete (customOptions as Record<string, unknown>).retryDelayMs;
 
-    const payload = {
+    const reasoningSetting = resolveReasoningSetting(request.reasoning ?? this.config.reasoning);
+    const reasoningDisabled = reasoningSetting?.enabled === false;
+    const payload: Record<string, unknown> = {
       model,
       messages: this.buildMessages(request),
       temperature: request.temperature,
@@ -191,6 +211,15 @@ export class OpenAICompatibleProvider implements IProvider {
       stream_options: { include_usage: true },
       ...customOptions,
     };
+    if (reasoningSetting && payload.reasoning_effort === undefined) {
+      if (!reasoningSetting.enabled) {
+        payload.reasoning_effort = "none";
+      } else if (reasoningSetting.effort) {
+        payload.reasoning_effort = reasoningSetting.effort;
+      } else {
+        payload.reasoning_effort = "medium";
+      }
+    }
 
     let response: Response;
     try {
@@ -257,7 +286,9 @@ export class OpenAICompatibleProvider implements IProvider {
 
         const choice = parsed.choices?.[0];
         const deltaContent = choice?.delta?.content ?? "";
-        const deltaReasoning = choice?.delta?.reasoning_content ?? choice?.delta?.reasoning ?? "";
+        const deltaReasoning = reasoningDisabled
+          ? ""
+          : (choice?.delta?.reasoning_content ?? choice?.delta?.reasoning ?? "");
         const finishReason = choice?.finish_reason;
         const isDone = Boolean(finishReason && finishReason !== "null");
 

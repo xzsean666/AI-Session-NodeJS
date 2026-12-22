@@ -185,3 +185,44 @@ History 记录完整事实，Context 是发给模型的临时视图。在多轮�
    - `KnowledgeManager` 智能记忆 TOC 纲要，未改动知识库在多轮对话中免除重复读取 Chunk 实体。
    - `CachedProvider` 在请求前后复用生成的哈希 Key，消除二次 SHA-256 签名开销。
    - `iterateSSEEvents` 采用基于 `indexOf('\n')` 的行游标切分，降低高频流式包的正则拆分开销。
+
+---
+
+## 12. 持久记忆系统架构（已实现并验证，TASK-015 ~ TASK-022）
+
+> 详细决策依据见 [PERSISTENT_MEMORY_PLAN.md](PERSISTENT_MEMORY_PLAN.md) 与 ADR-013 / ADR-014。
+
+### 12.1 目标模块与数据流
+
+```text
+Session (memory flag: true | string[] | SessionMemoryOptions)
+    │
+    ├── [读路径] MemoryRetriever
+    │       ├── 短句/指代追问扩展
+    │       ├── Scoped Tag 过滤 (readTags, status='active', 可选 lookbackDays)
+    │       ├── 通道 A: ai_memory_keywords 倒排 (精确/前缀 + 中文2字词 + IDF 降权)
+    │       ├── 通道 B: ai_memories_fts BM25 (ORDER BY bm25(), 无 FTS5 时自动降级)
+    │       ├── 通道 C: 可选 vectorSearch 插件槽位
+    │       └── RRF(k=60) → 分级 Ebbinghaus 衰减 → minScore / topK / maxTopK / maxMemoryTokens
+    │                 │
+    │                 ▼
+    │       <retrieved_memory_context> 临时容器 (默认 ephemeral-context，不落历史，保护 Prefix Cache)
+    │
+    ├── [生成与过滤] Provider (静态提取指令在 System 尾段，inline 模式强制 noCache: true)
+    │       └── MemoryStreamFilter / stripMemoryBlock (剥离 <<<AI_MEMORY>>>...<<<END_AI_MEMORY>>>)
+    │                 ├── 干净回复 → 客户端 / sessionData.messages
+    │                 └── 隐藏 JSON → MemoryExtractor (OWASP 写校验 + Fail-Open)
+    │                                       │
+    └── [写与维护] MemoryManager (串行队列 + flush/close 排空)
+            ├── 权限门禁 (allowSharedWrite 默认 false; 跨 scope 独立 memory_id)
+            ├── 幂等 + L1 去重 (content_hash / Jaccard) + L2 可选 supersede 演进链
+            ├── 容量修剪 (maxEntriesPerTag) + 单 (scope, tag) 分区 consolidate()
+            └── IMemoryStorage (SQLiteMemoryStorage 共享 node:sqlite / InMemory / 未来 D1)
+```
+
+### 12.2 计划新增 SQLite 表族（与现有 `ai_knowledge_*` 物理隔离）
+- `ai_memories`：主记录（`scope`、`summary`、`kind`、`importance`、`pinned`、`status`、`supersedes_id`、`content_hash`、`source_msg_id`、`hit_count`、`last_accessed_at`）
+- `ai_memory_tags`：多 Tag 多对多关联表（按 `(memory_id, scope, tag)` 主键）
+- `ai_memory_keywords`：归一化关键词倒排索引表（解决中文 2 字词与 ID/错误码盲区）
+- `ai_memories_fts`：FTS5 虚表（`bm25()` 排序；运行前探测可用性）
+- `ai_memory_events`：维护与演进审计日志表（`add | merge | supersede | prune | archive | delete | consolidate`）
