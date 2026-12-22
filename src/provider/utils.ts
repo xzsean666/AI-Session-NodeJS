@@ -471,12 +471,21 @@ export async function* iterateSSEEvents(
       }
     }
 
-    // Flush any remaining buffer if it ends with data
+    // Flush any remaining event or unterminated `data:` line when stream closes without a trailing blank line
     if (buffer.trim().length > 0) {
-      if (buffer.startsWith("data:")) {
-        const val = buffer.slice(5).trim();
-        yield { data: val };
+      const trimmed = buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
+      if (trimmed.startsWith("data:")) {
+        let val = trimmed.slice(5);
+        if (val.startsWith(" ")) val = val.slice(1);
+        currentEvent.data = currentEvent.data !== undefined ? `${currentEvent.data}\n${val}` : val;
       }
+    }
+    if (currentEvent.data !== undefined) {
+      yield {
+        data: currentEvent.data,
+        event: currentEvent.event,
+        id: currentEvent.id,
+      };
     }
   } finally {
     reader.releaseLock();

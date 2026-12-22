@@ -36,11 +36,14 @@ import { LoadBalancedProvider } from "../provider/load-balanced-provider.js";
 import { InvalidRequestError } from "../types/errors.js";
 import { parseTolerantMemoryJson } from "../memory/memory-extractor.js";
 import { SessionStream, type SessionStreamFinalResult } from "./session-stream.js";
-import {
+import type {
+  KnowledgeConfig,
   KnowledgeManager,
-  type KnowledgeConfig,
-  type SyncResult,
+  SyncResult,
 } from "../knowledge/knowledge-manager.js";
+import type { ToolCall } from "../types/message.js";
+
+export type KnowledgeFactory = (config: KnowledgeConfig, storage: IStorage) => KnowledgeManager;
 import {
   DEFAULT_MEMORY_DEFAULTS,
   type MemoryHooks,
@@ -72,6 +75,16 @@ export interface SessionContextBuilder {
  * Session manages conversational state, persistence, and interactions for a single user/session.
  */
 export class Session {
+  private static defaultKnowledgeFactory?: KnowledgeFactory;
+
+  /**
+   * Registers the default `KnowledgeManager` factory used when `system` is a `KnowledgeConfig`.
+   * Automatically called by the main `ai-session` entrypoint so `ai-session/core` stays free of `node:fs`.
+   */
+  static registerKnowledgeFactory(factory: KnowledgeFactory): void {
+    Session.defaultKnowledgeFactory = factory;
+  }
+
   public readonly userId: string;
   public readonly sessionId: string;
   private storage: IStorage;
@@ -89,6 +102,7 @@ export class Session {
   private data?: SessionData;
   private knowledgeManager?: KnowledgeManager;
   private initialKnowledgeConfig?: KnowledgeConfig;
+  private knowledgeFactory?: KnowledgeFactory;
   private memoryManager?: MemoryManager;
   private sessionMemoryOptions?: SessionMemoryOptions;
   private resolvedMemoryTags?: ResolvedSessionTags;
@@ -128,6 +142,7 @@ export class Session {
     storage: IStorage;
     provider: IProvider;
     contextBuilder?: SessionContextBuilder;
+    knowledgeFactory?: KnowledgeFactory;
   }) {
     if (!options.userId || !options.sessionId) {
       throw new InvalidRequestError("Session requires non-empty userId and sessionId");
@@ -192,14 +207,21 @@ export class Session {
       }
     }
 
+    this.knowledgeFactory = options.knowledgeFactory;
     const rawSystem = options.system;
     if (
       rawSystem &&
       typeof rawSystem === "object" &&
       ("path" in rawSystem || "files" in rawSystem || "content" in rawSystem)
     ) {
+      const factory = this.knowledgeFactory ?? Session.defaultKnowledgeFactory;
+      if (!factory) {
+        throw new InvalidRequestError(
+          "KnowledgeConfig requires a registered KnowledgeManager factory; import from 'ai-session' or pass options.knowledgeFactory"
+        );
+      }
       this.initialKnowledgeConfig = rawSystem;
-      this.knowledgeManager = new KnowledgeManager(rawSystem, this.storage);
+      this.knowledgeManager = factory(rawSystem, this.storage);
     } else if (typeof rawSystem === "string") {
       this.initialSystem = rawSystem;
     }
@@ -1125,6 +1147,7 @@ export class Session {
       return (async function* () {
         let fullContent = "";
         let finalUsage;
+        let finalToolCalls: ToolCall[] | undefined;
         let finalTarget: TargetInfo | undefined;
         let lastRaw: unknown;
         let wasCached = false;
@@ -1135,6 +1158,9 @@ export class Session {
           for await (const chunk of stream) {
             if (chunk.usage) {
               finalUsage = chunk.usage;
+            }
+            if (chunk.toolCalls && chunk.toolCalls.length > 0) {
+              finalToolCalls = chunk.toolCalls;
             }
             if (chunk.target) {
               finalTarget = chunk.target;
@@ -1151,7 +1177,7 @@ export class Session {
               if (safeDelta) {
                 fullContent += safeDelta;
               }
-              if (safeDelta || chunk.reasoning || chunk.done || chunk.usage) {
+              if (safeDelta || chunk.reasoning || chunk.done || chunk.usage || chunk.toolCalls?.length) {
                 yield {
                   ...chunk,
                   delta: safeDelta,
@@ -1190,6 +1216,7 @@ export class Session {
               id: self.generateId(),
               role: "assistant",
               content: fullContent,
+              toolCalls: finalToolCalls,
               createdAt: Date.now(),
             };
 
@@ -1642,6 +1669,7 @@ export class Session {
       storage: this.storage,
       provider: this.provider,
       contextBuilder: this.contextBuilder,
+      knowledgeFactory: this.knowledgeFactory,
     });
   }
 

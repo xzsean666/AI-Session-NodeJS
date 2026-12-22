@@ -19,7 +19,20 @@ export async function summarizeConversation(
   }
 
   const conversationText = olderMessages
-    .map((m) => `${m.role.toUpperCase()}: ${extractTextFromContent(m.content)}`)
+    .map((m) => {
+      const text = extractTextFromContent(m.content);
+      if (m.role === "tool") {
+        const label = m.name || m.toolCallId || "tool";
+        return `TOOL (${label}): ${text}`;
+      }
+      if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
+        const calls = m.toolCalls
+          .map((tc) => `${tc.name}(${tc.rawArguments ?? JSON.stringify(tc.arguments ?? {})})`)
+          .join(", ");
+        return text ? `ASSISTANT: ${text} [tool_calls: ${calls}]` : `ASSISTANT: [tool_calls: ${calls}]`;
+      }
+      return `${m.role.toUpperCase()}: ${text}`;
+    })
     .join("\n\n");
 
   const promptContent = previousSummary

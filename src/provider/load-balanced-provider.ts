@@ -598,6 +598,81 @@ export class LoadBalancedProvider implements IProvider {
     return this.chooseIndexByStrategy(available);
   }
 
+  /**
+   * Shared failover classifier for both `chat()` and `chatStream()` to prevent drift.
+   * Returns `true` when the error is retryable on another target (and records cooldown/hooks).
+   */
+  private handleAttemptError(
+    err: unknown,
+    target: EndpointTarget,
+    targetIndex: number,
+    triedIndices: Set<number>,
+    sessionId?: string
+  ): boolean {
+    if (err instanceof Error && err.name === "AbortError") {
+      return false;
+    }
+
+    if (err instanceof RateLimitError) {
+      this.recordTargetFailure(targetIndex, err);
+      this.markCooldown(targetIndex, this.cooldownMs);
+      safeInvokeHook(this.hooks?.onFailover, {
+        protocol: target.protocol ?? this.protocol,
+        sessionId,
+        fromIndex: targetIndex,
+        fromBaseUrl: target.baseUrl,
+        statusCode: err.statusCode,
+        reason: "rate_limit",
+        error: err,
+      });
+      this.logger?.warn?.("Failover after rate limit", {
+        targetIndex,
+        baseUrl: target.baseUrl,
+        sessionId,
+      });
+      return true;
+    }
+
+    if (err instanceof AuthenticationError && this.failoverOnAuthError) {
+      const hasAlternateKey = this.targets.some(
+        (t, idx) => idx !== targetIndex && !triedIndices.has(idx) && t.apiKey !== target.apiKey
+      );
+      this.recordTargetFailure(targetIndex, err);
+      if (hasAlternateKey) {
+        this.markCooldown(targetIndex, this.cooldownMs);
+        safeInvokeHook(this.hooks?.onFailover, {
+          protocol: target.protocol ?? this.protocol,
+          sessionId,
+          fromIndex: targetIndex,
+          fromBaseUrl: target.baseUrl,
+          statusCode: err.statusCode,
+          reason: "auth_error",
+          error: err,
+        });
+        return true;
+      }
+      return false;
+    }
+
+    if (err instanceof ProviderError && (err.statusCode === undefined || err.statusCode >= 500)) {
+      this.recordTargetFailure(targetIndex, err);
+      this.markCooldown(targetIndex, this.cooldownMs);
+      safeInvokeHook(this.hooks?.onFailover, {
+        protocol: target.protocol ?? this.protocol,
+        sessionId,
+        fromIndex: targetIndex,
+        fromBaseUrl: target.baseUrl,
+        statusCode: err.statusCode,
+        reason: err.statusCode === undefined ? "network_error" : "server_error",
+        error: err,
+      });
+      return true;
+    }
+
+    this.recordTargetFailure(targetIndex, err);
+    return false;
+  }
+
   async chat(request: ProviderChatRequest): Promise<ProviderChatResponse> {
     const sessionId = request.sessionId;
     const requestedTarget = request.pinnedTarget;
@@ -644,75 +719,9 @@ export class LoadBalancedProvider implements IProvider {
         return res;
       } catch (err: unknown) {
         lastError = err;
-
-        if (err instanceof Error && err.name === "AbortError") {
-          throw err;
-        }
-
-        // 429 RateLimit -> mark cooldown and try next target
-        if (err instanceof RateLimitError) {
-          this.recordTargetFailure(targetIndex, err);
-          this.markCooldown(targetIndex, this.cooldownMs);
-          safeInvokeHook(this.hooks?.onFailover, {
-            protocol: target.protocol ?? this.protocol,
-            sessionId,
-            fromIndex: targetIndex,
-            fromBaseUrl: target.baseUrl,
-            statusCode: err.statusCode,
-            reason: "rate_limit",
-            error: err,
-          });
-          this.logger?.warn?.("Failover after rate limit", {
-            targetIndex,
-            baseUrl: target.baseUrl,
-            sessionId,
-          });
+        if (this.handleAttemptError(err, target, targetIndex, triedIndices, sessionId)) {
           continue;
         }
-
-        // 401/403 Auth failure -> failover only if another untried target has a distinct API key
-        if (err instanceof AuthenticationError && this.failoverOnAuthError) {
-          const hasAlternateKey = this.targets.some(
-            (t, idx) => idx !== targetIndex && !triedIndices.has(idx) && t.apiKey !== target.apiKey
-          );
-          if (hasAlternateKey) {
-            this.recordTargetFailure(targetIndex, err);
-            this.markCooldown(targetIndex, this.cooldownMs);
-            safeInvokeHook(this.hooks?.onFailover, {
-              protocol: target.protocol ?? this.protocol,
-              sessionId,
-              fromIndex: targetIndex,
-              fromBaseUrl: target.baseUrl,
-              statusCode: err.statusCode,
-              reason: "auth_error",
-              error: err,
-            });
-            continue;
-          }
-          this.recordTargetFailure(targetIndex, err);
-          throw err;
-        }
-
-        // 5xx Server Error or Network/Timeout failure -> mark cooldown and try next target
-        if (err instanceof ProviderError) {
-          if (err.statusCode === undefined || err.statusCode >= 500) {
-            this.recordTargetFailure(targetIndex, err);
-            this.markCooldown(targetIndex, this.cooldownMs);
-            safeInvokeHook(this.hooks?.onFailover, {
-              protocol: target.protocol ?? this.protocol,
-              sessionId,
-              fromIndex: targetIndex,
-              fromBaseUrl: target.baseUrl,
-              statusCode: err.statusCode,
-              reason: err.statusCode === undefined ? "network_error" : "server_error",
-              error: err,
-            });
-            continue;
-          }
-        }
-
-        this.recordTargetFailure(targetIndex, err);
-        // Other non-retryable errors (e.g. 400 Bad Request)
         throw err;
       }
     }
@@ -774,66 +783,9 @@ export class LoadBalancedProvider implements IProvider {
         })();
       } catch (err: unknown) {
         lastError = err;
-
-        if (err instanceof Error && err.name === "AbortError") {
-          throw err;
-        }
-
-        if (err instanceof RateLimitError) {
-          this.recordTargetFailure(targetIndex, err);
-          this.markCooldown(targetIndex, this.cooldownMs);
-          safeInvokeHook(this.hooks?.onFailover, {
-            protocol: target.protocol ?? this.protocol,
-            sessionId,
-            fromIndex: targetIndex,
-            fromBaseUrl: target.baseUrl,
-            statusCode: err.statusCode,
-            reason: "rate_limit",
-            error: err,
-          });
+        if (this.handleAttemptError(err, target, targetIndex, triedIndices, sessionId)) {
           continue;
         }
-
-        if (err instanceof AuthenticationError && this.failoverOnAuthError) {
-          const hasAlternateKey = this.targets.some(
-            (t, idx) => idx !== targetIndex && !triedIndices.has(idx) && t.apiKey !== target.apiKey
-          );
-          if (hasAlternateKey) {
-            this.recordTargetFailure(targetIndex, err);
-            this.markCooldown(targetIndex, this.cooldownMs);
-            safeInvokeHook(this.hooks?.onFailover, {
-              protocol: target.protocol ?? this.protocol,
-              sessionId,
-              fromIndex: targetIndex,
-              fromBaseUrl: target.baseUrl,
-              statusCode: err.statusCode,
-              reason: "auth_error",
-              error: err,
-            });
-            continue;
-          }
-          this.recordTargetFailure(targetIndex, err);
-          throw err;
-        }
-
-        if (err instanceof ProviderError) {
-          if (err.statusCode === undefined || err.statusCode >= 500) {
-            this.recordTargetFailure(targetIndex, err);
-            this.markCooldown(targetIndex, this.cooldownMs);
-            safeInvokeHook(this.hooks?.onFailover, {
-              protocol: target.protocol ?? this.protocol,
-              sessionId,
-              fromIndex: targetIndex,
-              fromBaseUrl: target.baseUrl,
-              statusCode: err.statusCode,
-              reason: err.statusCode === undefined ? "network_error" : "server_error",
-              error: err,
-            });
-            continue;
-          }
-        }
-
-        this.recordTargetFailure(targetIndex, err);
         throw err;
       }
     }

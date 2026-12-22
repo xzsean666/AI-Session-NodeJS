@@ -55,6 +55,12 @@ export * from "./context/context-manager.js";
 export * from "./compact/compact-strategy.js";
 
 // Session & Client
+import { KnowledgeManager } from "./knowledge/knowledge-manager.js";
+import { Session } from "./session/session.js";
+
+// Auto-register Node.js KnowledgeManager factory so `ai-session/core` stays free of `node:fs`
+Session.registerKnowledgeFactory((cfg, storage) => new KnowledgeManager(cfg, storage));
+
 export * from "./session/session.js";
 export * from "./session/session-stream.js";
 export * from "./client/ai-client.js";

@@ -176,7 +176,18 @@ export class ContextManager implements SessionContextBuilder {
     let compactedCount = this.getCompactedCount(session);
 
     if (this.autoCompact && this.shouldCompact(session)) {
-      const compactEnd = session.messages.length - this.keepRecentMessages;
+      let compactEnd = session.messages.length - this.keepRecentMessages;
+      // Never split a single- or multi-round assistant tool-call / tool-result sequence
+      while (
+        compactEnd > compactedCount &&
+        (session.messages[compactEnd]?.role === "tool" ||
+          (session.messages[compactEnd]?.role === "assistant" &&
+            Boolean(session.messages[compactEnd]?.toolCalls?.length) &&
+            session.messages[compactEnd - 1]?.role === "tool"))
+      ) {
+        compactEnd--;
+      }
+
       const olderMessages = session.messages.slice(compactedCount, compactEnd);
 
       if (olderMessages.length > 0) {

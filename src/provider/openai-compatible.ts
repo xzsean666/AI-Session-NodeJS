@@ -325,11 +325,45 @@ export class OpenAICompatibleProvider implements IProvider {
 
     return (async function* () {
       let accumulatedUsage: any = undefined;
+      let lastStopReason: string | undefined;
+      const toolCallBuffers = new Map<
+        number,
+        { id: string; name: string; rawArguments: string }
+      >();
+
+      const buildAssembledToolCalls = (): ToolCall[] | undefined => {
+        if (toolCallBuffers.size === 0) return undefined;
+        return Array.from(toolCallBuffers.entries())
+          .sort((a, b) => a[0] - b[0])
+          .map(([idx, buf]) => {
+            let parsedArgs: Record<string, unknown> = {};
+            try {
+              const parsed = JSON.parse(buf.rawArguments || "{}");
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                parsedArgs = parsed as Record<string, unknown>;
+              }
+            } catch {
+              parsedArgs = {};
+            }
+            return {
+              id: buf.id || `call_${idx}`,
+              name: buf.name,
+              arguments: parsedArgs,
+              rawArguments: buf.rawArguments,
+            };
+          });
+      };
 
       for await (const event of iterateSSEEvents(response.body!)) {
         const trimmed = event.data.trim();
         if (trimmed === "[DONE]") {
-          yield { delta: "", done: true, usage: accumulatedUsage };
+          yield {
+            delta: "",
+            done: true,
+            toolCalls: buildAssembledToolCalls(),
+            stopReason: lastStopReason,
+            usage: accumulatedUsage,
+          };
           return;
         }
 
@@ -355,8 +389,33 @@ export class OpenAICompatibleProvider implements IProvider {
         const deltaReasoning = reasoningDisabled
           ? ""
           : (choice?.delta?.reasoning_content ?? choice?.delta?.reasoning ?? "");
+
+        if (Array.isArray(choice?.delta?.tool_calls)) {
+          for (const tcDelta of choice.delta.tool_calls) {
+            const idx = typeof tcDelta?.index === "number" ? tcDelta.index : 0;
+            const existing = toolCallBuffers.get(idx) ?? {
+              id: "",
+              name: "",
+              rawArguments: "",
+            };
+            if (typeof tcDelta?.id === "string" && tcDelta.id.length > 0) {
+              existing.id = tcDelta.id;
+            }
+            if (typeof tcDelta?.function?.name === "string") {
+              existing.name += tcDelta.function.name;
+            }
+            if (typeof tcDelta?.function?.arguments === "string") {
+              existing.rawArguments += tcDelta.function.arguments;
+            }
+            toolCallBuffers.set(idx, existing);
+          }
+        }
+
         const finishReason = choice?.finish_reason;
         const isDone = Boolean(finishReason && finishReason !== "null");
+        if (isDone) {
+          lastStopReason = String(finishReason);
+        }
 
         if (!deltaContent && !deltaReasoning && !isDone && !parsed.usage) {
           continue;
@@ -365,6 +424,8 @@ export class OpenAICompatibleProvider implements IProvider {
         yield {
           delta: deltaContent,
           reasoning: deltaReasoning || undefined,
+          toolCalls: isDone ? buildAssembledToolCalls() : undefined,
+          stopReason: isDone ? lastStopReason : undefined,
           role: "assistant",
           done: isDone,
           usage: accumulatedUsage,
@@ -372,7 +433,13 @@ export class OpenAICompatibleProvider implements IProvider {
         };
       }
 
-      yield { delta: "", done: true, usage: accumulatedUsage };
+      yield {
+        delta: "",
+        done: true,
+        toolCalls: buildAssembledToolCalls(),
+        stopReason: lastStopReason,
+        usage: accumulatedUsage,
+      };
     })();
   }
 }

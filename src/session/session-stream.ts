@@ -19,6 +19,7 @@ export class SessionStream implements AsyncIterable<ProviderChunkResponse> {
   private reasoningBuffer = "";
   private finalUsage?: Usage;
   private isConsumed = false;
+  private isSettled = false;
   private readonly textListeners: Array<(delta: string) => void> = [];
   private readonly reasoningListeners: Array<(reasoning: string) => void> = [];
   private readonly finishListeners: Array<(result: SessionStreamFinalResult) => void> = [];
@@ -33,6 +34,8 @@ export class SessionStream implements AsyncIterable<ProviderChunkResponse> {
       this.resolveCompletion = resolve;
       this.rejectCompletion = reject;
     });
+    // Prevent UnhandledPromiseRejection when consumers iterate via `for await` and handle errors directly
+    this.completionPromise.catch(() => {});
   }
 
   /**
@@ -100,10 +103,22 @@ export class SessionStream implements AsyncIterable<ProviderChunkResponse> {
       for (const listener of this.finishListeners) {
         listener(result);
       }
+      this.isSettled = true;
       this.resolveCompletion(result);
     } catch (err) {
+      this.isSettled = true;
       this.rejectCompletion(err);
       throw err;
+    } finally {
+      // Ensure `.text()` / `.finalResult()` never hang if consumer exits early via `break` / `return`
+      if (!this.isSettled) {
+        this.isSettled = true;
+        this.resolveCompletion({
+          content: this.textBuffer,
+          reasoning: this.reasoningBuffer.length > 0 ? this.reasoningBuffer : undefined,
+          usage: this.finalUsage,
+        });
+      }
     }
   }
 
@@ -151,20 +166,25 @@ export class SessionStream implements AsyncIterable<ProviderChunkResponse> {
     return new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
-          const { value, done } = await iterator.next();
-          if (done) {
-            if (format === "sse") {
-              controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          while (true) {
+            const { value, done } = await iterator.next();
+            if (done) {
+              if (format === "sse") {
+                controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+              }
+              controller.close();
+              return;
             }
-            controller.close();
-            return;
-          }
 
-          if (format === "text") {
-            if (value.delta) {
-              controller.enqueue(encoder.encode(value.delta));
+            if (format === "text") {
+              if (value.delta) {
+                controller.enqueue(encoder.encode(value.delta));
+                return;
+              }
+              // Keep pulling until a non-empty text delta or stream completion arrives
+              continue;
             }
-          } else if (format === "sse") {
+
             const payload = JSON.stringify({
               delta: value.delta,
               reasoning: value.reasoning,
@@ -172,10 +192,14 @@ export class SessionStream implements AsyncIterable<ProviderChunkResponse> {
               usage: value.usage,
             });
             controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
+            return;
           }
         } catch (err) {
           controller.error(err);
         }
+      },
+      async cancel() {
+        await iterator.return?.();
       },
     });
   }
@@ -202,7 +226,13 @@ export class SessionStream implements AsyncIterable<ProviderChunkResponse> {
             res.write(chunk.delta);
           }
         } else if (format === "sse") {
-          res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+          const payload = JSON.stringify({
+            delta: chunk.delta,
+            reasoning: chunk.reasoning,
+            done: chunk.done,
+            usage: chunk.usage,
+          });
+          res.write(`data: ${payload}\n\n`);
         }
       }
       if (format === "sse") {

@@ -147,6 +147,11 @@ export class GeminiProvider implements IProvider {
                       },
                     });
                   }
+                } else if (url.startsWith("http://") || url.startsWith("https://")) {
+                  this.config.logger?.warn?.(
+                    "Gemini inlineData does not support remote HTTP(S) image_url directly; skipping image part",
+                    { url }
+                  );
                 }
               } else if ("inlineData" in item) {
                 parts.push(item);
@@ -460,6 +465,9 @@ export class GeminiProvider implements IProvider {
 
     return (async function* () {
       let lastUsage: Usage | undefined;
+      let lastStopReason: string | undefined;
+      const toolCalls: ToolCall[] = [];
+
       for await (const event of iterateSSEEvents(response.body!)) {
         const dataStr = event.data?.trim();
         if (!dataStr) continue;
@@ -477,7 +485,21 @@ export class GeminiProvider implements IProvider {
           : [];
         let text = "";
         let thought = "";
-        for (const part of parts) {
+        for (let i = 0; i < parts.length; i++) {
+          const part = parts[i];
+          if (part?.functionCall && typeof part.functionCall.name === "string") {
+            toolCalls.push({
+              id: part.functionCall.id || `gem_call_${toolCalls.length}`,
+              name: part.functionCall.name,
+              arguments:
+                part.functionCall.args &&
+                typeof part.functionCall.args === "object" &&
+                !Array.isArray(part.functionCall.args)
+                  ? (part.functionCall.args as Record<string, unknown>)
+                  : {},
+            });
+            continue;
+          }
           if (typeof part?.text !== "string") continue;
           if (part.thought) {
             thought += part.text;
@@ -487,6 +509,9 @@ export class GeminiProvider implements IProvider {
         }
         const finishReason = candidate?.finishReason;
         const isDone = Boolean(finishReason && finishReason !== "null");
+        if (isDone) {
+          lastStopReason = String(finishReason);
+        }
 
         const usage = parsed.usageMetadata
           ? {
@@ -502,6 +527,8 @@ export class GeminiProvider implements IProvider {
         yield {
           delta: text,
           reasoning: reasoningDisabled ? undefined : (thought || undefined),
+          toolCalls: isDone && toolCalls.length > 0 ? toolCalls : undefined,
+          stopReason: isDone ? lastStopReason : undefined,
           role: "assistant",
           done: isDone,
           usage,
@@ -518,6 +545,8 @@ export class GeminiProvider implements IProvider {
         delta: "",
         role: "assistant",
         done: true,
+        toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+        stopReason: lastStopReason,
         usage: lastUsage,
       };
     })();

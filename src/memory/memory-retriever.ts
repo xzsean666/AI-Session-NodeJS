@@ -45,6 +45,12 @@ export function computeDecayFactor(
   return Math.max(floor, Math.min(1.0, decay));
 }
 
+function escapeMemoryContainerTags(text: string): string {
+  return text.replace(/<\/?retrieved_memory_context>/gi, (match) =>
+    match.replace("<", "&lt;").replace(">", "&gt;")
+  );
+}
+
 /**
  * Formats retrieved memories into an OWASP ASI06 Read-Path untrusted data container.
  */
@@ -59,9 +65,10 @@ export function formatRetrievedMemories(memories: ScoredMemory[]): string {
   for (const item of memories) {
     const m = item.memory;
     const date = new Date(m.updatedAt || m.createdAt).toISOString().slice(0, 10);
-    const tagList = m.tags.map((t) => `${m.scope}:${t}`).join(", ");
+    const tagList = m.tags.map((t) => escapeMemoryContainerTags(`${m.scope}:${t}`)).join(", ");
     const pinBadge = m.pinned ? ", pinned" : "";
-    lines.push(`- [${m.kind}${pinBadge} | ${date} | tags: ${tagList}] ${m.summary}`);
+    const safeSummary = escapeMemoryContainerTags(m.summary);
+    lines.push(`- [${m.kind}${pinBadge} | ${date} | tags: ${tagList}] ${safeSummary}`);
   }
 
   lines.push("</retrieved_memory_context>");

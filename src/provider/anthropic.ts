@@ -406,6 +406,31 @@ export class AnthropicProvider implements IProvider {
     return (async function* () {
       let promptTokens = 0;
       let completionTokens = 0;
+      let stopReason: string | undefined;
+      const toolBlocks = new Map<number, { id: string; name: string; inputJson: string }>();
+
+      const buildAssembledToolCalls = (): ToolCall[] | undefined => {
+        if (toolBlocks.size === 0) return undefined;
+        return Array.from(toolBlocks.entries())
+          .sort((a, b) => a[0] - b[0])
+          .map(([idx, block]) => {
+            let parsedArgs: Record<string, unknown> = {};
+            try {
+              const parsed = JSON.parse(block.inputJson || "{}");
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                parsedArgs = parsed as Record<string, unknown>;
+              }
+            } catch {
+              parsedArgs = {};
+            }
+            return {
+              id: block.id || `toolu_${idx}`,
+              name: block.name,
+              arguments: parsedArgs,
+              rawArguments: block.inputJson || undefined,
+            };
+          });
+      };
 
       for await (const event of iterateSSEEvents(response.body!)) {
         const eventType = event.event || "";
@@ -435,7 +460,33 @@ export class AnthropicProvider implements IProvider {
             (u.cache_creation_input_tokens ?? 0);
         }
 
-        if (parsed.type === "content_block_delta" && parsed.delta?.text) {
+        if (
+          parsed.type === "content_block_start" &&
+          parsed.content_block?.type === "tool_use"
+        ) {
+          const idx = typeof parsed.index === "number" ? parsed.index : toolBlocks.size;
+          const initialInput =
+            parsed.content_block.input &&
+            typeof parsed.content_block.input === "object" &&
+            Object.keys(parsed.content_block.input).length > 0
+              ? JSON.stringify(parsed.content_block.input)
+              : "";
+          toolBlocks.set(idx, {
+            id: parsed.content_block.id || `toolu_${idx}`,
+            name: parsed.content_block.name || "",
+            inputJson: initialInput,
+          });
+        } else if (
+          parsed.type === "content_block_delta" &&
+          parsed.delta?.type === "input_json_delta" &&
+          typeof parsed.delta?.partial_json === "string"
+        ) {
+          const idx = typeof parsed.index === "number" ? parsed.index : 0;
+          const block = toolBlocks.get(idx);
+          if (block) {
+            block.inputJson += parsed.delta.partial_json;
+          }
+        } else if (parsed.type === "content_block_delta" && parsed.delta?.text) {
           yield {
             delta: parsed.delta.text,
             role: "assistant",
@@ -456,8 +507,13 @@ export class AnthropicProvider implements IProvider {
           };
         }
 
-        if (parsed.type === "message_delta" && parsed.usage) {
-          completionTokens = parsed.usage.output_tokens ?? completionTokens;
+        if (parsed.type === "message_delta") {
+          if (parsed.usage) {
+            completionTokens = parsed.usage.output_tokens ?? completionTokens;
+          }
+          if (typeof parsed.delta?.stop_reason === "string") {
+            stopReason = parsed.delta.stop_reason;
+          }
         }
 
         if (parsed.type === "message_stop") {
@@ -465,6 +521,8 @@ export class AnthropicProvider implements IProvider {
             delta: "",
             role: "assistant",
             done: true,
+            toolCalls: buildAssembledToolCalls(),
+            stopReason,
             usage: {
               promptTokens,
               completionTokens,
@@ -481,6 +539,8 @@ export class AnthropicProvider implements IProvider {
         delta: "",
         role: "assistant",
         done: true,
+        toolCalls: buildAssembledToolCalls(),
+        stopReason,
         usage:
           promptTokens > 0 || completionTokens > 0
             ? {

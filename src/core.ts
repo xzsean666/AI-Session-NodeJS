@@ -49,5 +49,7 @@ export * from "./context/token-estimator.js";
 export * from "./context/context-manager.js";
 export * from "./compact/compact-strategy.js";
 
-// Streaming DX
+// Session & Streaming DX (pure runtime-agnostic; register a KnowledgeFactory only if using KnowledgeConfig)
+export * from "./session/session.js";
+export * from "./session/session-helpers.js";
 export * from "./session/session-stream.js";
