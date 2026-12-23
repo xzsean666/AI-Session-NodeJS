@@ -1,25 +1,9 @@
-import { createRequire } from "node:module";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { IStorage, ListSessionsOptions } from "./storage.js";
 import type { SessionData } from "../types/session.js";
 import { ConflictError, SessionNotFoundError, InvalidRequestError, StorageError } from "../types/errors.js";
-
-// Safe node:sqlite import compatible with dual ESM/CJS builds
-function getDatabaseSyncClass(): any {
-  try {
-    const entryPath = typeof __filename !== "undefined"
-      ? __filename
-      : path.join(process.cwd(), "package.json");
-    const req = createRequire(entryPath);
-    const mod = req("node:sqlite");
-    return mod.DatabaseSync;
-  } catch (err: unknown) {
-    throw new StorageError("Failed to load built-in node:sqlite module (requires Node.js >= 22.5.0)", {
-      cause: err,
-    });
-  }
-}
+import { loadNodeSqlite } from "./sqlite-utils.js";
 
 export interface SQLiteStorageOptions {
   /**
@@ -50,7 +34,7 @@ export class SQLiteStorage implements IStorage {
     }
 
     try {
-      const DatabaseSync = getDatabaseSyncClass();
+      const DatabaseSync = loadNodeSqlite();
       this.db = new DatabaseSync(this.dbPath);
     } catch (err: unknown) {
       throw new StorageError(`Failed to initialize SQLite database at ${this.dbPath}`, {
@@ -129,7 +113,8 @@ export class SQLiteStorage implements IStorage {
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (user_id, session_id)
       );
-      CREATE INDEX IF NOT EXISTS idx_sessions_updated ON ai_sessions(updated_at);
+      CREATE INDEX IF NOT EXISTS idx_sessions_user_updated ON ai_sessions(user_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_sessions_user_created ON ai_sessions(user_id, created_at DESC);
     `);
 
     // 1b. Append-only normalized message rows table (O(delta) appends, backwards-compatible with legacy JSON)
@@ -239,29 +224,38 @@ export class SQLiteStorage implements IStorage {
 
     let startSeq = 0;
     let canAppend = false;
+    const serialized = new Array<string | undefined>(messages.length);
 
     if (existingCount === 0) {
       canAppend = true;
       startSeq = 0;
     } else if (messages.length >= existingCount && maxSeq === existingCount - 1) {
-      const lastRow = this.getStatement(`
-        SELECT id FROM ai_session_messages WHERE user_id = ? AND session_id = ? AND seq = ?
-      `).get(userId, sessionId, existingCount - 1) as { id?: string } | undefined;
-      const firstRow =
-        existingCount > 1
-          ? (this.getStatement(`
-              SELECT id FROM ai_session_messages WHERE user_id = ? AND session_id = ? AND seq = 0
-            `).get(userId, sessionId) as { id?: string } | undefined)
-          : lastRow;
+      const existingRows = this.getStatement(`
+        SELECT seq, id, payload FROM ai_session_messages
+        WHERE user_id = ? AND session_id = ?
+        ORDER BY seq ASC
+      `).all(userId, sessionId) as Array<{ seq: number; id: string; payload: string }>;
 
-      const lastMsgId = messages[existingCount - 1]?.id;
-      const firstMsgId = messages[0]?.id;
-      if (
-        Boolean(lastMsgId) &&
-        Boolean(firstMsgId) &&
-        lastRow?.id === lastMsgId &&
-        firstRow?.id === firstMsgId
-      ) {
+      let prefixMatches = existingRows.length === existingCount;
+      if (prefixMatches) {
+        for (let i = 0; i < existingCount; i++) {
+          const row = existingRows[i];
+          const msg = messages[i];
+          const msgId = msg?.id ?? "";
+          if (row.seq !== i || row.id !== msgId) {
+            prefixMatches = false;
+            break;
+          }
+          const payload = JSON.stringify(msg);
+          serialized[i] = payload;
+          if (row.payload !== payload) {
+            prefixMatches = false;
+            break;
+          }
+        }
+      }
+
+      if (prefixMatches) {
         canAppend = true;
         startSeq = existingCount;
       }
@@ -276,13 +270,14 @@ export class SQLiteStorage implements IStorage {
 
     for (let seq = startSeq; seq < messages.length; seq++) {
       const msg = messages[seq];
+      const payload = serialized[seq] ?? JSON.stringify(msg);
       insertStmt.run(
         userId,
         sessionId,
         seq,
         msg.id ?? "",
         msg.role ?? "user",
-        JSON.stringify(msg),
+        payload,
         typeof msg.createdAt === "number" ? msg.createdAt : Date.now()
       );
     }
@@ -306,10 +301,10 @@ export class SQLiteStorage implements IStorage {
 
     try {
       this.runInTransaction(() => {
-        const exists = this.getStatement(`
-          SELECT 1 FROM ai_sessions WHERE user_id = ? AND session_id = ?
-        `).get(userId, sessionId);
-        if (!exists) {
+        const row = this.getStatement(`
+          SELECT data FROM ai_sessions WHERE user_id = ? AND session_id = ?
+        `).get(userId, sessionId) as { data?: string } | undefined;
+        if (!row) {
           throw new SessionNotFoundError(userId, sessionId);
         }
 
@@ -324,6 +319,31 @@ export class SQLiteStorage implements IStorage {
           INSERT INTO ai_session_messages (user_id, session_id, seq, id, role, payload, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?)
         `);
+
+        let migratedLegacy = false;
+        if (seq === 0 && row.data) {
+          try {
+            const parsed = JSON.parse(row.data) as SessionData;
+            if (Array.isArray(parsed.messages) && parsed.messages.length > 0) {
+              for (const legacyMsg of parsed.messages) {
+                const ts = typeof legacyMsg.createdAt === "number" ? legacyMsg.createdAt : Date.now();
+                insertStmt.run(
+                  userId,
+                  sessionId,
+                  seq++,
+                  legacyMsg.id ?? "",
+                  legacyMsg.role ?? "user",
+                  JSON.stringify(legacyMsg),
+                  ts
+                );
+              }
+              migratedLegacy = true;
+            }
+          } catch {
+            // ignore malformed legacy envelope
+          }
+        }
+
         let lastCreatedAt = Date.now();
         for (const msg of messages) {
           const ts = typeof msg.createdAt === "number" ? msg.createdAt : Date.now();
@@ -338,9 +358,20 @@ export class SQLiteStorage implements IStorage {
           );
           lastCreatedAt = ts;
         }
-        this.getStatement(`
-          UPDATE ai_sessions SET updated_at = ? WHERE user_id = ? AND session_id = ?
-        `).run(Math.max(Date.now(), lastCreatedAt), userId, sessionId);
+        const nextUpdatedAt = Math.max(Date.now(), lastCreatedAt);
+        if (migratedLegacy) {
+          this.getStatement(`
+            UPDATE ai_sessions
+            SET data = json_set(data, '$.updatedAt', ?, '$.messages', json('[]')), updated_at = ?
+            WHERE user_id = ? AND session_id = ?
+          `).run(nextUpdatedAt, nextUpdatedAt, userId, sessionId);
+        } else {
+          this.getStatement(`
+            UPDATE ai_sessions
+            SET data = json_set(data, '$.updatedAt', ?), updated_at = ?
+            WHERE user_id = ? AND session_id = ?
+          `).run(nextUpdatedAt, nextUpdatedAt, userId, sessionId);
+        }
       });
     } catch (err: unknown) {
       if (err instanceof SessionNotFoundError) {
@@ -407,25 +438,41 @@ export class SQLiteStorage implements IStorage {
 
     const expected = expectedVersion ?? 0;
     const json = this.serializeEnvelope(session);
-    const stmt = this.getStatement(`
-      INSERT INTO ai_sessions (user_id, session_id, data, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(user_id, session_id) DO UPDATE SET
-        data = excluded.data,
-        updated_at = excluded.updated_at
-      WHERE COALESCE(json_extract(ai_sessions.data, '$.version'), 0) = ?
-    `);
 
     try {
       this.runInTransaction(() => {
-        const info = stmt.run(
-          session.userId,
-          session.sessionId,
-          json,
-          session.createdAt,
-          session.updatedAt,
-          expected
-        ) as { changes?: number };
+        let info: { changes?: number };
+        if (expected === 0) {
+          const insertStmt = this.getStatement(`
+            INSERT INTO ai_sessions (user_id, session_id, data, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, session_id) DO UPDATE SET
+              data = excluded.data,
+              updated_at = excluded.updated_at
+            WHERE COALESCE(json_extract(ai_sessions.data, '$.version'), 0) = 0
+          `);
+          info = insertStmt.run(
+            session.userId,
+            session.sessionId,
+            json,
+            session.createdAt,
+            session.updatedAt
+          ) as { changes?: number };
+        } else {
+          const updateStmt = this.getStatement(`
+            UPDATE ai_sessions
+            SET data = ?, updated_at = ?
+            WHERE user_id = ? AND session_id = ?
+              AND COALESCE(json_extract(data, '$.version'), 0) = ?
+          `);
+          info = updateStmt.run(
+            json,
+            session.updatedAt,
+            session.userId,
+            session.sessionId,
+            expected
+          ) as { changes?: number };
+        }
 
         if ((info?.changes ?? 0) === 0) {
           const cur = this.getStatement(
@@ -586,7 +633,39 @@ export class SQLiteStorage implements IStorage {
 
     try {
       const rows = stmt.all(...params) as Array<{ data: string }>;
-      return rows.map((r) => this.hydrateSession(r.data));
+      if (rows.length === 0) {
+        return [];
+      }
+      const sessions = rows.map((r) => JSON.parse(r.data) as SessionData);
+      const sessionIds = sessions.map((s) => s.sessionId);
+      const messagesBySession = new Map<string, any[]>();
+      const BATCH_SIZE = 500;
+      for (let i = 0; i < sessionIds.length; i += BATCH_SIZE) {
+        const batch = sessionIds.slice(i, i + BATCH_SIZE);
+        const placeholders = batch.map(() => "?").join(", ");
+        const msgRows = this.db
+          .prepare(
+            `SELECT session_id, payload FROM ai_session_messages
+             WHERE user_id = ? AND session_id IN (${placeholders})
+             ORDER BY session_id ASC, seq ASC`
+          )
+          .all(userId, ...batch) as Array<{ session_id: string; payload: string }>;
+        for (const mr of msgRows) {
+          let list = messagesBySession.get(mr.session_id);
+          if (!list) {
+            list = [];
+            messagesBySession.set(mr.session_id, list);
+          }
+          list.push(JSON.parse(mr.payload));
+        }
+      }
+      for (const s of sessions) {
+        const msgs = messagesBySession.get(s.sessionId);
+        if (msgs && msgs.length > 0) {
+          s.messages = msgs;
+        }
+      }
+      return sessions;
     } catch (err: unknown) {
       throw new StorageError(`Failed to list sessions for user ${userId} from SQLite`, {
         cause: err,
@@ -598,7 +677,10 @@ export class SQLiteStorage implements IStorage {
    * Clear all sessions from SQLite storage.
    */
   async clear(): Promise<void> {
-    this.db.exec("DELETE FROM ai_sessions;");
+    this.runInTransaction(() => {
+      this.db.exec("DELETE FROM ai_session_messages;");
+      this.db.exec("DELETE FROM ai_sessions;");
+    });
   }
 
   /**

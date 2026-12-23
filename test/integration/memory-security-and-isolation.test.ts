@@ -25,9 +25,9 @@ describe("Persistent Memory Security & OWASP ASI06 Isolation (TASK-020)", () => 
         role: "assistant",
         content: `正常回复。${DEFAULT_MEMORY_START_TAG}${maliciousPayload}${DEFAULT_MEMORY_END_TAG}`,
       }),
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "", done: true };
-      },
+      })(),
     };
 
     const client = new AIClient({
@@ -52,9 +52,9 @@ describe("Persistent Memory Security & OWASP ASI06 Isolation (TASK-020)", () => 
     const mockProvider: IProvider = {
       protocol: "openai",
       chat: async () => ({ role: "assistant", content: "ok" }),
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "ok", done: true };
-      },
+      })(),
     };
 
     const client = new AIClient({ provider: mockProvider, dbPath: ":memory:" });
@@ -119,9 +119,9 @@ describe("Persistent Memory Security & OWASP ASI06 Isolation (TASK-020)", () => 
         role: "assistant",
         content: `依然正常返回！${DEFAULT_MEMORY_START_TAG}{not valid json at all${DEFAULT_MEMORY_END_TAG}`,
       }),
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "", done: true };
-      },
+      })(),
     };
 
     const client = new AIClient({

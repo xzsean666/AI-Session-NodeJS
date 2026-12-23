@@ -84,7 +84,7 @@ describe("Deep Audit Round 2 Regressions", () => {
         summaryPrompt = String(req.messages[0].content);
         return { role: "assistant", content: "compacted summary" };
       },
-      chatStream: async function* () {},
+      chatStream: async () => (async function* () {})(),
     };
 
     const session: SessionData = {
@@ -161,6 +161,10 @@ describe("Deep Audit Round 2 Regressions", () => {
     const formatted = formatRetrievedMemories([
       {
         score: 0.9,
+        rrfScore: 0.9,
+        decayFactor: 1,
+        importanceBoost: 1,
+        matchedBy: ["keyword"],
         memory: {
           id: "1",
           scope: "user:u1",
@@ -173,6 +177,7 @@ describe("Deep Audit Round 2 Regressions", () => {
           status: "active",
           hitCount: 0,
           contentHash: "h",
+          tokens: 10,
           createdAt: Date.now(),
           updatedAt: Date.now(),
         },
@@ -306,13 +311,13 @@ describe("Streaming Tool Calls, Gemini Image Warning, and Core Session", () => {
     const mockProvider: IProvider = {
       protocol: "mock",
       chat: async () => ({ role: "assistant", content: "ok" }),
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield {
           delta: "Calling...",
           done: true,
           toolCalls: [{ id: "tc_stream_1", name: "lookup", arguments: { id: "7" } }],
         };
-      },
+      })(),
     };
 
     const session = new CoreExports.Session({

@@ -3,12 +3,29 @@ import type { SessionData } from "../types/session.js";
 import type { ChatMessage } from "../types/provider.js";
 import type { SessionContextBuilder } from "../session/session.js";
 import { toChatMessage } from "../types/message.js";
+import { InvalidRequestError } from "../types/errors.js";
 import {
   defaultTokenEstimator,
   estimateMessageTokens,
   type TokenEstimatorFn,
 } from "./token-estimator.js";
 import { summarizeConversation } from "../compact/compact-strategy.js";
+import { pruneHistoricalImages } from "./image-trimmer.js";
+
+function createAbortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error) {
+    if (reason.name !== "AbortError") {
+      const err = new Error(reason.message || "The operation was aborted");
+      err.name = "AbortError";
+      return err;
+    }
+    return reason;
+  }
+  const err = new Error(typeof reason === "string" ? reason : "The operation was aborted");
+  err.name = "AbortError";
+  return err;
+}
 
 export interface ContextManagerOptions {
   /**
@@ -45,6 +62,19 @@ export interface ContextManagerOptions {
    * Custom summarization prompt template.
    */
   compactPrompt?: string;
+
+  /**
+   * Optional cap on how many recent image-bearing messages keep their full image payloads
+   * in the projected request sent to the LLM. Older images are replaced with lightweight
+   * text placeholders without mutating persisted session history.
+   */
+  keepRecentImageMessages?: number;
+
+  /**
+   * Placeholder text used when older image parts are omitted via `keepRecentImageMessages`.
+   * Defaults to `"[image omitted from earlier turn]"`.
+   */
+  omittedImagePlaceholder?: string;
 }
 
 /**
@@ -56,21 +86,41 @@ export class ContextManager implements SessionContextBuilder {
   public readonly compactThresholdTokens: number;
   public readonly keepRecentMessages: number;
   public readonly autoCompact: boolean;
-  private readonly tokenEstimator: TokenEstimatorFn;
+  public readonly tokenEstimator: TokenEstimatorFn;
   private readonly compactPrompt?: string;
+  private readonly keepRecentImageMessages?: number;
+  private readonly omittedImagePlaceholder?: string;
   private readonly messageTokensCache = new WeakMap<object, number>();
 
   constructor(options: ContextManagerOptions = {}) {
-    this.maxContextTokens = options.maxContextTokens ?? 4096;
-    this.keepRecentMessages = Math.max(2, options.keepRecentMessages ?? 4);
+    const rawMax = options.maxContextTokens ?? 4096;
+    if (!Number.isFinite(rawMax) || rawMax <= 0) {
+      throw new InvalidRequestError("maxContextTokens must be a positive finite number");
+    }
+    this.maxContextTokens = Math.floor(rawMax);
+
+    const rawKeep = options.keepRecentMessages ?? 4;
+    if (!Number.isFinite(rawKeep) || rawKeep < 0) {
+      throw new InvalidRequestError("keepRecentMessages must be a non-negative finite number");
+    }
+    this.keepRecentMessages = Math.max(2, Math.floor(rawKeep));
+
     this.autoCompact = options.autoCompact ?? true;
     this.tokenEstimator = options.tokenEstimator ?? defaultTokenEstimator;
     this.compactPrompt = options.compactPrompt;
+    this.keepRecentImageMessages = options.keepRecentImageMessages;
+    this.omittedImagePlaceholder = options.omittedImagePlaceholder;
 
     if (options.compactThresholdTokens !== undefined) {
-      this.compactThresholdTokens = options.compactThresholdTokens;
+      if (!Number.isFinite(options.compactThresholdTokens) || options.compactThresholdTokens <= 0) {
+        throw new InvalidRequestError("compactThresholdTokens must be a positive finite number");
+      }
+      this.compactThresholdTokens = Math.floor(options.compactThresholdTokens);
     } else {
       const ratio = options.compactThresholdRatio ?? 0.75;
+      if (!Number.isFinite(ratio) || ratio <= 0 || ratio > 1) {
+        throw new InvalidRequestError("compactThresholdRatio must be a finite number in (0, 1]");
+      }
       this.compactThresholdTokens = Math.floor(this.maxContextTokens * ratio);
     }
   }
@@ -150,14 +200,15 @@ export class ContextManager implements SessionContextBuilder {
   /**
    * Check if the session should undergo compaction based on active (uncompacted) token budget and message count.
    */
-  shouldCompact(session: SessionData): boolean {
+  shouldCompact(session: SessionData, reservedSystemTokens = 0): boolean {
     const compactedCount = this.getCompactedCount(session);
     const uncompactedCount = session.messages.length - compactedCount;
     if (uncompactedCount <= this.keepRecentMessages) {
       return false;
     }
     const { totalTokens } = this.calculateSessionTokens(session);
-    return totalTokens >= this.compactThresholdTokens;
+    const extraTokens = Number.isFinite(reservedSystemTokens) ? Math.max(0, reservedSystemTokens) : 0;
+    return totalTokens + extraTokens >= this.compactThresholdTokens;
   }
 
   /**
@@ -166,16 +217,26 @@ export class ContextManager implements SessionContextBuilder {
    */
   async buildContext(
     session: SessionData,
-    provider: IProvider
+    provider: IProvider,
+    options?: { signal?: AbortSignal; reservedSystemTokens?: number }
   ): Promise<{
     system?: string;
     messages: ChatMessage[];
     compacted: boolean;
   }> {
+    if (options?.signal?.aborted) {
+      throw createAbortError(options.signal);
+    }
+
+    const reservedSystemTokens =
+      options?.reservedSystemTokens !== undefined && Number.isFinite(options.reservedSystemTokens)
+        ? Math.max(0, options.reservedSystemTokens)
+        : 0;
+
     let compacted = false;
     let compactedCount = this.getCompactedCount(session);
 
-    if (this.autoCompact && this.shouldCompact(session)) {
+    if (this.autoCompact && this.shouldCompact(session, reservedSystemTokens)) {
       let compactEnd = session.messages.length - this.keepRecentMessages;
       // Never split a single- or multi-round assistant tool-call / tool-result sequence
       while (
@@ -191,6 +252,10 @@ export class ContextManager implements SessionContextBuilder {
       const olderMessages = session.messages.slice(compactedCount, compactEnd);
 
       if (olderMessages.length > 0) {
+        if (options?.signal?.aborted) {
+          throw createAbortError(options.signal);
+        }
+
         const newSummary = await summarizeConversation(
           olderMessages,
           session.summary,
@@ -199,6 +264,7 @@ export class ContextManager implements SessionContextBuilder {
           {
             sessionId: session.sessionId,
             userId: session.userId,
+            signal: options?.signal,
           }
         );
 
@@ -220,12 +286,22 @@ export class ContextManager implements SessionContextBuilder {
     }
 
     // Project all uncompacted messages (falls back to all messages if no summary exists)
-    const candidateMessages =
+    const rawCandidateMessages =
       compactedCount > 0 ? session.messages.slice(compactedCount) : session.messages;
+    const candidateMessages =
+      this.keepRecentImageMessages !== undefined
+        ? pruneHistoricalImages(rawCandidateMessages, {
+            keepRecentImageMessages: this.keepRecentImageMessages,
+            placeholder: this.omittedImagePlaceholder,
+          })
+        : rawCandidateMessages;
 
     const projectedMessages: ChatMessage[] = [];
     const systemTokens = systemProjection ? this.tokenEstimator(systemProjection) : 0;
-    let availableTokenBudget = this.maxContextTokens - systemTokens;
+    let availableTokenBudget = Math.max(
+      0,
+      this.maxContextTokens - systemTokens - reservedSystemTokens
+    );
 
     // Fill candidate messages from newest backwards
     let startIdx = candidateMessages.length;
@@ -241,15 +317,36 @@ export class ContextManager implements SessionContextBuilder {
       }
     }
 
-    // Never leave leading orphaned `role: "tool"` messages after budget truncation;
-    // pull back to the owning `assistant(toolCalls)` message when present in candidateMessages.
-    while (projectedMessages.length > 0 && projectedMessages[0].role === "tool" && startIdx > 0) {
-      startIdx--;
-      projectedMessages.unshift(toChatMessage(candidateMessages[startIdx]));
-    }
-    // If candidateMessages itself began with an orphaned `role: "tool"`, drop it so providers won't reject with 400.
-    while (projectedMessages.length > 0 && projectedMessages[0].role === "tool") {
-      projectedMessages.shift();
+    // Never leave leading orphaned `role: "tool"` messages after budget truncation.
+    // Pull back the owning `assistant(toolCalls)` group ONLY if it fits within `availableTokenBudget`;
+    // otherwise drop the orphaned leading `role: "tool"` messages as a pair so we never exceed budget.
+    if (projectedMessages.length > 0 && projectedMessages[0].role === "tool") {
+      let groupStart = startIdx;
+      let groupTokens = 0;
+      while (groupStart > 0 && candidateMessages[groupStart - 1].role === "tool") {
+        groupStart--;
+        groupTokens += this.getMessageTokens(candidateMessages[groupStart]);
+      }
+      const hasOwningAssistant =
+        groupStart > 0 &&
+        candidateMessages[groupStart - 1].role === "assistant" &&
+        Boolean(candidateMessages[groupStart - 1].toolCalls?.length);
+      if (hasOwningAssistant) {
+        groupStart--;
+        groupTokens += this.getMessageTokens(candidateMessages[groupStart]);
+      }
+
+      if (hasOwningAssistant && groupTokens <= availableTokenBudget) {
+        for (let j = startIdx - 1; j >= groupStart; j--) {
+          projectedMessages.unshift(toChatMessage(candidateMessages[j]));
+        }
+        availableTokenBudget -= groupTokens;
+        startIdx = groupStart;
+      } else {
+        while (projectedMessages.length > 0 && projectedMessages[0].role === "tool") {
+          projectedMessages.shift();
+        }
+      }
     }
 
     return {

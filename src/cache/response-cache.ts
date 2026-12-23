@@ -7,7 +7,7 @@ import type {
 import type { AIClientHooks, CacheStats } from "../types/telemetry.js";
 import { safeInvokeHook } from "../types/telemetry.js";
 import { resolveReasoningSetting } from "../provider/utils.js";
-import { toChatMessage } from "../types/message.js";
+import { toChatMessage, type ToolCall } from "../types/message.js";
 
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -119,7 +119,11 @@ export interface ResponseCacheOptions {
   /**
    * Custom key generator function.
    */
-  keyGenerator?: (request: ProviderChatRequest, protocol: string) => string;
+  keyGenerator?: (
+    request: ProviderChatRequest,
+    protocol: string,
+    identity?: Record<string, unknown>
+  ) => string;
 }
 
 interface CacheEntry {
@@ -127,18 +131,97 @@ interface CacheEntry {
   expiresAt: number;
 }
 
-function stableStringify(value: unknown): string {
-  if (value === null || typeof value !== "object") {
-    return JSON.stringify(value);
+function stableStringify(value: unknown, seen: WeakSet<object> = new WeakSet()): string {
+  if (value === null) {
+    return "null";
   }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => stableStringify(item)).join(",")}]`;
+  if (typeof value === "bigint") {
+    return JSON.stringify(value.toString());
   }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj)
-    .filter((k) => obj[k] !== undefined)
-    .sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(",")}}`;
+  if (typeof value !== "object") {
+    const serialized = JSON.stringify(value);
+    return serialized === undefined ? "null" : serialized;
+  }
+
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? "null" : JSON.stringify(value.toISOString());
+  }
+  if (value instanceof RegExp) {
+    return JSON.stringify(value.toString());
+  }
+
+  if (seen.has(value)) {
+    return '"[Circular]"';
+  }
+  seen.add(value);
+
+  try {
+    if (Array.isArray(value)) {
+      return `[${value
+        .map((item) =>
+          item === undefined || typeof item === "function" || typeof item === "symbol"
+            ? "null"
+            : stableStringify(item, seen)
+        )
+        .join(",")}]`;
+    }
+
+    if (value instanceof Map) {
+      const entries = Array.from(value.entries())
+        .map(([k, v]) => [stableStringify(k, seen), stableStringify(v, seen)] as const)
+        .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+      return `{"$map":[${entries.map(([k, v]) => `[${k},${v}]`).join(",")}]}`;
+    }
+
+    if (value instanceof Set) {
+      const items = Array.from(value.values())
+        .map((item) =>
+          item === undefined || typeof item === "function" || typeof item === "symbol"
+            ? "null"
+            : stableStringify(item, seen)
+        )
+        .sort();
+      return `{"$set":[${items.join(",")}]}`;
+    }
+
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj)
+      .filter((k) => {
+        const v = obj[k];
+        return v !== undefined && typeof v !== "function" && typeof v !== "symbol";
+      })
+      .sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k], seen)}`).join(",")}}`;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function cleanCustomOptions(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const cleaned: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
+  delete cleaned.noCache;
+  delete cleaned.maxRetries;
+  delete cleaned.retryDelayMs;
+  delete cleaned.timeoutMs;
+  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+}
+
+function cleanCacheIdentity(identity?: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!identity) return undefined;
+  const cleaned: Record<string, unknown> = { ...identity };
+  delete cleaned.noCache;
+  if ("customOptions" in cleaned) {
+    const cleanedCustom = cleanCustomOptions(cleaned.customOptions);
+    if (cleanedCustom) {
+      cleaned.customOptions = cleanedCustom;
+    } else {
+      delete cleaned.customOptions;
+    }
+  }
+  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
 }
 
 /**
@@ -148,7 +231,11 @@ export class ResponseCache {
   private readonly map = new Map<string, CacheEntry>();
   private readonly defaultTtlMs: number;
   private readonly maxEntries: number;
-  private readonly customKeyGen?: (request: ProviderChatRequest, protocol: string) => string;
+  private readonly customKeyGen?: (
+    request: ProviderChatRequest,
+    protocol: string,
+    identity?: Record<string, unknown>
+  ) => string;
   private hits = 0;
   private misses = 0;
   private evictions = 0;
@@ -162,25 +249,22 @@ export class ResponseCache {
   /**
    * Generates a deterministic hash key for a chat request.
    */
-  generateKey(request: ProviderChatRequest, protocol: string = ""): string {
+  generateKey(
+    request: ProviderChatRequest,
+    protocol: string = "",
+    identity?: Record<string, unknown>
+  ): string {
     if (this.customKeyGen) {
-      return this.customKeyGen(request, protocol);
+      return this.customKeyGen(request, protocol, identity);
     }
 
-    let customOpts: Record<string, unknown> | undefined;
-    if (request.customOptions) {
-      const cleaned: Record<string, unknown> = { ...request.customOptions };
-      delete cleaned.noCache;
-      delete cleaned.maxRetries;
-      delete cleaned.retryDelayMs;
-      delete cleaned.timeoutMs;
-      if (Object.keys(cleaned).length > 0) {
-        customOpts = cleaned;
-      }
-    }
+    const customOpts = cleanCustomOptions(request.customOptions);
+    const cleanedIdentity = cleanCacheIdentity(identity);
 
     const payload = {
       protocol,
+      identity: cleanedIdentity,
+      pinnedTarget: request.pinnedTarget,
       model: request.model ?? "",
       system: request.system ?? "",
       temperature: request.temperature,
@@ -369,12 +453,31 @@ export class CachedProvider implements IProvider {
     return this.provider;
   }
 
-  async chat(request: ProviderChatRequest): Promise<ProviderChatResponse> {
-    const noCache = Boolean(request.customOptions?.noCache);
-    let key: string | undefined;
+  private resolveCacheContext(request: ProviderChatRequest): {
+    noCache: boolean;
+    key?: string;
+  } {
+    if (request.customOptions?.noCache) {
+      return { noCache: true };
+    }
+    const identity = this.provider.getCacheIdentity?.();
+    const providerCustomOpts = identity?.customOptions as Record<string, unknown> | undefined;
+    const providerNoCache =
+      identity?.noCache === true ||
+      Boolean(providerCustomOpts && providerCustomOpts.noCache === true);
+    if (providerNoCache) {
+      return { noCache: true };
+    }
+    return {
+      noCache: false,
+      key: this.cache.generateKey(request, this.protocol, identity),
+    };
+  }
 
-    if (!noCache) {
-      key = this.cache.generateKey(request, this.protocol);
+  async chat(request: ProviderChatRequest): Promise<ProviderChatResponse> {
+    const { noCache, key } = this.resolveCacheContext(request);
+
+    if (!noCache && key) {
       const cached = this.cache.get(key);
       if (cached) {
         safeInvokeHook(this.hooks?.onCacheHit, {
@@ -397,11 +500,9 @@ export class CachedProvider implements IProvider {
   }
 
   async chatStream(request: ProviderChatRequest): Promise<AsyncIterable<ProviderChunkResponse>> {
-    const noCache = Boolean(request.customOptions?.noCache);
-    let key: string | undefined;
+    const { noCache, key } = this.resolveCacheContext(request);
 
-    if (!noCache) {
-      key = this.cache.generateKey(request, this.protocol);
+    if (!noCache && key) {
       const cached = this.cache.get(key);
       if (cached) {
         safeInvokeHook(this.hooks?.onCacheHit, {
@@ -439,6 +540,8 @@ export class CachedProvider implements IProvider {
             delta: "",
             role: "assistant",
             done: true,
+            toolCalls: cached.toolCalls ? structuredClone(cached.toolCalls) : undefined,
+            stopReason: cached.stopReason,
             cached: true,
             usage: cached.usage,
             target: cached.target,
@@ -454,6 +557,8 @@ export class CachedProvider implements IProvider {
     return (async function* () {
       let accumulatedContent = "";
       let accumulatedReasoning = "";
+      let finalToolCalls: ToolCall[] | undefined;
+      let finalStopReason: string | undefined;
       let finalUsage = undefined;
       let finalTarget = undefined;
       let finalRaw = undefined;
@@ -462,6 +567,12 @@ export class CachedProvider implements IProvider {
         accumulatedContent += chunk.delta || "";
         if (chunk.reasoning) {
           accumulatedReasoning += chunk.reasoning;
+        }
+        if (chunk.toolCalls && chunk.toolCalls.length > 0) {
+          finalToolCalls = structuredClone(chunk.toolCalls);
+        }
+        if (chunk.stopReason !== undefined) {
+          finalStopReason = chunk.stopReason;
         }
         if (chunk.usage) {
           finalUsage = chunk.usage;
@@ -475,11 +586,19 @@ export class CachedProvider implements IProvider {
         yield chunk;
       }
 
-      if (!noCache && key && (accumulatedContent.length > 0 || accumulatedReasoning.length > 0)) {
+      if (
+        !noCache &&
+        key &&
+        (accumulatedContent.length > 0 ||
+          accumulatedReasoning.length > 0 ||
+          Boolean(finalToolCalls?.length))
+      ) {
         cache.set(key, {
           role: "assistant",
           content: accumulatedContent,
           reasoning: accumulatedReasoning.length > 0 ? accumulatedReasoning : undefined,
+          toolCalls: finalToolCalls,
+          stopReason: finalStopReason,
           usage: finalUsage,
           target: finalTarget,
           raw: finalRaw,

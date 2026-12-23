@@ -91,25 +91,39 @@ export class PostgresStorage implements IStorage {
       throw new InvalidRequestError("Session must contain valid userId and sessionId");
     }
     const expected = expectedVersion ?? 0;
-    const res = await this.pool.query(
-      `INSERT INTO ${this.tableName} (user_id, session_id, data, created_at, updated_at)
-       VALUES ($1, $2, $3::jsonb, $4, $5)
-       ON CONFLICT (user_id, session_id) DO UPDATE SET
-         data = EXCLUDED.data,
-         updated_at = EXCLUDED.updated_at
-       WHERE COALESCE((${this.tableName}.data->>'version')::int, 0) = $6`,
-      [
-        session.userId,
-        session.sessionId,
-        JSON.stringify(session),
-        session.createdAt,
-        session.updatedAt,
-        expected,
-      ]
-    );
+    const res =
+      expected === 0
+        ? await this.pool.query(
+            `INSERT INTO ${this.tableName} (user_id, session_id, data, created_at, updated_at)
+             VALUES ($1, $2, $3::jsonb, $4, $5)
+             ON CONFLICT (user_id, session_id) DO UPDATE SET
+               data = EXCLUDED.data,
+               updated_at = EXCLUDED.updated_at
+             WHERE COALESCE((${this.tableName}.data->>'version')::bigint, 0) = 0`,
+            [
+              session.userId,
+              session.sessionId,
+              JSON.stringify(session),
+              session.createdAt,
+              session.updatedAt,
+            ]
+          )
+        : await this.pool.query(
+            `UPDATE ${this.tableName}
+             SET data = $1::jsonb, updated_at = $2
+             WHERE user_id = $3 AND session_id = $4
+               AND COALESCE((data->>'version')::bigint, 0) = $5`,
+            [
+              JSON.stringify(session),
+              session.updatedAt,
+              session.userId,
+              session.sessionId,
+              expected,
+            ]
+          );
     if ((res.rowCount ?? 0) === 0) {
       const cur = await this.pool.query<{ ver?: number | string }>(
-        `SELECT COALESCE((data->>'version')::int, 0) AS ver FROM ${this.tableName} WHERE user_id = $1 AND session_id = $2`,
+        `SELECT COALESCE((data->>'version')::bigint, 0) AS ver FROM ${this.tableName} WHERE user_id = $1 AND session_id = $2`,
         [session.userId, session.sessionId]
       );
       const rawVer = cur.rows[0]?.ver;

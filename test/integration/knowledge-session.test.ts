@@ -52,9 +52,9 @@ All requests must include Bearer token in Authorization header.
           content: "Answer based on API rules",
         };
       },
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "ok", done: true };
-      },
+      })(),
     };
 
     const ai = new AIClient({
@@ -108,9 +108,9 @@ Refunds must be processed within 24 hours.
           content: "Knowledge answer",
         };
       },
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "stream answer", done: true };
-      },
+      })(),
     };
 
     const ai = new AIClient({
@@ -166,9 +166,9 @@ Life line circles around the thumb mount representing vitality and constitution.
           content: "Palm reading result",
         };
       },
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "stream answer", done: true };
-      },
+      })(),
     };
 
     const ai = new AIClient({
@@ -216,9 +216,9 @@ Life line circles around the thumb mount representing vitality and constitution.
           content: "Answer from memory knowledge",
         };
       },
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "stream answer", done: true };
-      },
+      })(),
     };
 
     const ai = new AIClient({ provider: mockProvider });

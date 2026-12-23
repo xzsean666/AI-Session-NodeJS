@@ -12,13 +12,14 @@
 | Entrypoint | Source | Node Built-ins | Key Exports |
 | --- | --- | --- | --- |
 | `ai-session` | `src/index.ts` | `node:sqlite`, `node:fs`, `node:path`, `node:module`, `node:crypto` | Everything below + `AIClient`, `SQLiteStorage`, `SQLiteKnowledgeStore`, `SQLiteMemoryStorage`, `nodeKnowledgeFsAdapter`, `MemoryManager` (auto-registers `nodeKnowledgeFsAdapter` on `KnowledgeService`) |
-| `ai-session/core` | `src/core.ts` | **NONE** | `VERSION`, all types/errors (incl. `types/knowledge`), `MemoryStorage`, `CachedStorage`, `RedisStorage`, `D1Storage`, `PostgresStorage`, `InMemoryMemoryStorage`, `InMemoryKnowledgeStore`, `IKnowledgeStore`, `KnowledgeService`, pure memory modules (`tag-utils`, `memory-stream-filter`, `memory-extractor`, `memory-retriever`), pure knowledge helpers (`chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`, `query-utils`), all providers + `LoadBalancedProvider` + `normalizeEndpointTargets`, `ResponseCache` + `CachedProvider`, `ContextManager` + `defaultTokenEstimator` + `summarizeConversation`, `Session`, `session-helpers`, `SessionStream` |
+| `ai-session/core` | `src/core.ts` | **NONE** | `VERSION`, all types/errors (incl. `types/knowledge`), `MemoryStorage`, `CachedStorage`, `RedisStorage`, `D1Storage`, `PostgresStorage`, `InMemoryMemoryStorage`, `InMemoryKnowledgeStore`, `IKnowledgeStore`, `KnowledgeService`, pure memory modules (`tag-utils`, `memory-stream-filter`, `memory-extractor`, `memory-retriever`), pure knowledge helpers (`chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`, `query-utils`), all providers + `LoadBalancedProvider` + `normalizeEndpointTargets` + multimodal helpers (`parseDataUrl`, `bytesToBase64`, `createImagePart`), zero-dependency MCP adapter (`fromMcpClient`), `ResponseCache` + `CachedProvider`, `ContextManager` + `pruneHistoricalImages` + `defaultTokenEstimator` + `summarizeConversation`, `Session`, `session-helpers`, `SessionStream` |
 
 Constraints:
 - `engines.node`: `>=20.0.0`
 - Native `node:sqlite` (`SQLiteStorage`, `SQLiteKnowledgeStore`, `SQLiteMemoryStorage`): requires **Node >= 22.5.0**.
 - Zero runtime dependencies.
-- `AIClient` silently falls back to `MemoryStorage` / `InMemoryKnowledgeStore` / `InMemoryMemoryStorage` if `SQLiteStorage` initialization fails (e.g. Edge runtimes).
+- `AIClient` logs a warning (`logger.warn`) and falls back to `MemoryStorage` / `InMemoryKnowledgeStore` / `InMemoryMemoryStorage` if `SQLiteStorage` initialization fails (e.g. Edge runtimes).
+- npm package excludes `dist/**/*.map` (`"files": ["dist", "!dist/**/*.map"]`) to keep install size minimal.
 - `ai-session/core` does **not** export `AIClient`, `SQLiteStorage`, `SQLiteKnowledgeStore`, `SQLiteMemoryStorage`, `nodeKnowledgeFsAdapter`, or `MemoryManager`.
 
 ---
@@ -64,7 +65,7 @@ interface AIClientOptions {
 
 Methods:
 - `session(options: SessionOptions): Session`
-- `loadSession(userId, sessionId, options?: Pick<SessionOptions, "reasoning" | "system" | "knowledge" | "pinSession" | "tools" | "maxToolRounds" | "optimisticLocking" | "persistToolsOnError" | "hooks" | "logger">): Promise<Session | null>`
+- `loadSession(userId, sessionId, options?: Pick<SessionOptions, "reasoning" | "system" | "knowledge" | "memory" | "pinSession" | "tools" | "maxToolRounds" | "optimisticLocking" | "persistToolsOnError" | "hooks" | "logger">): Promise<Session | null>` (pre-hydrates loaded `SessionData` to avoid a duplicate read)
 - `listSessions(userId, options?: ListSessionsOptions): Promise<SessionData[]>`
 - `deleteSession(userId, sessionId): Promise<boolean>` (also unpins session in `LoadBalancedProvider`)
 - `get memory(): MemoryManager` (lazy init; shares `SQLiteStorage` DB when available)
@@ -109,6 +110,7 @@ interface SessionChatOptions {
   tools?: ToolSpec[];                      // overrides session default tools
   toolChoice?: ToolChoice;                 // "auto" | "none" | "required" | { name: string }
   maxToolRounds?: number;                  // overrides session default (5)
+  autoExecuteTools?: boolean;              // default: false (opt-in multi-round tool loop in chatStream()/stream())
   persistToolsOnError?: boolean;           // per-turn override
   customOptions?: Record<string, unknown>;
 }
@@ -125,9 +127,9 @@ Return types:
   - `SessionChatResult`: `{ message, content, reasoning?, toolCalls?, toolRounds?, stopReason?, usage?, compacted?, cached?, target?, raw? }`
   - Auto-executes tool loops when tools define `execute` (bounded by `maxToolRounds`).
 - `chatJson<T>(input: MessageInput, options?: SessionJsonOptions<T>): Promise<SessionJsonResult<T>>`
-  - Adds `data: T`. Uses `response_format: { type: "json_object" }` on `openai` when unset. Rolls back all messages added during the call if all attempts fail.
+  - Adds `data: T`. Uses `response_format: { type: "json_object" }` on `openai` when unset. Supports objects, arrays, and primitive JSON values via `parseTolerantJson()`, enforces `noCache: true`, skips inline memory prompt injection, and does not implicitly inherit `defaultTools`. Rolls back all messages/state added during the call if all attempts fail.
 - `chatStream(input: MessageInput, options?: SessionChatOptions): Promise<AsyncIterable<ProviderChunkResponse>>`
-  - Assembles streaming tool-call deltas into `chunk.toolCalls` on completion; does **NOT** auto-execute tools.
+  - Assembles streaming tool-call deltas into `chunk.toolCalls` on completion; does **NOT** auto-execute tools unless `autoExecuteTools: true` is passed (which runs bounded rounds and emits `chunk.toolEvent` for `call`/`result` while streaming text deltas).
   - Handles early `break`/`return` cleanly via `finally` and session `opLock`.
 - `stream(input: MessageInput, options?: SessionChatOptions): Promise<SessionStream>`
   - Wraps `chatStream()` with `SessionStream`.
@@ -140,7 +142,7 @@ Other methods:
 - Pinning: `getPinnedTarget()`, `getPinnedTargetInfo()`, `pinTarget(target)`, `unpinTarget()`
 - Branching/Export: `rollback()`, `fork(newSessionId?, upToMessageIndex?)`, `export(format: "markdown" | "json" = "markdown")`, `close()`
 
-Note: `MessageInput` is `string | { role?: MessageRole; content: MessageContent; toolCalls?: ToolCall[]; toolCallId?: string; name?: string; metadata?: Record<string, unknown> }`.
+Note: `MessageInput` is `string | { role?: MessageRole; content: MessageContent; toolCalls?: ToolCall[]; toolCallId?: string; name?: string; metadata?: Record<string, unknown> }`. `ToolCall` includes optional `argumentsParseError?: string` (set when upstream JSON arguments fail to parse; `Session.chat()` refuses to execute tools with parse errors and returns an error tool result to the model). `IProvider` includes optional `getCacheIdentity?(): Record<string, unknown>` used by `CachedProvider` to avoid cross-model/cross-endpoint cache collisions.
 
 ### 3.3 `SessionStream` (`src/session/session-stream.ts`)
 
@@ -202,9 +204,10 @@ type ReasoningSetting =
 
 ### 4.4 `LoadBalancedProvider` Runtime Methods
 - `getHealth(): LoadBalancerHealth`
-- `pinSession(sessionId, target)` / `unpinSession(sessionId)` / `getPinnedTargetIndex(sessionId)` / `getPinnedTarget(sessionId)` / `clearPinnedSessions()` / `getPinnedSessionsCount()` / `getAllPinnedSessions()`
+- `pinSession(sessionId, target, userId?)` / `unpinSession(sessionId, userId?)` / `getPinnedTargetIndex(sessionId, userId?)` / `getPinnedTarget(sessionId, userId?)` / `clearPinnedSessions()` / `getPinnedSessionsCount()` / `getAllPinnedSessions()` (composite key isolates sessions across tenants when `userId` is provided)
 - `updateTargets(targets)` / `addTarget(target)` / `setStrategy(strategy)` / `getTargets()`
 - `markCooldown(index, durationMs?)` / `isCoolingDown(index)` / `findTargetIndex(target)` / `selectTargetIndex(...)`
+- Helper utilities exported from `src/provider/utils.ts` (available on both `ai-session` and `ai-session/core`): `redactUrl`, `appendEndpointUrl`, `mergeHeaders`.
 
 ---
 
@@ -263,7 +266,7 @@ Sources: `src/types/memory.ts`, `src/memory/memory-manager.ts`, `src/memory/tag-
 Half-life days (`DEFAULT_MEMORY_HALF_LIFE_DAYS`): `episode: 14`, `fact: 30`, `decision: 60`, `preference: 180`, `rule: 180`, `pinned: Infinity`.
 
 ### 6.3 `MemoryManager` Methods (`ai.memory` / `session.getMemoryManager()`)
-`init()`, `add(input)`, `ingest(candidate, opts?)`, `search(options)`, `getById(id)`, `update(id, patch)`, `pin(id, pinned?)`, `delete(id, hardDelete?)`, `list(filter?)`, `listTags(scope?)`, `getStats(scope?, tag?)`, `getEvents(memoryId)`, `renameTag(scope, oldTag, newTag)`, `mergeTags(scope, sources, target)`, `clearTag(scope, tag, hardDelete?)`, `prune(scope?, tag?)`, `consolidate({ scope, tag, dryRun?, provider?, maxMemoriesToInspect? })`, `export(options?)`, `import(data)`, `flush()`, `cancelPendingTimers()`, `close()`.
+`init()`, `add(input)`, `ingest(candidate, opts?)`, `search(options)`, `getById(id)`, `update(id, patch)`, `pin(id, pinned?)`, `delete(id, hardDelete?)`, `list(filter?)`, `listTags(scope?)`, `getStats(scope?, tag?)`, `getEvents(memoryId)`, `renameTag(scope, oldTag, newTag)`, `mergeTags(scope, sources, target)`, `clearTag(scope, tag, hardDelete?)`, `prune(scope?, tag?)`, `consolidate({ scope, tag, dryRun?, provider?, maxMemoriesToInspect? })`, `export(options?)`, `import(data, options?: { skipValidation?: boolean; allowSharedWrite?: boolean })`, `trackExtraction(promise)`, `flush()`, `cancelPendingTimers()`, `close()`.
 
 Plugin slots on `MemoryRetrievalOptions`: `vectorSearch`, `embedder`, `reranker`.
 Custom persistence: implement `IMemoryStorage` (`src/storage/memory-storage-interface.ts`) and pass to `AIClientOptions.memory.storage`.
@@ -279,7 +282,7 @@ Custom persistence: implement `IMemoryStorage` (`src/storage/memory-storage-inte
 - `deleteSession(userId: string, sessionId: string): Promise<boolean>`
 - `listSessions(userId: string, options?: ListSessionsOptions): Promise<SessionData[]>`
   - `ListSessionsOptions`: `{ limit?, offset?, search?, sortBy?: "updatedAt" | "createdAt", sortOrder?: "asc" | "desc" }`
-- `compareAndSwapSession?(session: SessionData, expectedVersion?: number): Promise<void>` (optional atomic CAS; throws `ConflictError` on mismatch; implemented on all built-in adapters)
+- `compareAndSwapSession?(session: SessionData, expectedVersion?: number): Promise<void>` (optional atomic CAS; throws `ConflictError` on mismatch or when `expectedVersion > 0` for a missing/deleted row; implemented on all built-in adapters)
 
 `SessionData.version?: number` tracks the monotonic optimistic-locking counter. Same-process dual `Session` instances sharing an `IStorage` also serialize through a WeakMap keyed mutex and auto-refresh on version bumps.
 
@@ -292,7 +295,7 @@ Custom persistence: implement `IMemoryStorage` (`src/storage/memory-storage-inte
 | `InMemoryKnowledgeStore` | none | Runtime-agnostic dual-pool in-memory store (`ai-session/core`) |
 | `MemoryStorage` | none | In-memory Map |
 | `CachedStorage` | `(underlying: IStorage, { ttlMs?: 600000, maxSessions?: 500 })` | L1 LRU with write-through ordering; `AIClient` unwraps it automatically for SQLite companion stores |
-| `RedisStorage` | `(client: RedisLikeClient, { prefix?: "ai-session", ttlSeconds?: 0, flavor?: "auto" \| "ioredis" \| "node-redis" })` | Uses per-user Set index (no `KEYS` scan), batched `MGET` (500/batch), and optional Lua `EVAL` atomic CAS |
+| `RedisStorage` | `(client: RedisLikeClient, { prefix?: "ai-session", ttlSeconds?: 0, flavor?: "auto" \| "ioredis" \| "node-redis", clusterSafeHashTag?: false })` | Uses per-user Set index (no `KEYS` scan), batched `MGET` (500/batch), Lua `EVAL` atomic CAS & update, and optional `{userId}` hash tags for Redis Cluster |
 | `D1Storage` | `(db: D1LikeDatabase, { tableName?: "ai_sessions" })` | Call `await d1Storage.init()` before use |
 | `PostgresStorage` | `(pool: PgLikePool, { tableName?: "ai_sessions" })` | `JSONB` + parameterized queries; call `await pgStorage.init()` before use |
 
@@ -304,7 +307,10 @@ Custom persistence: implement `IMemoryStorage` (`src/storage/memory-storage-inte
 - `autoCompact`: `true`
 - `tokenEstimator`: `defaultTokenEstimator`
 - `compactPrompt`: optional custom summary template
-- Incremental cursor fields on `SessionData`: `compactedMessageCount`, `lastCompactedMessageId`. Never splits `assistant(toolCalls)` / `role: "tool"` pairs during **both** compaction cursor selection and backwards token-budget truncation (also strips leading corrupted orphan `role: "tool"` messages).
+- `keepRecentImageMessages`: optional cap preserving full image payloads only on the most recent N image-bearing messages in projected requests (older images replaced with `omittedImagePlaceholder`, default `"[image omitted from earlier turn]"`, without mutating persisted history).
+- Standalone helpers (both `ai-session` and `ai-session/core`): `pruneHistoricalImages`, `fromMcpClient` (zero-dependency duck-typed MCP client adapter), `parseDataUrl`, `bytesToBase64`, `createImagePart`.
+- `SessionContextBuilder.buildContext(session, provider, options?: { signal?: AbortSignal; reservedSystemTokens?: number })` deducts reserved system tokens (KB + inline instruction + retrieved memory) and forwards `AbortSignal` to `summarizeConversation()` (with input truncation & default `maxTokens: 1024`).
+- Incremental cursor fields on `SessionData`: `compactedMessageCount`, `lastCompactedMessageId`. Never splits `assistant(toolCalls)` / `role: "tool"` pairs during **both** compaction cursor selection and backwards token-budget truncation (drops oversized leading tool groups rather than exceeding `availableTokenBudget`, and strips leading corrupted orphan `role: "tool"` messages).
 
 ### 7.4 `ResponseCache` / `CachedProvider`
 - Pure-JS SHA-256 request hashing (safe on Edge without `node:crypto`).
@@ -317,8 +323,8 @@ Custom persistence: implement `IMemoryStorage` (`src/storage/memory-storage-inte
 
 - Entrypoints: `ai-session` and `ai-session/core` both export `createOTelHooks` + duck-typed `OTelTracerLike`, `OTelSpanLike`, `OTelMeterLike`, `OTelCounterLike`, `OTelHistogramLike`, `CreateOTelHooksOptions` (zero runtime dependency on `@opentelemetry/api`).
 
-`AIClientHooks` (All fail-open):
-`onRequestStart`, `onRequestEnd`, `onRequestError`, `onRetry`, `onFailover`, `onCacheHit`, `onCompact`, `onToolCall`, `onKnowledgeSearch`.
+`AIClientHooks` (All fail-open; `RequestStartEvent` / `RequestEndEvent` / `RequestErrorEvent` carry optional `requestId` for exact OTel span correlation):
+`onRequestStart`, `onRequestEnd`, `onRequestError`, `onRequestCancel`, `onRetry`, `onFailover`, `onCacheHit`, `onCompact`, `onToolCall`, `onKnowledgeSearch`.
 
 `Logger`: `{ debug?, info?, warn?, error? }` (compatible with `console`, `pino`, `winston`).
 

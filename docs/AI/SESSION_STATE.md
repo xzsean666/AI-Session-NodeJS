@@ -14,6 +14,29 @@ DONE
 
 ## Completed
 
+### 高性价比零依赖 DX 能力增强（2026-12-23）
+- **MCP 鸭子类型适配器**（[src/tools/mcp-adapter.ts](../../src/tools/mcp-adapter.ts)）：零依赖 `fromMcpClient(client, { include, exclude, prefix, timeoutMs, transformResult })`，同时导出于 `ai-session` 与 `ai-session/core`。
+- **多模态图片对齐**（[src/provider/multimodal.ts](../../src/provider/multimodal.ts)）：纯 runtime-agnostic `parseDataUrl()`、`bytesToBase64()`、`createImagePart()`，`AnthropicProvider` 与 `GeminiProvider` 复用统一解析。
+- **历史大图自动瘦身**（[src/context/image-trimmer.ts](../../src/context/image-trimmer.ts)）：导出 `pruneHistoricalImages()`，`ContextManagerOptions` 新增可选 `keepRecentImageMessages` 与 `omittedImagePlaceholder`（仅投影副本替换，不篡改持久化历史）。
+- **流式可选工具循环**（`src/session/session-streaming.ts`）：`SessionChatOptions.autoExecuteTools?: boolean`（默认 `false`）与 `ProviderChunkResponse.toolEvent?: StreamToolEvent`，支持多轮流式吐字 + 工具执行 + `argumentsParseError`/`AbortSignal`/`persistToolsOnError` 安全保护。
+- **测试**：新增 [test/integration/high-value-dx-features.test.ts](../../test/integration/high-value-dx-features.test.ts)，同步更新 `docs/AI/AI_REFERENCE.md`、`docs/AI/SKILL.md`。
+
+### 可维护性拆分与包体优化（2026-12-23）
+- **包体与 Tree-Shaking**：`tsup.config.ts` 拆分为 `index`（`platform: "node"`, `target: "node20"`）与 `core`（`platform: "neutral"`, `target: "es2022"`, `treeshake: true`）双配置，开启 `minify: true`、`sourcemap: false`；`package.json` 添加精确 `"sideEffects": ["./dist/index.js", "./dist/index.mjs"]` 与 `"files": ["dist", "!dist/**/*.map"]`。`dist/` 总体积从 5.6 MB 降至 1.5 MB（-73%），`index.mjs` 524 KB → 275 KB（gzip ~74.5 KB），`core.mjs` 370 KB → 185 KB（gzip ~53.8 KB）。
+- **测试类型检查闭环**：新增 `tsconfig.test.json` 与 `pnpm run typecheck:test` 脚本并接入 `.github/workflows/ci.yml`，修复 `test/` 中全部 79 个历史 TypeScript 类型错误（0 errors）。
+- **大文件模块化瘦身**（公共 API 与零 `node:` `core` 隔离 100% 保持）：
+  - `src/session/session.ts`（1811 → **943** 行）：抽离 `session-json.ts`、`session-streaming.ts`、`session-export.ts`。
+  - `src/storage/sqlite-utils.ts`（新增 110 行）：复用 `loadNodeSqlite`、`openSQLiteDatabase`、`StatementCache`、`runInTransaction`。
+  - `src/storage/sqlite-knowledge-store.ts`（1463 → **235** 行）：抽离 `sqlite-knowledge-schema.ts`、`sqlite-knowledge-kb.ts`、`sqlite-knowledge-tag.ts`。
+  - `src/storage/sqlite-memory-store.ts`（1385 → **580** 行）：抽离 `sqlite-memory-schema.ts`、`sqlite-memory-search.ts`。
+  - `src/knowledge/knowledge-service.ts`（1287 → **720** 行）：抽离 `knowledge-search.ts`、`knowledge-tool.ts`。
+
+### 全量安全、一致性与性能优化审计修复（2026-12-23）
+- **Provider / Cache / Telemetry**：修复 `CachedProvider.chatStream()` 丢失 `toolCalls`/`stopReason`；`ResponseCache.generateKey()` 纳入 `provider.getCacheIdentity()` 与 `pinnedTarget` 防跨模型/端点碰撞；`stableStringify()` 修复 `undefined`/内置对象/循环引用；`iterateSSEEvents()` 提前退出时调用 `reader.cancel()`、刷新 UTF-8 尾部并消除 $O(L^2)$ 切片；`fetchWithRetry()` 增加 `529` 重试、`parseRetryAfter()` `.trim()` 与 `onRetry` URL 脱敏；新增 `redactUrl`/`appendEndpointUrl`/`mergeHeaders`；修复 OpenAI/Gemini HTTP 200 错误载荷静默吞错、OpenAI 流式重复 `done: true`、Gemini `generationConfig` 覆盖与 `thoughtsTokenCount` 漏算、Anthropic `thinking`/`toolChoice: "none"` 400、工具参数 JSON 解析失败标记 `argumentsParseError`；`LoadBalancedProvider` 复合键 `(userId, sessionId)` 隔离、动态 `maxRetries`、身份校验、`updateTargets()` 重映射 `metrics`、流式完成后再记成功与 401 同 bad key 跳过；`otel.ts` 支持 `requestId` 精确匹配、`onRequestCancel` 与移除高基数 `user_id` metric label。
+- **Storage / Memory / Knowledge**：修复 `SQLiteStorage.clear()` 遗漏 `ai_session_messages`、`syncSessionMessages()` 中间消息变更检测、`appendMessages()` 同步 `$.updatedAt` 与 legacy 迁移、`listSessions()` 批量加载消除 N+1 与 `(user_id, updated_at/created_at)` 索引；统一所有后端 CAS 在 `expectedVersion > 0` 且行不存在时抛 `ConflictError`；`PostgresStorage` 改用 `::bigint`；`CachedStorage` 加 per-key epoch 防脏读回填并拦截 `appendMessages`/`clear`；`RedisStorage` 原子 `UPDATE_LUA_SCRIPT`、批量 `sRem`、索引 TTL 续期与可选 `clusterSafeHashTag`；`SQLiteMemoryStorage` 有界 LRU statement/IDF 缓存、FTS 跨租户饥饿修复（单次 fast path + 低命中安全扩容）、`findByContentHash`/IDF 过滤过期记录与 `list()` 批量加载；`SQLiteKnowledgeStore`/`InMemoryKnowledgeStore` 白名单过滤 `listTagDocuments()`、空数组 `deleteTagDocument()` no-op、同 scope 跨标签覆盖拒绝、`LIKE` 转义与 1 字符 FTS 过滤；`MemoryStreamFilter` CommonMark 围栏、`maxCaptureChars` 上限与标签校验；`MemoryExtractor`/`MemoryRetriever`/`KnowledgeService` Prompt Injection 与 `vectorSearch` 白名单加固；`MemoryManager` `trackExtraction()`/`flush()`、镜像路径穿越防护与 `import()` 默认校验；`fs-sync.ts` 段匹配忽略、symlink 逃逸防护与 5MB 上限；`markdown-chunker.ts` 线性图片剥离与 `code-skeleton.ts` 字符串/注释感知括号计数。
+- **Session / Client / Context / Compact**：修复 `ensureLoaded()` 与 `clearCachedVersion()` 逻辑反转导致已删会话复活；`chatJson()` 透传 `noCache: true`、独立 `parseTolerantJson()`、跳过 inline 记忆指令与默认 `execute` 工具；`chatStream()`/`stream()` `requestId` 与 `onRequestCancel` 闭环、消除持久化失败重复 `partialAssistant`、修复 `flushed` chunk 误取消与并发覆写；工具循环校验 `argumentsParseError` 与 `AbortSignal`、触达 `maxToolRounds` 剥离持久化悬空 `toolCalls`；完整快照/回滚与 `delete()`/`reload()`/`fork()` 加锁；`AIClient` 修复 `LoadBalancedProviderOptions` 顶层字段被覆盖与 SQLite 降级告警；`ContextManager` 支持 `reservedSystemTokens`、`signal` 透传、超大工具批成对丢弃；`summarizeConversation()` 长度截断保护与默认 `maxTokens: 1024`；`token-estimator.ts` 扩展 CJK 范围与对象安全序列化。
+- **工程化与文档**：`package.json` 排除 `dist/**/*.map` 缩减发布包体积 >60%；同步更新 `docs/AI/SKILL.md`、`docs/AI/AI_REFERENCE.md`。
+
 ### 统一双池知识库重构（TASK-023 ~ TASK-027，2026-12-23）
 - **`TASK-023`**：新增 [src/types/knowledge.ts](../../src/types/knowledge.ts)、[src/knowledge/query-utils.ts](../../src/knowledge/query-utils.ts)、[src/storage/knowledge-store-interface.ts](../../src/storage/knowledge-store-interface.ts)、[src/storage/knowledge-store-inmemory.ts](../../src/storage/knowledge-store-inmemory.ts)（纯 runtime-agnostic，零 `node:` 依赖）。
 - **`TASK-024`**：新增 [src/storage/sqlite-knowledge-store.ts](../../src/storage/sqlite-knowledge-store.ts)（物理隔离 `ai_kb_*` + `ai_kb_fts` 与 `ai_tag_kb_*` + `ai_tag_kb_fts`，`ai_schema_migrations` 独立记录 `knowledge_storage` v1），清理 `SQLiteStorage` 旧 `ai_knowledge_*` 表与遗留方法。

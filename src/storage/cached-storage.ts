@@ -27,8 +27,13 @@ interface CacheItem {
 export class CachedStorage implements IStorage {
   private readonly underlying: IStorage;
   private readonly memoryCache = new Map<string, CacheItem>();
+  private readonly keyEpochs = new Map<string, number>();
+  private globalEpoch = 0;
+  private nextEpoch = 1;
+  private readonly maxEpochEntries: number;
   private readonly defaultTtlMs: number;
   private readonly maxSessions: number;
+  private warnedCasFallback = false;
 
   constructor(underlying: IStorage, options: StorageCacheOptions = {}) {
     if (!underlying) {
@@ -37,20 +42,57 @@ export class CachedStorage implements IStorage {
     this.underlying = underlying;
     this.defaultTtlMs = options.ttlMs ?? 10 * 60 * 1000;
     this.maxSessions = options.maxSessions ?? 500;
+    this.maxEpochEntries = Math.max(4096, this.maxSessions * 4);
 
     // Proxy any custom methods/properties on underlying storage (e.g., knowledge base methods on SQLiteStorage)
+    // and intercept mutating helper methods (`appendMessages`, `clear`) to keep L1 cache coherent.
     return new Proxy(this, {
-      get(target: any, prop: string | symbol, receiver: any) {
+      get(target: CachedStorage, prop: string | symbol, receiver: any) {
         if (prop in target) {
           return Reflect.get(target, prop, receiver);
         }
         const underlyingProp = (target.underlying as any)?.[prop];
-        if (typeof underlyingProp === "function") {
-          return underlyingProp.bind(target.underlying);
+        if (typeof underlyingProp !== "function") {
+          return underlyingProp;
         }
-        return underlyingProp;
+        if (prop === "appendMessages") {
+          return async (userId: string, sessionId: string, messages: SessionData["messages"]) => {
+            const key = target.getCacheKey(userId, sessionId);
+            target.bumpEpoch(key);
+            target.memoryCache.delete(key);
+            try {
+              return await underlyingProp.call(target.underlying, userId, sessionId, messages);
+            } finally {
+              target.bumpEpoch(key);
+              target.memoryCache.delete(key);
+            }
+          };
+        }
+        if (prop === "clear") {
+          return async (...args: any[]) => {
+            target.clearCache();
+            try {
+              return await underlyingProp.apply(target.underlying, args);
+            } finally {
+              target.clearCache();
+            }
+          };
+        }
+        return underlyingProp.bind(target.underlying);
       },
     });
+  }
+
+  private getEpoch(key: string): number {
+    return this.keyEpochs.get(key) ?? 0;
+  }
+
+  private bumpEpoch(key: string): void {
+    if (this.keyEpochs.size >= this.maxEpochEntries && !this.keyEpochs.has(key)) {
+      this.globalEpoch++;
+      this.keyEpochs.clear();
+    }
+    this.keyEpochs.set(key, this.nextEpoch++);
   }
 
   private getCacheKey(userId: string, sessionId: string): string {
@@ -91,6 +133,8 @@ export class CachedStorage implements IStorage {
    * Clear in-memory L1 cache.
    */
   clearCache(): void {
+    this.globalEpoch++;
+    this.keyEpochs.clear();
     this.memoryCache.clear();
   }
 
@@ -106,10 +150,13 @@ export class CachedStorage implements IStorage {
       throw new InvalidRequestError("Session must contain valid userId and sessionId");
     }
 
+    const key = this.getCacheKey(session.userId, session.sessionId);
+    this.bumpEpoch(key);
+
     // Write to underlying durable store first so failed writes never pollute L1 cache
     await this.underlying.saveSession(session);
 
-    const key = this.getCacheKey(session.userId, session.sessionId);
+    this.bumpEpoch(key);
     this.setCacheEntry(key, session);
   }
 
@@ -123,19 +170,28 @@ export class CachedStorage implements IStorage {
     }
 
     const key = this.getCacheKey(session.userId, session.sessionId);
+    this.bumpEpoch(key);
     if (typeof this.underlying.compareAndSwapSession === "function") {
       try {
         await this.underlying.compareAndSwapSession(session, expectedVersion);
       } catch (err) {
         if (err instanceof ConflictError) {
+          this.bumpEpoch(key);
           this.memoryCache.delete(key);
         }
         throw err;
       }
     } else {
+      if (!this.warnedCasFallback) {
+        this.warnedCasFallback = true;
+        console.warn(
+          "[ai-session] CachedStorage: underlying storage does not implement compareAndSwapSession(); falling back to non-atomic saveSession()."
+        );
+      }
       await this.underlying.saveSession(session);
     }
 
+    this.bumpEpoch(key);
     this.setCacheEntry(key, session);
   }
 
@@ -157,10 +213,14 @@ export class CachedStorage implements IStorage {
       this.memoryCache.delete(key);
     }
 
-    // Cache miss -> read from underlying storage
+    // Cache miss -> capture epochs before async read to prevent stale backfill
+    const startGlobalEpoch = this.globalEpoch;
+    const startKeyEpoch = this.getEpoch(key);
     const session = await this.underlying.loadSession(userId, sessionId);
     if (session) {
-      this.setCacheEntry(key, session);
+      if (this.globalEpoch === startGlobalEpoch && this.getEpoch(key) === startKeyEpoch) {
+        this.setCacheEntry(key, session);
+      }
       return this.cloneSession(session);
     }
 
@@ -172,10 +232,13 @@ export class CachedStorage implements IStorage {
       throw new InvalidRequestError("Session must contain valid userId and sessionId");
     }
 
+    const key = this.getCacheKey(session.userId, session.sessionId);
+    this.bumpEpoch(key);
+
     // Persist first so errors (e.g. SessionNotFoundError) never leave phantom entries in L1 cache
     await this.underlying.updateSession(session);
 
-    const key = this.getCacheKey(session.userId, session.sessionId);
+    this.bumpEpoch(key);
     this.setCacheEntry(key, session);
   }
 
@@ -184,8 +247,10 @@ export class CachedStorage implements IStorage {
       return false;
     }
 
-    const deleted = await this.underlying.deleteSession(userId, sessionId);
     const key = this.getCacheKey(userId, sessionId);
+    this.bumpEpoch(key);
+    const deleted = await this.underlying.deleteSession(userId, sessionId);
+    this.bumpEpoch(key);
     this.memoryCache.delete(key);
     return deleted;
   }
@@ -198,7 +263,7 @@ export class CachedStorage implements IStorage {
    * Clear L1 cache and close the underlying storage if it exposes a `close()` method.
    */
   close(): void {
-    this.memoryCache.clear();
+    this.clearCache();
     if ("close" in this.underlying && typeof (this.underlying as any).close === "function") {
       (this.underlying as any).close();
     }

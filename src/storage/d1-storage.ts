@@ -117,24 +117,40 @@ export class D1Storage implements IStorage {
       throw new InvalidRequestError("Session must contain valid userId and sessionId");
     }
     const expected = expectedVersion ?? 0;
-    const res = await this.db
-      .prepare(
-        `INSERT INTO ${this.tableName} (user_id, session_id, data, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(user_id, session_id) DO UPDATE SET
-           data = excluded.data,
-           updated_at = excluded.updated_at
-         WHERE COALESCE(json_extract(${this.tableName}.data, '$.version'), 0) = ?`
-      )
-      .bind(
-        session.userId,
-        session.sessionId,
-        JSON.stringify(session),
-        session.createdAt,
-        session.updatedAt,
-        expected
-      )
-      .run();
+    const res =
+      expected === 0
+        ? await this.db
+            .prepare(
+              `INSERT INTO ${this.tableName} (user_id, session_id, data, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(user_id, session_id) DO UPDATE SET
+                 data = excluded.data,
+                 updated_at = excluded.updated_at
+               WHERE COALESCE(json_extract(${this.tableName}.data, '$.version'), 0) = 0`
+            )
+            .bind(
+              session.userId,
+              session.sessionId,
+              JSON.stringify(session),
+              session.createdAt,
+              session.updatedAt
+            )
+            .run()
+        : await this.db
+            .prepare(
+              `UPDATE ${this.tableName}
+               SET data = ?, updated_at = ?
+               WHERE user_id = ? AND session_id = ?
+                 AND COALESCE(json_extract(data, '$.version'), 0) = ?`
+            )
+            .bind(
+              JSON.stringify(session),
+              session.updatedAt,
+              session.userId,
+              session.sessionId,
+              expected
+            )
+            .run();
     if ((res.meta?.changes ?? 0) === 0) {
       const cur = await this.db
         .prepare(

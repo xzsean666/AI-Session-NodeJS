@@ -18,6 +18,7 @@ import type { ChatMessage } from "../types/provider.js";
 import type { SessionChatOptions, SessionData } from "../types/session.js";
 import type { AIClientHooks } from "../types/telemetry.js";
 import { safeInvokeHook } from "../types/telemetry.js";
+import { defaultTokenEstimator, type TokenEstimatorFn } from "../context/token-estimator.js";
 import type { SessionContextBuilder } from "./session.js";
 import {
   getEffectiveBoundaryTags,
@@ -71,6 +72,8 @@ export interface BuildTurnRequestParams {
   resolvedMemoryTags?: ResolvedSessionTags;
   hooks?: AIClientHooks;
   options?: SessionChatOptions;
+  /** Skip injecting inline `<<<AI_MEMORY>>>` extraction instructions (e.g., for `chatJson()`). */
+  skipInlineMemoryPrompt?: boolean;
 }
 
 export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<{
@@ -93,12 +96,17 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
     resolvedMemoryTags,
     hooks,
     options,
+    skipInlineMemoryPrompt,
   } = params;
 
   let requestMessages: ChatMessage[];
   let systemPrompt = sessionData.systemContext;
   let compacted = false;
   let customOptions = options?.customOptions;
+  const estimator: TokenEstimatorFn =
+    (contextBuilder as { tokenEstimator?: TokenEstimatorFn } | undefined)?.tokenEstimator ??
+    defaultTokenEstimator;
+  let reservedSystemTokens = 0;
 
   const hasKnowledgeOpts =
     knowledgeService &&
@@ -123,14 +131,68 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
       vectorSearch: sessionKnowledgeOptions.vectorSearch,
     });
     systemPrompt = kbContext.systemPrompt;
+    const baseSysTokens = sessionData.systemContext ? estimator(sessionData.systemContext) : 0;
+    const kbSysTokens = systemPrompt ? estimator(systemPrompt) : 0;
+    reservedSystemTokens += Math.max(0, kbSysTokens - baseSysTokens);
     // Prevent global ResponseCache from leaking tenant-scoped knowledge across users
     if (readTags && readTags.length > 0) {
       customOptions = { ...customOptions, noCache: true };
     }
   }
 
+  // Pre-compute inline memory extraction instruction and retrieve bounded memories
+  // BEFORE contextBuilder.buildContext() so reservedSystemTokens keeps the full prompt within budget.
+  let inlineMemoryInstruction: string | undefined;
+  let retrievedMemoryContext: string | undefined;
+  const injectionPosition =
+    sessionMemoryOptions?.injectionPosition ??
+    memoryManager?.config.injectionPosition ??
+    DEFAULT_MEMORY_DEFAULTS.injectionPosition;
+
+  if (memoryManager && resolvedMemoryTags) {
+    const extractor = memoryManager.getExtractor(sessionMemoryOptions?.extractMode);
+    const memoryHooks = getEffectiveMemoryHooks(memoryManager, sessionMemoryOptions);
+
+    if (extractor.mode === "inline" && !skipInlineMemoryPrompt) {
+      const instruction = extractor.buildInstruction({
+        boundaryTags: getEffectiveBoundaryTags(memoryManager, sessionMemoryOptions),
+        customExtractRules:
+          sessionMemoryOptions?.customExtractRules ?? memoryManager.config.customExtractRules,
+        extractPrompt: sessionMemoryOptions?.extractPrompt ?? memoryManager.config.extractPrompt,
+      });
+      if (instruction) {
+        inlineMemoryInstruction = instruction;
+        reservedSystemTokens += estimator(instruction) + 2;
+      }
+      // Prevent ResponseCache from serving/storing responses containing inline memory blocks
+      customOptions = { ...customOptions, noCache: true };
+    }
+
+    const retrievalOpts: MemoryRetrievalOptions = {
+      ...memoryManager.config.retrieval,
+      ...sessionMemoryOptions?.retrieval,
+    };
+    const retrieved = await memoryManager.retriever.retrieve({
+      query: extractTextFromContent(userMessage.content),
+      readTags: resolvedMemoryTags.readTags,
+      previousUserText: getPreviousUserText(sessionData.messages, userMessage.id),
+      userId,
+      sessionId,
+      options: retrievalOpts,
+      hooks: memoryHooks,
+    });
+
+    if (retrieved.formattedContext) {
+      retrievedMemoryContext = retrieved.formattedContext;
+      reservedSystemTokens += estimator(retrieved.formattedContext) + 8;
+    }
+  }
+
   if (contextBuilder) {
-    const context = await contextBuilder.buildContext(sessionData, provider);
+    const context = await contextBuilder.buildContext(sessionData, provider, {
+      signal: options?.signal,
+      reservedSystemTokens: reservedSystemTokens > 0 ? reservedSystemTokens : undefined,
+    });
     requestMessages = context.messages;
     if (hasKnowledgeOpts) {
       if (sessionData.summary) {
@@ -158,61 +220,28 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
     }
   }
 
-  // Persistent memory retrieval + KV-cache-friendly injection
-  if (memoryManager && resolvedMemoryTags) {
-    const extractor = memoryManager.getExtractor(sessionMemoryOptions?.extractMode);
-    const memoryHooks = getEffectiveMemoryHooks(memoryManager, sessionMemoryOptions);
-    const injectionPosition =
-      sessionMemoryOptions?.injectionPosition ??
-      memoryManager.config.injectionPosition ??
-      DEFAULT_MEMORY_DEFAULTS.injectionPosition;
+  // Apply KV-cache-friendly memory prompt & retrieved context injection
+  if (inlineMemoryInstruction) {
+    systemPrompt = systemPrompt
+      ? `${systemPrompt}\n\n${inlineMemoryInstruction}`
+      : inlineMemoryInstruction;
+  }
 
-    // 1. Append static extraction instruction to system tail (byte-identical across turns!)
-    if (extractor.mode === "inline") {
-      const instruction = extractor.buildInstruction({
-        boundaryTags: getEffectiveBoundaryTags(memoryManager, sessionMemoryOptions),
-        customExtractRules:
-          sessionMemoryOptions?.customExtractRules ?? memoryManager.config.customExtractRules,
-        extractPrompt: sessionMemoryOptions?.extractPrompt ?? memoryManager.config.extractPrompt,
-      });
-      if (instruction) {
-        systemPrompt = systemPrompt ? `${systemPrompt}\n\n${instruction}` : instruction;
-      }
-      // Prevent ResponseCache from serving/storing responses containing inline memory blocks
-      customOptions = { ...customOptions, noCache: true };
-    }
-
-    // 2. Retrieve bounded relevant memories across readTags
-    const retrievalOpts: MemoryRetrievalOptions = {
-      ...memoryManager.config.retrieval,
-      ...sessionMemoryOptions?.retrieval,
-    };
-    const retrieved = await memoryManager.retriever.retrieve({
-      query: extractTextFromContent(userMessage.content),
-      readTags: resolvedMemoryTags.readTags,
-      previousUserText: getPreviousUserText(sessionData.messages, userMessage.id),
-      userId,
-      sessionId,
-      options: retrievalOpts,
-      hooks: memoryHooks,
-    });
-
-    // 3. Inject dynamic memories according to configured position
-    if (retrieved.formattedContext) {
-      if (injectionPosition === "ephemeral-context") {
-        const maxTokens = (contextBuilder as { maxContextTokens?: number } | undefined)
-          ?.maxContextTokens;
-        requestMessages = injectEphemeralMemoryIntoMessages(
-          requestMessages,
-          retrieved.formattedContext,
-          maxTokens,
-          systemPrompt
-        );
-      } else {
-        systemPrompt = systemPrompt
-          ? `${systemPrompt}\n\n${retrieved.formattedContext}`
-          : retrieved.formattedContext;
-      }
+  if (retrievedMemoryContext) {
+    if (injectionPosition === "ephemeral-context") {
+      const maxTokens = (contextBuilder as { maxContextTokens?: number } | undefined)
+        ?.maxContextTokens;
+      requestMessages = injectEphemeralMemoryIntoMessages(
+        requestMessages,
+        retrievedMemoryContext,
+        maxTokens,
+        systemPrompt,
+        estimator
+      );
+    } else {
+      systemPrompt = systemPrompt
+        ? `${systemPrompt}\n\n${retrievedMemoryContext}`
+        : retrievedMemoryContext;
     }
   }
 

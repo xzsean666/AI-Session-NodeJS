@@ -26,9 +26,9 @@ describe("Session & History Management (TASK-008)", () => {
           usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
         };
       },
-      chatStream: async function* (req) {
+      chatStream: async (req) => (async function* () {
         yield { delta: `Streamed: ${req.messages[req.messages.length - 1].content}`, done: true };
-      },
+      })(),
     };
   });
 
@@ -156,9 +156,9 @@ describe("Session & History Management (TASK-008)", () => {
         chat: async () => {
           throw new ProviderError("AI service unavailable", { statusCode: 503 });
         },
-        chatStream: async function* () {
+        chatStream: async () => (async function* () {
           throw new ProviderError("AI service unavailable");
-        },
+        })(),
       };
 
       const session = new Session({

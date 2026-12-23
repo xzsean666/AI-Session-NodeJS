@@ -198,7 +198,7 @@ describe("Ecosystem Upgrade Features", () => {
           expect(toolMsgs[1].content).toContain("boom");
           return { role: "assistant", content: "The product is 42 (flaky failed)." };
         },
-        chatStream: async function* () {},
+        chatStream: async () => (async function* () {})(),
       };
 
       const client = new AIClient({
@@ -268,10 +268,10 @@ describe("Ecosystem Upgrade Features", () => {
           }
           return { role: "assistant", content: "follow-up ok" };
         },
-        chatStream: async function* (req) {
+        chatStream: async (req) => (async function* () {
           capturedRequests.push(req);
           yield { delta: "streamed", done: true };
-        },
+        })(),
       };
 
       const storage = new MemoryStorage();
@@ -336,7 +336,7 @@ describe("Ecosystem Upgrade Features", () => {
             }
             return { role: "assistant", content: '```json\n{"name":"Alice","score":95}\n```' };
           },
-          chatStream: async function* () {},
+          chatStream: async () => (async function* () {})(),
         },
         storage: new MemoryStorage(),
       });
@@ -367,7 +367,7 @@ describe("Ecosystem Upgrade Features", () => {
         provider: {
           protocol: "mock",
           chat: async () => ({ role: "assistant", content: "still broken" }),
-          chatStream: async function* () {},
+          chatStream: async () => (async function* () {})(),
         },
         storage: new MemoryStorage(),
       });

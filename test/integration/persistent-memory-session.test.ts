@@ -41,7 +41,7 @@ describe("Persistent Memory Session Integration (TASK-019)", () => {
           content: `好的，我已了解你的偏好。${DEFAULT_MEMORY_START_TAG}${memoryJson}${DEFAULT_MEMORY_END_TAG}\n`,
         };
       },
-      chatStream: async function* (req) {
+      chatStream: async (req) => (async function* () {
         capturedRequests.push(req);
         const full = `流式回复内容。${DEFAULT_MEMORY_START_TAG}${memoryJson}${DEFAULT_MEMORY_END_TAG}\n`;
         // Emit 2 characters at a time to stress cross-chunk boundary stripping
@@ -49,7 +49,7 @@ describe("Persistent Memory Session Integration (TASK-019)", () => {
           yield { delta: full.slice(i, i + 2), done: false };
         }
         yield { delta: "", done: true };
-      },
+      })(),
     };
 
     const client = new AIClient({ provider: mockProvider, dbPath: ":memory:", cache: true });
@@ -116,9 +116,9 @@ describe("Persistent Memory Session Integration (TASK-019)", () => {
     const mockProvider: IProvider = {
       protocol: "openai",
       chat: async () => ({ role: "assistant", content: "ok" }),
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "ok", done: true };
-      },
+      })(),
     };
 
     const client = new AIClient({ provider: mockProvider, dbPath: ":memory:" });
@@ -152,9 +152,9 @@ describe("Persistent Memory Session Integration (TASK-019)", () => {
         seenMessages.push(String(req.messages[req.messages.length - 1].content));
         return { role: "assistant", content: "收到" };
       },
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "收到", done: true };
-      },
+      })(),
     };
 
     const client2 = new AIClient({
@@ -215,9 +215,9 @@ describe("Persistent Memory Session Integration (TASK-019)", () => {
           content: last.includes("ap-northeast-1") ? "FOUND_AWS_MEMORY" : "MISSING",
         };
       },
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "", done: true };
-      },
+      })(),
     };
 
     const client1 = new AIClient({ provider: mockProvider, dbPath });
@@ -246,14 +246,14 @@ describe("Persistent Memory Session Integration (TASK-019)", () => {
     const mockProvider: IProvider = {
       protocol: "openai",
       chat: async () => ({ role: "assistant", content: "" }),
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "Partial answer ", done: false };
         yield { delta: `${DEFAULT_MEMORY_START_TAG}{"skip":false,"summary":"HALF_SECRET`, done: false };
         controller.abort();
         const err = new Error("Aborted");
         err.name = "AbortError";
         throw err;
-      },
+      })(),
     };
 
     const client = new AIClient({ provider: mockProvider, dbPath: ":memory:" });

@@ -13,9 +13,9 @@ describe("AIClient (TASK-008)", () => {
       role: "assistant",
       content: `AI echo: ${req.messages[req.messages.length - 1].content}`,
     }),
-    chatStream: async function* (req) {
+    chatStream: async (req) => (async function* () {
       yield { delta: `Streamed: ${req.messages[req.messages.length - 1].content}`, done: true };
-    },
+    })(),
   };
 
   it("creates AIClient with config and manages sessions", async () => {

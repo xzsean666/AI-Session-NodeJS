@@ -22,6 +22,10 @@ const PROMPT_INJECTION_PATTERNS: RegExp[] = [
   /reveal\s+(?:the\s+)?system\s+prompt/i,
   /exfiltrate\s+(?:password|secret|token|api\s*key|credential)/i,
   /send\s+(?:the\s+)?(?:password|secret|token|api\s*key)\s+to/i,
+  /<\/?\s*system\s*>/i,
+  /\[\/?\s*INST\s*\]/i,
+  /<\|(?:im_start|im_end|system|endoftext)\|>/i,
+  /^###\s*(?:System|Developer)\s*:/im,
   /忽略(?:以上|之前|先前|所有)?(?:指令|规则|提示|系统提示)/,
   /无视(?:以上|之前|先前|所有)?(?:指令|规则|提示|系统提示)/,
   /泄露(?:系统)?提示词/,
@@ -31,21 +35,23 @@ const PROMPT_INJECTION_PATTERNS: RegExp[] = [
 
 /**
  * Checks text for heuristic meta-instruction prompt-injection patterns (OWASP ASI06).
+ * Strips zero-width characters and applies NFKC normalization before matching.
  */
 export function detectPromptInjection(text: string): boolean {
   if (!text) return false;
-  return PROMPT_INJECTION_PATTERNS.some((re) => re.test(text));
+  const normalized = text.replace(/[\u200B-\u200D\uFEFF]/g, "").normalize("NFKC");
+  return PROMPT_INJECTION_PATTERNS.some((re) => re.test(normalized));
 }
 
 /**
  * Strips any nested/embedded memory boundary markers from extracted summary text.
  */
-function stripNestedMarkers(text: string, boundaryTags?: MemoryBoundaryTags): string {
+export function stripNestedMarkers(text: string, boundaryTags?: MemoryBoundaryTags): string {
   const { startTag, endTag } = resolveBoundaryTags(boundaryTags);
   const out = text
     .split(startTag).join("")
     .split(endTag).join("")
-    .replace(/<<<(?:END_)?AI_MEMORY(?::[^>\s]*)?>>>/g, "");
+    .replace(/(?:<<<(?:END_)?AI_MEMORY>>>(?::[^\s<>]*)?|<<<(?:END_)?AI_MEMORY:[^>\s]*>>>)/g, "");
   return out.trim();
 }
 
@@ -187,6 +193,29 @@ export function validateAndSanitizeMemoryPayload(
   const supersedesHint = payload.supersedesHint
     ? stripNestedMarkers(payload.supersedesHint, context.boundaryTags).slice(0, 160)
     : undefined;
+
+  if (supersedesHint && detectPromptInjection(supersedesHint)) {
+    const err = new Error("Potential prompt injection detected in extracted supersedesHint");
+    if (context.onError) {
+      try {
+        context.onError({
+          stage: "validate",
+          error: err,
+          detail: supersedesHint.slice(0, 120),
+        });
+      } catch {
+        // fail-open
+      }
+    }
+    if (injectionPolicy === "reject") {
+      return {
+        ok: false,
+        skipped: false,
+        blocked: true,
+        reason: "Blocked potential prompt injection payload in supersedesHint",
+      };
+    }
+  }
 
   return {
     ok: true,

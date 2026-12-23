@@ -177,10 +177,24 @@ export interface ProviderChatResponse {
   raw?: unknown;
 }
 
+export interface StreamToolEvent {
+  type: "call" | "result";
+  round: number;
+  call: ToolCall;
+  /** Stringified tool result (only present when `type === "result"` and succeeded). */
+  result?: string;
+  /** Error message when tool execution or argument parsing failed. */
+  error?: string;
+  /** Tool execution duration in milliseconds (only present when `type === "result"`). */
+  durationMs?: number;
+}
+
 export interface ProviderChunkResponse {
   delta: string;
   reasoning?: string;
   toolCalls?: ToolCall[];
+  /** Emitted by `Session.chatStream()` / `Session.stream()` when `autoExecuteTools: true`. */
+  toolEvent?: StreamToolEvent;
   stopReason?: string;
   role?: "assistant";
   done: boolean;

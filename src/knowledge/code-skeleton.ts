@@ -1,9 +1,83 @@
-function countBraces(str: string): number {
+interface BraceScanState {
+  inBlockComment: boolean;
+  quote: "'" | '"' | "`" | null;
+  templateExprDepths: number[];
+}
+
+function createBraceScanState(): BraceScanState {
+  return { inBlockComment: false, quote: null, templateExprDepths: [] };
+}
+
+/**
+ * Counts net `{` minus `}` delta in `str` while ignoring braces inside
+ * single/double/template strings and `//` or `/* ... *\/` comments.
+ * Handles multi-line comments/strings and `${...}` template interpolations via `state`.
+ */
+function countBraces(str: string, state: BraceScanState = createBraceScanState()): number {
   let diff = 0;
   for (let i = 0; i < str.length; i++) {
-    const code = str.charCodeAt(i);
-    if (code === 123) diff++;
-    else if (code === 125) diff--;
+    const ch = str[i];
+    const next = str[i + 1];
+
+    if (state.inBlockComment) {
+      if (ch === "*" && next === "/") {
+        state.inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+
+    if (state.quote !== null) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (state.quote === "`" && ch === "$" && next === "{") {
+        // Enter template expression interpolation
+        state.templateExprDepths.push(0);
+        state.quote = null;
+        i++;
+        continue;
+      }
+      if (ch === state.quote) {
+        state.quote = null;
+      }
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      // Rest of line is a line comment
+      break;
+    }
+    if (ch === "/" && next === "*") {
+      state.inBlockComment = true;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      state.quote = ch;
+      continue;
+    }
+
+    if (ch === "{") {
+      if (state.templateExprDepths.length > 0) {
+        state.templateExprDepths[state.templateExprDepths.length - 1]++;
+      } else {
+        diff++;
+      }
+    } else if (ch === "}") {
+      if (state.templateExprDepths.length > 0) {
+        const top = state.templateExprDepths[state.templateExprDepths.length - 1];
+        if (top === 0) {
+          state.templateExprDepths.pop();
+          state.quote = "`";
+        } else {
+          state.templateExprDepths[state.templateExprDepths.length - 1] = top - 1;
+        }
+      } else {
+        diff--;
+      }
+    }
   }
   return diff;
 }
@@ -32,6 +106,7 @@ export function extractCodeSkeleton(filePath: string, source: string): string {
   let capturingInterface = false;
   let capturingClass = false;
   let classBraceDepth = 0;
+  let braceState = createBraceScanState();
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -63,19 +138,23 @@ export function extractCodeSkeleton(filePath: string, source: string): string {
       trimmed.startsWith("interface ")
     ) {
       resultLines.push(line);
-      if (trimmed.includes("{") && !trimmed.includes("}")) {
+      const lineBraceState = createBraceScanState();
+      const net = countBraces(line, lineBraceState);
+      if (net > 0 || lineBraceState.inBlockComment || lineBraceState.quote !== null) {
         capturingInterface = true;
-        braceDepth += countBraces(line);
+        braceDepth = net;
+        braceState = lineBraceState;
       }
       continue;
     }
 
     if (capturingInterface) {
       resultLines.push(line);
-      braceDepth += countBraces(line);
-      if (braceDepth <= 0) {
+      braceDepth += countBraces(line, braceState);
+      if (braceDepth <= 0 && !braceState.inBlockComment && braceState.quote === null) {
         capturingInterface = false;
         braceDepth = 0;
+        braceState = createBraceScanState();
       }
       continue;
     }
@@ -87,9 +166,12 @@ export function extractCodeSkeleton(filePath: string, source: string): string {
       trimmed.startsWith("export default class ") ||
       (!capturingClass && trimmed.startsWith("class "))
     ) {
-      if (trimmed.includes("{")) {
+      const lineBraceState = createBraceScanState();
+      const net = countBraces(line, lineBraceState);
+      if (net > 0 || trimmed.includes("{")) {
         capturingClass = true;
-        classBraceDepth += countBraces(line);
+        classBraceDepth = net;
+        braceState = lineBraceState;
         resultLines.push(line.split("{")[0].trimEnd() + " {");
       } else {
         resultLines.push(line);
@@ -98,12 +180,13 @@ export function extractCodeSkeleton(filePath: string, source: string): string {
     }
 
     if (capturingClass) {
-      const netBraces = countBraces(line);
+      const netBraces = countBraces(line, braceState);
       classBraceDepth += netBraces;
 
-      if (classBraceDepth <= 0) {
+      if (classBraceDepth <= 0 && !braceState.inBlockComment && braceState.quote === null) {
         capturingClass = false;
         classBraceDepth = 0;
+        braceState = createBraceScanState();
         resultLines.push("}");
         continue;
       }

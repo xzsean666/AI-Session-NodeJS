@@ -6,6 +6,8 @@ export interface ToolCall {
   arguments: Record<string, unknown>;
   /** Raw JSON string arguments when returned unparsed by an upstream model. */
   rawArguments?: string;
+  /** Error message when upstream `rawArguments` could not be parsed as valid JSON. */
+  argumentsParseError?: string;
 }
 
 export interface TextContentPart {

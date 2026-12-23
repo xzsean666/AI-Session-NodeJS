@@ -91,7 +91,7 @@ describe("Production Hardening Optimizations", () => {
 
     it("keeps entire parallel tool-call batch together when pulling back", async () => {
       const ctx = new ContextManager({
-        maxContextTokens: 70,
+        maxContextTokens: 105,
         autoCompact: false,
       });
 
@@ -120,6 +120,38 @@ describe("Production Hardening Optimizations", () => {
       expect(built.messages[0].role).toBe("assistant");
       expect(built.messages[0].toolCalls).toHaveLength(2);
       expect(built.messages.map((m) => m.role)).toEqual(["assistant", "tool", "tool", "user"]);
+    });
+
+    it("drops oversized parallel tool-call batch instead of exceeding token budget", async () => {
+      const ctx = new ContextManager({
+        maxContextTokens: 70,
+        autoCompact: false,
+      });
+
+      const session = makeSessionData("u1", "s1", {
+        messages: [
+          { id: "m1", role: "user", content: "Check Tokyo and Osaka", createdAt: 1 },
+          {
+            id: "m2",
+            role: "assistant",
+            content: "",
+            toolCalls: [
+              { id: "c1", name: "weather", arguments: { city: "Tokyo" } },
+              { id: "c2", name: "weather", arguments: { city: "Osaka" } },
+            ],
+            createdAt: 2,
+          },
+          { id: "m3", role: "tool", toolCallId: "c1", name: "weather", content: "Tokyo: 22C sunny", createdAt: 3 },
+          { id: "m4", role: "tool", toolCallId: "c2", name: "weather", content: "Osaka: 24C cloudy ".repeat(8), createdAt: 4 },
+          { id: "m5", role: "user", content: "Compare them", createdAt: 5 },
+        ],
+      });
+
+      const provider = makeMockProvider(async () => ({ role: "assistant", content: "ok" }));
+      const built = await ctx.buildContext(session, provider);
+
+      expect(built.messages.map((m) => m.role)).toEqual(["user"]);
+      expect(built.messages[0].content).toBe("Compare them");
     });
 
     it("drops leading orphaned role: tool messages when history itself is corrupted", async () => {
@@ -205,25 +237,29 @@ describe("Production Hardening Optimizations", () => {
     });
 
     it("supports atomic CAS in D1Storage, PostgresStorage, and RedisStorage (Lua eval & fallback)", async () => {
-      // D1Storage conflict path
+      // D1Storage conflict path (expectedVersion > 0 executes UPDATE, not INSERT)
       const d1Db = {
-        prepare: (sql: string) => ({
-          bind: () => ({
-            run: async () => ({ meta: { changes: sql.includes("INSERT") ? 0 : 1 } }),
-            first: async () => ({ ver: 3 }),
-            all: async () => ({ results: [] }),
-          }),
-        }),
+        prepare: (sql: string) => {
+          const stmt = {
+            bind: () => stmt,
+            run: async () => ({ meta: { changes: sql.includes("UPDATE") ? 0 : 1 } }),
+            first: async <T = Record<string, unknown>>() => ({ ver: 3 }) as T,
+            all: async <T = Record<string, unknown>>() => ({ results: [] as T[] }),
+          };
+          return stmt;
+        },
       };
       const d1 = new D1Storage(d1Db);
       await expect(
         d1.compareAndSwapSession(makeSessionData("u1", "s1", { version: 2 }), 1)
       ).rejects.toMatchObject({ name: "ConflictError", expectedVersion: 1, actualVersion: 3 });
 
-      // PostgresStorage conflict path
+      // PostgresStorage conflict path (expectedVersion > 0 executes UPDATE, not INSERT)
       const pgPool = {
-        query: async (sql: string) =>
-          sql.includes("INSERT") ? { rows: [], rowCount: 0 } : { rows: [{ ver: "4" }], rowCount: 1 },
+        query: async <R = Record<string, unknown>>(sql: string) =>
+          (sql.includes("UPDATE")
+            ? { rows: [], rowCount: 0 }
+            : { rows: [{ ver: "4" }], rowCount: 1 }) as { rows: R[]; rowCount: number },
       };
       const pg = new PostgresStorage(pgPool);
       await expect(

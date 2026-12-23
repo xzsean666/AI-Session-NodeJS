@@ -152,17 +152,18 @@ export class LoadBalancedProvider implements IProvider {
   private providers: IProvider[];
   private strategy: LoadBalanceStrategy;
   private readonly cooldownMs: number;
-  private readonly maxRetries: number;
+  private readonly configuredMaxRetries?: number;
   private readonly sessionAffinity: boolean;
   private readonly repinOnFailover: boolean;
   private readonly failoverOnAuthError: boolean;
   private readonly maxPinnedSessions: number;
   private readonly cooldowns: Map<number, number> = new Map();
   private readonly pinnedSessions: Map<string, number> = new Map();
-  private readonly metrics: Map<number, TargetMetrics> = new Map();
+  private metrics: Map<number, TargetMetrics> = new Map();
   private readonly logger?: Logger;
   private readonly hooks?: AIClientHooks;
   private currentIndex = 0;
+  private targetGeneration = 0;
 
   constructor(options: LoadBalancedProviderOptions) {
     if (!options || !options.protocol) {
@@ -178,7 +179,7 @@ export class LoadBalancedProvider implements IProvider {
     this.targets = normalizeEndpointTargets(options);
     this.strategy = options.strategy ?? "round-robin";
     this.cooldownMs = options.cooldownMs ?? 30000;
-    this.maxRetries = options.maxRetries ?? Math.max(this.targets.length, 1);
+    this.configuredMaxRetries = options.maxRetries;
     this.sessionAffinity = Boolean(options.sessionAffinity);
     this.repinOnFailover = options.repinOnFailover !== false;
     this.failoverOnAuthError = options.failoverOnAuthError !== false;
@@ -187,6 +188,40 @@ export class LoadBalancedProvider implements IProvider {
     this.hooks = options.hooks;
     this.providers = [];
     this.rebuildProviders();
+  }
+
+  getCacheIdentity(): Record<string, unknown> {
+    return {
+      strategy: this.strategy,
+      targets: this.targets.map((t) => ({
+        protocol: t.protocol ?? this.protocol,
+        baseUrl: t.baseUrl,
+        model: t.model ?? this.model,
+        reasoning: this.rawOptions.reasoning,
+        customOptions: t.customOptions ? { ...t.customOptions } : undefined,
+      })),
+    };
+  }
+
+  private pinKey(sessionId: string, userId?: string): string {
+    return userId ? `${userId}\0${sessionId}` : sessionId;
+  }
+
+  private getEffectiveMaxAttempts(): number {
+    return Math.min(this.configuredMaxRetries ?? Math.max(this.targets.length, 1), this.targets.length);
+  }
+
+  private isTargetCurrent(generation: number, targetIndex: number, target: EndpointTarget): boolean {
+    return this.targetGeneration === generation && this.targets[targetIndex] === target;
+  }
+
+  private sameTargetIdentity(a: EndpointTarget, b: EndpointTarget): boolean {
+    return (
+      a.baseUrl === b.baseUrl &&
+      a.apiKey === b.apiKey &&
+      (a.protocol ?? this.protocol) === (b.protocol ?? this.protocol) &&
+      (a.model ?? this.model) === (b.model ?? this.model)
+    );
   }
 
   private getOrCreateMetrics(index: number): TargetMetrics {
@@ -336,7 +371,7 @@ export class LoadBalancedProvider implements IProvider {
   /**
    * Explicitly pin a session to a specific target endpoint.
    */
-  pinSession(sessionId: string, target: number | string | EndpointTarget): void {
+  pinSession(sessionId: string, target: number | string | EndpointTarget, userId?: string): void {
     if (!sessionId) {
       throw new InvalidRequestError("pinSession requires a non-empty sessionId");
     }
@@ -346,25 +381,26 @@ export class LoadBalancedProvider implements IProvider {
         `Cannot pin session: target "${typeof target === "object" ? target.baseUrl : target}" not found`
       );
     }
-    this.setPinnedSession(sessionId, index);
+    this.setPinnedSession(this.pinKey(sessionId, userId), index);
   }
 
   /**
    * Unpin a session, reverting it to standard load balancing.
    */
-  unpinSession(sessionId: string): boolean {
-    return this.pinnedSessions.delete(sessionId);
+  unpinSession(sessionId: string, userId?: string): boolean {
+    return this.pinnedSessions.delete(this.pinKey(sessionId, userId));
   }
 
   /**
    * Get pinned target index for a sessionId, if established.
    * Accessing the index refreshes its recency in the LRU eviction queue.
    */
-  getPinnedTargetIndex(sessionId: string): number | undefined {
-    const idx = this.pinnedSessions.get(sessionId);
+  getPinnedTargetIndex(sessionId: string, userId?: string): number | undefined {
+    const key = this.pinKey(sessionId, userId);
+    const idx = this.pinnedSessions.get(key);
     if (idx !== undefined) {
-      this.pinnedSessions.delete(sessionId);
-      this.pinnedSessions.set(sessionId, idx);
+      this.pinnedSessions.delete(key);
+      this.pinnedSessions.set(key, idx);
     }
     return idx;
   }
@@ -372,8 +408,8 @@ export class LoadBalancedProvider implements IProvider {
   /**
    * Get pinned EndpointTarget object for a sessionId.
    */
-  getPinnedTarget(sessionId: string): EndpointTarget | undefined {
-    const idx = this.getPinnedTargetIndex(sessionId);
+  getPinnedTarget(sessionId: string, userId?: string): EndpointTarget | undefined {
+    const idx = this.getPinnedTargetIndex(sessionId, userId);
     if (idx !== undefined && idx >= 0 && idx < this.targets.length) {
       return this.targets[idx];
     }
@@ -416,12 +452,19 @@ export class LoadBalancedProvider implements IProvider {
     }
     const previousTargets = this.targets;
     const previousPins = new Map<string, EndpointTarget>();
-    for (const [sessId, idx] of this.pinnedSessions.entries()) {
+    for (const [sessKey, idx] of this.pinnedSessions.entries()) {
       if (idx >= 0 && idx < previousTargets.length) {
-        previousPins.set(sessId, previousTargets[idx]);
+        previousPins.set(sessKey, previousTargets[idx]);
+      }
+    }
+    const previousMetrics = new Map<EndpointTarget, TargetMetrics>();
+    for (const [idx, m] of this.metrics.entries()) {
+      if (idx >= 0 && idx < previousTargets.length) {
+        previousMetrics.set(previousTargets[idx], m);
       }
     }
 
+    this.targetGeneration++;
     this.targets = normalizeEndpointTargets({
       ...this.rawOptions,
       targets,
@@ -430,19 +473,24 @@ export class LoadBalancedProvider implements IProvider {
     this.cooldowns.clear();
     this.currentIndex = 0;
 
-    // Remap existing pinned sessions by matching endpoint identity instead of stale array index
+    // Remap existing pinned sessions by matching endpoint identity (including model)
     this.pinnedSessions.clear();
-    for (const [sessId, prevTarget] of previousPins.entries()) {
-      const remappedIdx = this.targets.findIndex(
-        (t) =>
-          t.baseUrl === prevTarget.baseUrl &&
-          t.apiKey === prevTarget.apiKey &&
-          (t.protocol ?? this.protocol) === (prevTarget.protocol ?? this.protocol)
-      );
+    for (const [sessKey, prevTarget] of previousPins.entries()) {
+      const remappedIdx = this.targets.findIndex((t) => this.sameTargetIdentity(t, prevTarget));
       if (remappedIdx >= 0) {
-        this.pinnedSessions.set(sessId, remappedIdx);
+        this.pinnedSessions.set(sessKey, remappedIdx);
       }
     }
+
+    // Remap metrics by matching endpoint identity and drop removed targets
+    const remappedMetrics = new Map<number, TargetMetrics>();
+    for (const [prevTarget, metric] of previousMetrics.entries()) {
+      const remappedIdx = this.targets.findIndex((t) => this.sameTargetIdentity(t, prevTarget));
+      if (remappedIdx >= 0) {
+        remappedMetrics.set(remappedIdx, metric);
+      }
+    }
+    this.metrics = remappedMetrics;
   }
 
   /**
@@ -559,7 +607,8 @@ export class LoadBalancedProvider implements IProvider {
     excludeIndices: Set<number> = new Set(),
     sessionId?: string,
     requestedTarget?: number | string | EndpointTarget,
-    isPinExplicitlyDisabled = false
+    isPinExplicitlyDisabled = false,
+    userId?: string
   ): number {
     // 1. Explicit requested target (per-request override)
     if (requestedTarget !== undefined) {
@@ -571,7 +620,7 @@ export class LoadBalancedProvider implements IProvider {
 
     // 2. Existing pinned session lookup (unless pinning is explicitly disabled for this request)
     if (!isPinExplicitlyDisabled && sessionId) {
-      const pinnedIdx = this.getPinnedTargetIndex(sessionId);
+      const pinnedIdx = this.getPinnedTargetIndex(sessionId, userId);
       if (pinnedIdx !== undefined && pinnedIdx >= 0 && pinnedIdx < this.targets.length) {
         if (!excludeIndices.has(pinnedIdx) && !this.isCoolingDown(pinnedIdx)) {
           return pinnedIdx;
@@ -607,15 +656,20 @@ export class LoadBalancedProvider implements IProvider {
     target: EndpointTarget,
     targetIndex: number,
     triedIndices: Set<number>,
+    generation: number,
     sessionId?: string
   ): boolean {
     if (err instanceof Error && err.name === "AbortError") {
       return false;
     }
 
+    const isCurrent = this.isTargetCurrent(generation, targetIndex, target);
+
     if (err instanceof RateLimitError) {
-      this.recordTargetFailure(targetIndex, err);
-      this.markCooldown(targetIndex, this.cooldownMs);
+      if (isCurrent) {
+        this.recordTargetFailure(targetIndex, err);
+        this.markCooldown(targetIndex, this.cooldownMs);
+      }
       safeInvokeHook(this.hooks?.onFailover, {
         protocol: target.protocol ?? this.protocol,
         sessionId,
@@ -634,12 +688,22 @@ export class LoadBalancedProvider implements IProvider {
     }
 
     if (err instanceof AuthenticationError && this.failoverOnAuthError) {
-      const hasAlternateKey = this.targets.some(
+      if (isCurrent) {
+        this.recordTargetFailure(targetIndex, err);
+      }
+      const alternateExists = this.targets.some(
         (t, idx) => idx !== targetIndex && !triedIndices.has(idx) && t.apiKey !== target.apiKey
       );
-      this.recordTargetFailure(targetIndex, err);
-      if (hasAlternateKey) {
-        this.markCooldown(targetIndex, this.cooldownMs);
+      if (alternateExists) {
+        if (isCurrent) {
+          // Exclude all targets sharing the same failed API key from remaining failover attempts
+          for (let idx = 0; idx < this.targets.length; idx++) {
+            if (this.targets[idx].apiKey === target.apiKey) {
+              triedIndices.add(idx);
+            }
+          }
+          this.markCooldown(targetIndex, this.cooldownMs);
+        }
         safeInvokeHook(this.hooks?.onFailover, {
           protocol: target.protocol ?? this.protocol,
           sessionId,
@@ -655,8 +719,10 @@ export class LoadBalancedProvider implements IProvider {
     }
 
     if (err instanceof ProviderError && (err.statusCode === undefined || err.statusCode >= 500)) {
-      this.recordTargetFailure(targetIndex, err);
-      this.markCooldown(targetIndex, this.cooldownMs);
+      if (isCurrent) {
+        this.recordTargetFailure(targetIndex, err);
+        this.markCooldown(targetIndex, this.cooldownMs);
+      }
       safeInvokeHook(this.hooks?.onFailover, {
         protocol: target.protocol ?? this.protocol,
         sessionId,
@@ -669,24 +735,38 @@ export class LoadBalancedProvider implements IProvider {
       return true;
     }
 
-    this.recordTargetFailure(targetIndex, err);
+    if (isCurrent) {
+      this.recordTargetFailure(targetIndex, err);
+    }
     return false;
   }
 
   async chat(request: ProviderChatRequest): Promise<ProviderChatResponse> {
     const sessionId = request.sessionId;
+    const userId = request.userId;
+    const compositePinKey = sessionId ? this.pinKey(sessionId, userId) : undefined;
     const requestedTarget = request.pinnedTarget;
     const isPinExplicitlyDisabled = request.pinSession === false;
     const shouldAutoPin = request.pinSession === true || (request.pinSession !== false && this.sessionAffinity);
-    const hasExistingPin = Boolean(sessionId && this.pinnedSessions.has(sessionId));
+    const hasExistingPin = Boolean(compositePinKey && this.pinnedSessions.has(compositePinKey));
     const allowPinning = !isPinExplicitlyDisabled && (hasExistingPin || shouldAutoPin);
 
     const triedIndices = new Set<number>();
-    const maxAttempts = Math.min(this.maxRetries, this.targets.length);
+    const maxAttempts = this.getEffectiveMaxAttempts();
     let lastError: unknown;
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const targetIndex = this.selectTargetIndex(triedIndices, sessionId, requestedTarget, isPinExplicitlyDisabled);
+      if (triedIndices.size >= this.targets.length) {
+        break;
+      }
+      const generation = this.targetGeneration;
+      const targetIndex = this.selectTargetIndex(
+        triedIndices,
+        sessionId,
+        requestedTarget,
+        isPinExplicitlyDisabled,
+        userId
+      );
       triedIndices.add(targetIndex);
       const provider = this.providers[targetIndex];
       const target = this.targets[targetIndex];
@@ -694,12 +774,14 @@ export class LoadBalancedProvider implements IProvider {
       const startedAt = Date.now();
       try {
         const res = await provider.chat(request);
-        this.recordTargetSuccess(targetIndex, Date.now() - startedAt);
+        if (this.isTargetCurrent(generation, targetIndex, target)) {
+          this.recordTargetSuccess(targetIndex, Date.now() - startedAt);
 
-        // Update pinned target only on successful response
-        if (sessionId && allowPinning) {
-          if (this.repinOnFailover || !this.pinnedSessions.has(sessionId)) {
-            this.setPinnedSession(sessionId, targetIndex);
+          // Update pinned target only on successful response
+          if (compositePinKey && allowPinning) {
+            if (this.repinOnFailover || !this.pinnedSessions.has(compositePinKey)) {
+              this.setPinnedSession(compositePinKey, targetIndex);
+            }
           }
         }
 
@@ -719,7 +801,7 @@ export class LoadBalancedProvider implements IProvider {
         return res;
       } catch (err: unknown) {
         lastError = err;
-        if (this.handleAttemptError(err, target, targetIndex, triedIndices, sessionId)) {
+        if (this.handleAttemptError(err, target, targetIndex, triedIndices, generation, sessionId)) {
           continue;
         }
         throw err;
@@ -731,18 +813,30 @@ export class LoadBalancedProvider implements IProvider {
 
   async chatStream(request: ProviderChatRequest): Promise<AsyncIterable<ProviderChunkResponse>> {
     const sessionId = request.sessionId;
+    const userId = request.userId;
+    const compositePinKey = sessionId ? this.pinKey(sessionId, userId) : undefined;
     const requestedTarget = request.pinnedTarget;
     const isPinExplicitlyDisabled = request.pinSession === false;
     const shouldAutoPin = request.pinSession === true || (request.pinSession !== false && this.sessionAffinity);
-    const hasExistingPin = Boolean(sessionId && this.pinnedSessions.has(sessionId));
+    const hasExistingPin = Boolean(compositePinKey && this.pinnedSessions.has(compositePinKey));
     const allowPinning = !isPinExplicitlyDisabled && (hasExistingPin || shouldAutoPin);
 
     const triedIndices = new Set<number>();
-    const maxAttempts = Math.min(this.maxRetries, this.targets.length);
+    const maxAttempts = this.getEffectiveMaxAttempts();
     let lastError: unknown;
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const targetIndex = this.selectTargetIndex(triedIndices, sessionId, requestedTarget, isPinExplicitlyDisabled);
+      if (triedIndices.size >= this.targets.length) {
+        break;
+      }
+      const generation = this.targetGeneration;
+      const targetIndex = this.selectTargetIndex(
+        triedIndices,
+        sessionId,
+        requestedTarget,
+        isPinExplicitlyDisabled,
+        userId
+      );
       triedIndices.add(targetIndex);
       const provider = this.providers[targetIndex];
       const target = this.targets[targetIndex];
@@ -750,13 +844,6 @@ export class LoadBalancedProvider implements IProvider {
       const startedAt = Date.now();
       try {
         const stream = await provider.chatStream(request);
-        this.recordTargetSuccess(targetIndex, Date.now() - startedAt);
-
-        if (sessionId && allowPinning) {
-          if (this.repinOnFailover || !this.pinnedSessions.has(sessionId)) {
-            this.setPinnedSession(sessionId, targetIndex);
-          }
-        }
 
         const targetInfo: TargetInfo = {
           index: targetIndex,
@@ -765,25 +852,51 @@ export class LoadBalancedProvider implements IProvider {
           model: target.model ?? this.model,
         };
 
+        const onStreamFailure = (err: unknown): void => {
+          if (this.isTargetCurrent(generation, targetIndex, target)) {
+            this.recordTargetFailure(targetIndex, err);
+          }
+        };
+        const onStreamComplete = (): void => {
+          if (this.isTargetCurrent(generation, targetIndex, target)) {
+            this.recordTargetSuccess(targetIndex, Date.now() - startedAt);
+            if (compositePinKey && allowPinning) {
+              if (this.repinOnFailover || !this.pinnedSessions.has(compositePinKey)) {
+                this.setPinnedSession(compositePinKey, targetIndex);
+              }
+            }
+          }
+        };
         return (async function* () {
-          for await (const chunk of stream) {
-            if (chunk.raw && typeof chunk.raw === "object" && !Array.isArray(chunk.raw)) {
-              yield {
-                ...chunk,
-                target: targetInfo,
-                raw: { ...(chunk.raw as Record<string, unknown>), target: targetInfo, targetIndex },
-              };
-            } else {
-              yield {
-                ...chunk,
-                target: targetInfo,
-              };
+          let completedNormally = false;
+          try {
+            for await (const chunk of stream) {
+              if (chunk.raw && typeof chunk.raw === "object" && !Array.isArray(chunk.raw)) {
+                yield {
+                  ...chunk,
+                  target: targetInfo,
+                  raw: { ...(chunk.raw as Record<string, unknown>), target: targetInfo, targetIndex },
+                };
+              } else {
+                yield {
+                  ...chunk,
+                  target: targetInfo,
+                };
+              }
+            }
+            completedNormally = true;
+          } catch (err: unknown) {
+            onStreamFailure(err);
+            throw err;
+          } finally {
+            if (completedNormally) {
+              onStreamComplete();
             }
           }
         })();
       } catch (err: unknown) {
         lastError = err;
-        if (this.handleAttemptError(err, target, targetIndex, triedIndices, sessionId)) {
+        if (this.handleAttemptError(err, target, targetIndex, triedIndices, generation, sessionId)) {
           continue;
         }
         throw err;

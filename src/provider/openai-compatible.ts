@@ -6,15 +6,74 @@ import type {
   ProviderChunkResponse,
 } from "../types/provider.js";
 import type { ToolCall } from "../types/message.js";
-import { ProviderError, InvalidRequestError } from "../types/errors.js";
+import { ProviderError, RateLimitError, InvalidRequestError } from "../types/errors.js";
 import {
   handleProviderHttpError,
   iterateSSEEvents,
   extractProviderRequestOptions,
   executeProviderFetch,
   resolveReasoningSetting,
+  appendEndpointUrl,
+  mergeHeaders,
 } from "./utils.js";
 import { ProviderManager } from "./provider-manager.js";
+
+function parseToolCallArguments(rawArgs: string): {
+  args: Record<string, unknown>;
+  parseError?: string;
+} {
+  try {
+    const parsed = JSON.parse(rawArgs);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return { args: parsed as Record<string, unknown> };
+    }
+    return {
+      args: {},
+      parseError: "Tool call arguments must be a JSON object",
+    };
+  } catch (err) {
+    return {
+      args: {},
+      parseError: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function throwOpenAIPayloadError(errorPayload: unknown, protocol: string): never {
+  let message = `Provider "${protocol}" returned an error payload`;
+  let statusCode: number | undefined;
+  let errorCode = "";
+
+  if (typeof errorPayload === "string") {
+    message = errorPayload;
+  } else if (errorPayload && typeof errorPayload === "object") {
+    const errObj = errorPayload as Record<string, unknown>;
+    if (typeof errObj.message === "string") {
+      message = errObj.message;
+    }
+    if (typeof errObj.code === "number") {
+      statusCode = errObj.code;
+    } else if (typeof errObj.status === "number") {
+      statusCode = errObj.status;
+    }
+    if (typeof errObj.type === "string") {
+      errorCode = errObj.type;
+    } else if (typeof errObj.code === "string") {
+      errorCode = errObj.code;
+    }
+  }
+
+  const options = {
+    protocol,
+    statusCode,
+    rawError: errorPayload,
+  };
+
+  if (statusCode === 429 || /rate.?limit|quota/i.test(errorCode)) {
+    throw new RateLimitError(message, options);
+  }
+  throw new ProviderError(message, options);
+}
 
 /**
  * Provider adapter for OpenAI and OpenAI-compatible services (vLLM, LiteLLM, Ollama, etc.)
@@ -33,23 +92,38 @@ export class OpenAICompatibleProvider implements IProvider {
     this.baseUrl = config.baseUrl;
   }
 
+  getCacheIdentity(): Record<string, unknown> {
+    return {
+      model: this.config.model,
+      baseUrl: this.baseUrl,
+      reasoning: this.config.reasoning,
+      customOptions: this.config.customOptions ? { ...this.config.customOptions } : undefined,
+    };
+  }
+
   private getChatEndpoint(): string {
-    const base = this.baseUrl.replace(/\/+$/, "");
-    if (base.endsWith("/chat/completions")) {
-      return base;
+    try {
+      const parsed = new URL(this.baseUrl);
+      const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+      if (normalizedPath.endsWith("/chat/completions")) {
+        parsed.pathname = normalizedPath;
+        return parsed.toString();
+      }
+    } catch {
+      const stripped = this.baseUrl.replace(/[?#].*$/, "").replace(/\/+$/, "");
+      if (stripped.endsWith("/chat/completions")) {
+        return this.baseUrl;
+      }
     }
-    return `${base}/chat/completions`;
+    return appendEndpointUrl(this.baseUrl, "/chat/completions");
   }
 
   private getHeaders(): Record<string, string> {
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      ...this.config.headers,
-    };
-    if (this.config.apiKey) {
-      headers["Authorization"] = `Bearer ${this.config.apiKey}`;
-    }
-    return headers;
+    return mergeHeaders(
+      { "Content-Type": "application/json" },
+      this.config.headers,
+      this.config.apiKey ? { Authorization: `Bearer ${this.config.apiKey}` } : undefined
+    );
   }
 
   private buildMessages(request: ProviderChatRequest): Array<Record<string, any>> {
@@ -133,21 +207,17 @@ export class OpenAICompatibleProvider implements IProvider {
         typeof tc?.function?.arguments === "string"
           ? tc.function.arguments
           : JSON.stringify(tc?.function?.arguments ?? {});
-      let parsedArgs: Record<string, unknown> = {};
-      try {
-        const parsed = JSON.parse(rawArgs);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          parsedArgs = parsed as Record<string, unknown>;
-        }
-      } catch {
-        parsedArgs = {};
-      }
-      return {
+      const { args, parseError } = parseToolCallArguments(rawArgs === "" ? "{}" : rawArgs);
+      const toolCall: ToolCall = {
         id: tc?.id || `call_${idx}`,
         name: tc?.function?.name || "",
-        arguments: parsedArgs,
+        arguments: args,
         rawArguments: rawArgs,
       };
+      if (parseError !== undefined) {
+        toolCall.argumentsParseError = parseError;
+      }
+      return toolCall;
     });
   }
 
@@ -216,6 +286,10 @@ export class OpenAICompatibleProvider implements IProvider {
         statusCode: response.status,
         cause: err,
       });
+    }
+
+    if (data?.error && (!Array.isArray(data.choices) || data.choices.length === 0)) {
+      throwOpenAIPayloadError(data.error, this.protocol);
     }
 
     const choice = data.choices?.[0];
@@ -321,6 +395,8 @@ export class OpenAICompatibleProvider implements IProvider {
       });
     }
 
+    const protocol = this.protocol;
+
     return (async function* () {
       let accumulatedUsage: any = undefined;
       let lastStopReason: string | undefined;
@@ -334,21 +410,17 @@ export class OpenAICompatibleProvider implements IProvider {
         return Array.from(toolCallBuffers.entries())
           .sort((a, b) => a[0] - b[0])
           .map(([idx, buf]) => {
-            let parsedArgs: Record<string, unknown> = {};
-            try {
-              const parsed = JSON.parse(buf.rawArguments || "{}");
-              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                parsedArgs = parsed as Record<string, unknown>;
-              }
-            } catch {
-              parsedArgs = {};
-            }
-            return {
+            const { args, parseError } = parseToolCallArguments(buf.rawArguments || "{}");
+            const toolCall: ToolCall = {
               id: buf.id || `call_${idx}`,
               name: buf.name,
-              arguments: parsedArgs,
+              arguments: args,
               rawArguments: buf.rawArguments,
             };
+            if (parseError !== undefined) {
+              toolCall.argumentsParseError = parseError;
+            }
+            return toolCall;
           });
       };
 
@@ -357,6 +429,7 @@ export class OpenAICompatibleProvider implements IProvider {
         if (trimmed === "[DONE]") {
           yield {
             delta: "",
+            role: "assistant",
             done: true,
             toolCalls: buildAssembledToolCalls(),
             stopReason: lastStopReason,
@@ -372,6 +445,10 @@ export class OpenAICompatibleProvider implements IProvider {
           parsed = JSON.parse(trimmed);
         } catch {
           continue;
+        }
+
+        if (parsed?.error) {
+          throwOpenAIPayloadError(parsed.error, protocol);
         }
 
         if (parsed.usage) {
@@ -410,22 +487,19 @@ export class OpenAICompatibleProvider implements IProvider {
         }
 
         const finishReason = choice?.finish_reason;
-        const isDone = Boolean(finishReason && finishReason !== "null");
-        if (isDone) {
+        if (finishReason && finishReason !== "null") {
           lastStopReason = String(finishReason);
         }
 
-        if (!deltaContent && !deltaReasoning && !isDone && !parsed.usage) {
+        if (!deltaContent && !deltaReasoning && !parsed.usage) {
           continue;
         }
 
         yield {
           delta: deltaContent,
           reasoning: deltaReasoning || undefined,
-          toolCalls: isDone ? buildAssembledToolCalls() : undefined,
-          stopReason: isDone ? lastStopReason : undefined,
           role: "assistant",
-          done: isDone,
+          done: false,
           usage: accumulatedUsage,
           raw: parsed,
         };
@@ -433,6 +507,7 @@ export class OpenAICompatibleProvider implements IProvider {
 
       yield {
         delta: "",
+        role: "assistant",
         done: true,
         toolCalls: buildAssembledToolCalls(),
         stopReason: lastStopReason,

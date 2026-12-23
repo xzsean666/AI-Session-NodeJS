@@ -152,7 +152,9 @@ describe("MemoryManager", () => {
     });
     await manager.flush();
 
-    const mirrorFile = path.join(dir, "user_u1", "journal.md");
+    const scopeDirs = fs.readdirSync(dir).filter((name) => /^user_u1_[0-9a-f]{8}$/.test(name));
+    expect(scopeDirs).toHaveLength(1);
+    const mirrorFile = path.join(dir, scopeDirs[0], "journal.md");
     expect(fs.existsSync(mirrorFile)).toBe(true);
     const md = fs.readFileSync(mirrorFile, "utf8");
     expect(md).toContain("Today we finished the persistent memory SDK.");
@@ -315,9 +317,9 @@ describe("MemoryManager", () => {
           role: "assistant",
           content: "Cluster upgraded from Node 22 to Node 24 in production.",
         }),
-        chatStream: async function* () {
+        chatStream: async () => (async function* () {
           yield { delta: "", done: true };
-        },
+        })(),
       },
     });
     expect(llmMerge.createdIds).toHaveLength(1);
@@ -344,9 +346,9 @@ describe("MemoryManager", () => {
         chat: async () => {
           throw new Error("provider outage");
         },
-        chatStream: async function* () {
+        chatStream: async () => (async function* () {
           yield { delta: "", done: true };
-        },
+        })(),
       },
     });
     expect(fbMerge.createdIds).toHaveLength(1);

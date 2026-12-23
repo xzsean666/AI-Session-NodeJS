@@ -46,7 +46,7 @@ export function computeDecayFactor(
 }
 
 function escapeMemoryContainerTags(text: string): string {
-  return text.replace(/<\/?retrieved_memory_context>/gi, (match) =>
+  return text.replace(/<\/?\s*retrieved_memory_context\b[^>]*>/gi, (match) =>
     match.replace("<", "&lt;").replace(">", "&gt;")
   );
 }
@@ -318,24 +318,43 @@ export class MemoryRetriever {
         }
 
         const activeVecHits = vecHits.filter((v) => v && v.memoryId);
+        let effectiveVecCount = 0;
         if (activeVecHits.length > 0) {
-          const sortedVec = [...activeVecHits].sort((a, b) => b.score - a.score);
+          // Deduplicate by memoryId keeping highest score before fetching records
+          const bestVecById = new Map<string, number>();
+          for (const vh of activeVecHits) {
+            const prev = bestVecById.get(vh.memoryId);
+            if (prev === undefined || vh.score > prev) {
+              bestVecById.set(vh.memoryId, vh.score);
+            }
+          }
+          const sortedVec = Array.from(bestVecById.entries())
+            .map(([memoryId, score]) => ({ memoryId, score }))
+            .sort((a, b) => b.score - a.score);
+          const cutoff =
+            opts.lookbackDays !== undefined ? now - opts.lookbackDays * 86_400_000 : undefined;
+
+          const fetchedMemories = await Promise.all(
+            sortedVec.map((vh) => Promise.resolve(this.storage.getById(vh.memoryId)))
+          );
           for (let rank = 0; rank < sortedVec.length; rank++) {
-            const vh = sortedVec[rank];
-            const mem = await this.storage.getById(vh.memoryId);
+            const mem = fetchedMemories[rank];
             if (!mem || mem.scope !== scope || mem.status !== "active") continue;
+            if (mem.expiresAt !== undefined && mem.expiresAt <= now) continue;
+            if (cutoff !== undefined && mem.createdAt < cutoff) continue;
             if (!mem.tags.some((t) => tags.includes(t))) continue;
             const entry = ensureEntry(mem);
-            entry.rrfScore += 1 / (rrfK + rank + 1);
+            entry.rrfScore += 1 / (rrfK + effectiveVecCount + 1);
             entry.matchedBy.add("vector");
             entry.onlyCommonKeywords = false;
+            effectiveVecCount++;
           }
         }
 
         const activeChannels =
           (rankedKwHits.length > 0 ? 1 : 0) +
           (ftsHits.length > 0 ? 1 : 0) +
-          (activeVecHits.length > 0 ? 1 : 0);
+          (effectiveVecCount > 0 ? 1 : 0);
         const normDenom = Math.max(1, activeChannels) * (1 / (rrfK + 1));
 
         for (const entry of fused.values()) {

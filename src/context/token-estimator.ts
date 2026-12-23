@@ -9,14 +9,15 @@ export function defaultTokenEstimator(text: string): number {
     return 0;
   }
 
-  // Single-pass O(N) scan: CJK BMP ranges \u4e00-\u9fa5, \u3040-\u30ff, \uac00-\ud7af
-  // Zero array/string heap allocations, 3x faster than regex matching
+  // Single-pass O(N) scan: CJK Unified Ideographs \u4e00-\u9fff, Extension A \u3400-\u4dbf,
+  // Hiragana/Katakana \u3040-\u30ff, Hangul \uac00-\ud7af. Zero heap allocations.
   let cjkCount = 0;
   const len = text.length;
   for (let i = 0; i < len; i++) {
     const code = text.charCodeAt(i);
     if (
-      (code >= 0x4e00 && code <= 0x9fa5) ||
+      (code >= 0x4e00 && code <= 0x9fff) ||
+      (code >= 0x3400 && code <= 0x4dbf) ||
       (code >= 0x3040 && code <= 0x30ff) ||
       (code >= 0xac00 && code <= 0xd7af)
     ) {
@@ -57,17 +58,31 @@ export function estimateMessageTokens(
         }
       }
     }
-  } else {
-    contentTokens = estimator(message.content ? String(message.content) : "");
+  } else if (message.content !== null && message.content !== undefined) {
+    if (typeof message.content === "object") {
+      try {
+        contentTokens = estimator(JSON.stringify(message.content));
+      } catch {
+        contentTokens = estimator(String(message.content));
+      }
+    } else {
+      contentTokens = estimator(String(message.content));
+    }
   }
 
   if (Array.isArray(message.toolCalls) && message.toolCalls.length > 0) {
     for (const tc of message.toolCalls) {
       if (tc.name) contentTokens += estimator(tc.name);
-      const argsStr =
-        typeof tc.rawArguments === "string"
-          ? tc.rawArguments
-          : JSON.stringify(tc.arguments ?? {});
+      let argsStr: string;
+      if (typeof tc.rawArguments === "string") {
+        argsStr = tc.rawArguments;
+      } else {
+        try {
+          argsStr = JSON.stringify(tc.arguments ?? {});
+        } catch {
+          argsStr = String(tc.arguments ?? "");
+        }
+      }
       contentTokens += estimator(argsStr) + 6;
     }
   }

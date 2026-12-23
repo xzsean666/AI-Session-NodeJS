@@ -27,7 +27,7 @@ AIClient（配置 Provider、存储、缓存、全局记忆、hooks）
   └── Session（按 userId + sessionId 隔离）
         ├── 历史持久化：默认 node:sqlite（Node >= 22.5）；可切换 Memory / Redis / D1 / Postgres / CachedStorage
         ├── 上下文压缩：ContextManager 增量摘要（保护 toolCalls / tool 结果配对不被切断）
-        ├── 知识库 RAG：system: { path | files | content }，支持 Markdown 分块、代码骨架、FTS5
+        ├── 知识库 RAG：双池知识库（`client.knowledge.kb` + `client.knowledge.tag`）与 `SessionOptions.knowledge`，支持 Markdown 分块、代码骨架、FTS5
         ├── 持久记忆：memory 选项（Scoped Tags 隔离 + 隐藏内联提取 + RRF 双索引召回）
         ├── 工具调用：chat() 自动多轮执行；chatStream()/stream() 返回组装后的 toolCalls
         ├── 结构化输出：chatJson<T>()（宽容解析 + 可选校验 + 无污染重试/回滚）
@@ -64,8 +64,8 @@ pnpm add git+https://github.com/xzsean666/AI-Session-NodeJS.git
 | 多 Key / 多节点容灾 + 提高 KV Cache 命中率 | `targets`（或 `baseUrls` / `apiKeys`）+ `sessionAffinity: true` |
 | 开关/调节思考模式（Thinking / Reasoning） | `reasoning: false \| "none" \| true \| "low" \| "medium" \| "high" \| { enabled, effort, budgetTokens }` |
 | 流式输出到终端 / Web `Response` / Express | `session.stream(...)` → `for await` / `.text()` / `.toReadableStream("sse")` / `.pipeToResponse(res)` |
-| 挂载本地文档目录做 RAG | `system: { path: "./docs", mode: "rag" }`（Node 环境） |
-| 在 Worker / 无盘环境做 RAG | `system: { files: { "a.md": "..." } }` 或 `system: { content: "..." }` |
+| 挂载本地文档目录做 RAG | `ai.knowledge.kb.register({ kbId: "docs", path: "./docs" })` + `knowledge: { kbs: ["docs"] }`（Node 环境） |
+| 在 Worker / 无盘环境做 RAG | `knowledge.kb.register({ kbId: "docs", files: { "a.md": "..." } })` 或 `content: "..."` |
 | 跨会话记住用户偏好/事实（支持多租户共享与隔离） | `ai.session({ ..., memory: true \| string[] \| SessionMemoryOptions })` |
 | 让模型自动调用本地函数 | `tools: [{ name, description, parameters, execute }]` + `session.chat(...)` |
 | 稳定拿到结构化 JSON 对象 | `session.chatJson<T>(prompt, { schema, validate, maxParseRetries })` |
@@ -84,8 +84,8 @@ pnpm add git+https://github.com/xzsean666/AI-Session-NodeJS.git
    - 用 `targets[].baseUrl`（不是 `url`）
    - 用 `loadBalance.sessionAffinity`（不是 `loadBalance.pinSession`；但 `SessionOptions.pinSession` 和 `ProviderChatRequest.pinSession` 仍有效，用于单会话/单请求覆盖）
    - 用 `SessionOptions.system`（不是 `SessionOptions.systemContext`；`SessionData.systemContext` 仍是持久化数据结构里的字段名）
-3. **知识库必须显式传对象**：`system: { path: "./docs" }`。传字符串路径（如 `system: "./docs"`）会被当作普通系统提示词，不再做 `fs.existsSync()` 猜测。
-4. **`chatStream()` / `stream()` 不会自动执行工具循环**：只有 `session.chat()` 会在工具含 `execute` 函数时自动执行多轮（默认最多 `maxToolRounds: 5`）；流式接口仅在完成时于 `chunk.toolCalls` 输出组装好的调用列表。另外，当 `session.chat()` 第 1 轮已执行工具、后续轮次调用 LLM 失败时，默认 `persistToolsOnError: true` 会保留已执行工具记录以防副作用历史丢失（纯查询场景可设 `false` 回滚）。
+3. **知识库必须通过 `client.knowledge` 与 `SessionOptions.knowledge` 配置**：`SessionOptions.system` 仅接受纯字符串系统提示词，不再接受对象形式的知识库配置。
+4. **`chatStream()` / `stream()` 默认不自动执行工具循环**：默认只有 `session.chat()` 会在工具含 `execute` 函数时自动执行多轮（默认最多 `maxToolRounds: 5`）；流式场景如需“边吐字边执行工具”，请显式传 `autoExecuteTools: true` 并监听 `chunk.toolEvent`（`type: "call" | "result"`）。另外，多轮工具调用后续轮次失败时，默认 `persistToolsOnError: true` 会保留已执行工具记录以防副作用历史丢失（纯查询场景可设 `false` 回滚）。接入 MCP 可使用零依赖适配器 `fromMcpClient(mcpClient, { include, exclude, prefix, timeoutMs })`。
 5. **启用持久记忆时，退出前优先 `await ai.closeAsync()`**：异步记忆提取在后台串行队列写入；同步 `ai.close()` 会取消待处理的镜像导出定时器，不会等待队列排空。单次测试/断言前可 `await session.flushMemory()` 或 `await ai.flushMemory()`。
 6. **共享记忆默认禁止写入**：`shared:*` / `org:*` / `project:*` / `team:*` 标签默认可按需读，但 `allowSharedWrite` 默认 `false`。需要写入共享记忆时必须显式设置 `allowSharedWrite: true`。
 7. **`inline` 记忆模式下不要依赖响应缓存**：SDK 会在 `inline` 记忆请求上自动强制 `noCache: true` 以避免缓存旧的隐藏提取块。

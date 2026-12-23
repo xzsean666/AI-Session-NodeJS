@@ -59,10 +59,10 @@ describe("ResponseCache & CachedProvider", () => {
           content: `Computed answer ${callCount}: ${req.messages[0].content}`,
         };
       },
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         callCount++;
         yield { delta: `Streamed answer ${callCount}`, done: true };
-      },
+      })(),
     };
 
     const cachedProvider = new CachedProvider(mockProvider, { ttlMs: 10000 });
@@ -96,11 +96,11 @@ describe("ResponseCache & CachedProvider", () => {
     const mockProvider: IProvider = {
       protocol: "openai",
       chat: async () => ({ role: "assistant", content: "test" }),
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         callCount++;
         yield { delta: "Hello ", done: false };
         yield { delta: "world!", done: true };
-      },
+      })(),
     };
 
     const cachedProvider = new CachedProvider(mockProvider, { ttlMs: 10000 });
@@ -134,9 +134,9 @@ describe("ResponseCache & CachedProvider", () => {
         callCount++;
         return { role: "assistant", content: `Call #${callCount}` };
       },
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "stream", done: true };
-      },
+      })(),
     };
 
     const client = new AIClient({
@@ -160,9 +160,9 @@ describe("ResponseCache & CachedProvider", () => {
         content: "cached with target",
         target: targetInfo,
       }),
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "hi", done: true, target: targetInfo };
-      },
+      })(),
     };
 
     const cachedProvider = new CachedProvider(mockProvider, cache);

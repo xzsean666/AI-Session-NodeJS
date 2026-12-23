@@ -7,7 +7,7 @@ import type {
   Usage,
 } from "../types/provider.js";
 import type { ToolCall } from "../types/message.js";
-import { ProviderError, InvalidRequestError } from "../types/errors.js";
+import { ProviderError, RateLimitError, InvalidRequestError } from "../types/errors.js";
 import {
   handleProviderHttpError,
   iterateSSEEvents,
@@ -15,8 +15,36 @@ import {
   executeProviderFetch,
   resolveReasoningSetting,
   reasoningEffortToBudgetTokens,
+  appendEndpointUrl,
+  mergeHeaders,
 } from "./utils.js";
+import { parseDataUrl } from "./multimodal.js";
 import { ProviderManager } from "./provider-manager.js";
+
+function throwAnthropicStreamError(errorPayload: unknown, protocol: string): never {
+  let message = `Anthropic stream error: ${typeof errorPayload === "string" ? errorPayload : JSON.stringify(errorPayload)}`;
+  let errType = "";
+
+  if (errorPayload && typeof errorPayload === "object") {
+    const errObj = errorPayload as Record<string, unknown>;
+    if (typeof errObj.message === "string") {
+      message = errObj.message;
+    }
+    if (typeof errObj.type === "string") {
+      errType = errObj.type;
+    }
+  }
+
+  const options = {
+    protocol,
+    rawError: errorPayload,
+  };
+
+  if (errType === "rate_limit_error") {
+    throw new RateLimitError(message, options);
+  }
+  throw new ProviderError(message, options);
+}
 
 /**
  * Provider adapter for Anthropic Claude API and compatible proxies.
@@ -35,27 +63,48 @@ export class AnthropicProvider implements IProvider {
     this.baseUrl = config.baseUrl;
   }
 
+  getCacheIdentity(): Record<string, unknown> {
+    return {
+      model: this.config.model,
+      baseUrl: this.baseUrl,
+      reasoning: this.config.reasoning,
+      customOptions: this.config.customOptions ? { ...this.config.customOptions } : undefined,
+    };
+  }
+
   private getMessagesEndpoint(): string {
-    const base = this.baseUrl.replace(/\/+$/, "");
-    if (base.endsWith("/messages")) {
-      return base;
+    try {
+      const parsed = new URL(this.baseUrl);
+      const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+      if (normalizedPath.endsWith("/messages")) {
+        parsed.pathname = normalizedPath;
+        return parsed.toString();
+      }
+      if (normalizedPath.endsWith("/v1")) {
+        return appendEndpointUrl(this.baseUrl, "/messages");
+      }
+      return appendEndpointUrl(this.baseUrl, "/v1/messages");
+    } catch {
+      const stripped = this.baseUrl.replace(/[?#].*$/, "").replace(/\/+$/, "");
+      if (stripped.endsWith("/messages")) {
+        return this.baseUrl;
+      }
+      if (stripped.endsWith("/v1")) {
+        return appendEndpointUrl(this.baseUrl, "/messages");
+      }
+      return appendEndpointUrl(this.baseUrl, "/v1/messages");
     }
-    if (base.endsWith("/v1")) {
-      return `${base}/messages`;
-    }
-    return `${base}/v1/messages`;
   }
 
   private getHeaders(): Record<string, string> {
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      "anthropic-version": "2023-06-01",
-      ...this.config.headers,
-    };
-    if (this.config.apiKey) {
-      headers["x-api-key"] = this.config.apiKey;
-    }
-    return headers;
+    return mergeHeaders(
+      {
+        "Content-Type": "application/json",
+        "anthropic-version": "2023-06-01",
+      },
+      this.config.headers,
+      this.config.apiKey ? { "x-api-key": this.config.apiKey } : undefined
+    );
   }
 
   private extractSystemAndMessages(request: ProviderChatRequest): {
@@ -108,19 +157,17 @@ export class AnthropicProvider implements IProvider {
           content = msg.content.map((item) => {
             if (item && typeof item === "object" && (item as any).type === "image_url" && (item as any).image_url?.url) {
               const url = (item as any).image_url.url;
-              if (url.startsWith("data:")) {
-                const match = url.match(/^data:([^;]+);base64,(.+)$/);
-                if (match) {
-                  return {
-                    type: "image",
-                    source: {
-                      type: "base64",
-                      media_type: match[1],
-                      data: match[2],
-                    },
-                  };
-                }
-              } else if (url.startsWith("http://") || url.startsWith("https://")) {
+              const parsed = parseDataUrl(url);
+              if (parsed) {
+                return {
+                  type: "image",
+                  source: {
+                    type: "base64",
+                    media_type: parsed.mimeType,
+                    data: parsed.data,
+                  },
+                };
+              } else if (/^https?:\/\//i.test(url)) {
                 return {
                   type: "image",
                   source: {
@@ -191,18 +238,35 @@ export class AnthropicProvider implements IProvider {
       ...customOptions,
     };
 
-    let thinkingEnabled = false;
     if (reasoningSetting && payload.thinking === undefined) {
       if (!reasoningSetting.enabled) {
         payload.thinking = { type: "disabled" };
       } else {
-        const budget =
+        const rawBudget =
           reasoningSetting.budgetTokens ?? reasoningEffortToBudgetTokens(reasoningSetting.effort);
+        const budget = Math.max(1024, rawBudget);
         payload.thinking = { type: "enabled", budget_tokens: budget };
-        thinkingEnabled = true;
         if (Number(payload.max_tokens) <= budget) {
           payload.max_tokens = budget + 1024;
         }
+      }
+    }
+
+    const thinkingObj =
+      payload.thinking && typeof payload.thinking === "object"
+        ? (payload.thinking as Record<string, unknown>)
+        : undefined;
+    const thinkingEnabled = thinkingObj?.type === "enabled";
+    if (thinkingEnabled && thinkingObj) {
+      if (typeof thinkingObj.budget_tokens === "number") {
+        const clampedBudget = Math.max(1024, thinkingObj.budget_tokens);
+        payload.thinking = { ...thinkingObj, budget_tokens: clampedBudget };
+        if (Number(payload.max_tokens) <= clampedBudget) {
+          payload.max_tokens = clampedBudget + 1024;
+        }
+      }
+      if (payload.temperature !== undefined && payload.temperature !== 1) {
+        delete payload.temperature;
       }
     }
 
@@ -214,20 +278,22 @@ export class AnthropicProvider implements IProvider {
       payload.temperature = request.temperature;
     }
 
-    if (request.tools && request.tools.length > 0 && payload.tools === undefined && request.toolChoice !== "none") {
+    if (request.tools && request.tools.length > 0 && payload.tools === undefined) {
       payload.tools = request.tools.map((t) => ({
         name: t.name,
         description: t.description,
         input_schema: t.parameters ?? { type: "object", properties: {} },
       }));
-      if (request.toolChoice && payload.tool_choice === undefined) {
-        if (request.toolChoice === "auto") {
-          payload.tool_choice = { type: "auto" };
-        } else if (request.toolChoice === "required") {
-          payload.tool_choice = { type: "any" };
-        } else if (typeof request.toolChoice === "object") {
-          payload.tool_choice = { type: "tool", name: request.toolChoice.name };
-        }
+    }
+    if (request.toolChoice && payload.tool_choice === undefined && payload.tools !== undefined) {
+      if (request.toolChoice === "auto") {
+        payload.tool_choice = { type: "auto" };
+      } else if (request.toolChoice === "none") {
+        payload.tool_choice = { type: "none" };
+      } else if (request.toolChoice === "required") {
+        payload.tool_choice = { type: "any" };
+      } else if (typeof request.toolChoice === "object") {
+        payload.tool_choice = { type: "tool", name: request.toolChoice.name };
       }
     }
 
@@ -338,18 +404,35 @@ export class AnthropicProvider implements IProvider {
       ...customOptions,
     };
 
-    let thinkingEnabled = false;
     if (reasoningSetting && payload.thinking === undefined) {
       if (!reasoningSetting.enabled) {
         payload.thinking = { type: "disabled" };
       } else {
-        const budget =
+        const rawBudget =
           reasoningSetting.budgetTokens ?? reasoningEffortToBudgetTokens(reasoningSetting.effort);
+        const budget = Math.max(1024, rawBudget);
         payload.thinking = { type: "enabled", budget_tokens: budget };
-        thinkingEnabled = true;
         if (Number(payload.max_tokens) <= budget) {
           payload.max_tokens = budget + 1024;
         }
+      }
+    }
+
+    const thinkingObj =
+      payload.thinking && typeof payload.thinking === "object"
+        ? (payload.thinking as Record<string, unknown>)
+        : undefined;
+    const thinkingEnabled = thinkingObj?.type === "enabled";
+    if (thinkingEnabled && thinkingObj) {
+      if (typeof thinkingObj.budget_tokens === "number") {
+        const clampedBudget = Math.max(1024, thinkingObj.budget_tokens);
+        payload.thinking = { ...thinkingObj, budget_tokens: clampedBudget };
+        if (Number(payload.max_tokens) <= clampedBudget) {
+          payload.max_tokens = clampedBudget + 1024;
+        }
+      }
+      if (payload.temperature !== undefined && payload.temperature !== 1) {
+        delete payload.temperature;
       }
     }
 
@@ -360,20 +443,22 @@ export class AnthropicProvider implements IProvider {
       payload.temperature = request.temperature;
     }
 
-    if (request.tools && request.tools.length > 0 && payload.tools === undefined && request.toolChoice !== "none") {
+    if (request.tools && request.tools.length > 0 && payload.tools === undefined) {
       payload.tools = request.tools.map((t) => ({
         name: t.name,
         description: t.description,
         input_schema: t.parameters ?? { type: "object", properties: {} },
       }));
-      if (request.toolChoice && payload.tool_choice === undefined) {
-        if (request.toolChoice === "auto") {
-          payload.tool_choice = { type: "auto" };
-        } else if (request.toolChoice === "required") {
-          payload.tool_choice = { type: "any" };
-        } else if (typeof request.toolChoice === "object") {
-          payload.tool_choice = { type: "tool", name: request.toolChoice.name };
-        }
+    }
+    if (request.toolChoice && payload.tool_choice === undefined && payload.tools !== undefined) {
+      if (request.toolChoice === "auto") {
+        payload.tool_choice = { type: "auto" };
+      } else if (request.toolChoice === "none") {
+        payload.tool_choice = { type: "none" };
+      } else if (request.toolChoice === "required") {
+        payload.tool_choice = { type: "any" };
+      } else if (typeof request.toolChoice === "object") {
+        payload.tool_choice = { type: "tool", name: request.toolChoice.name };
       }
     }
 
@@ -403,6 +488,8 @@ export class AnthropicProvider implements IProvider {
       });
     }
 
+    const protocol = this.protocol;
+
     return (async function* () {
       let promptTokens = 0;
       let completionTokens = 0;
@@ -415,20 +502,28 @@ export class AnthropicProvider implements IProvider {
           .sort((a, b) => a[0] - b[0])
           .map(([idx, block]) => {
             let parsedArgs: Record<string, unknown> = {};
+            let parseError: string | undefined;
             try {
               const parsed = JSON.parse(block.inputJson || "{}");
               if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
                 parsedArgs = parsed as Record<string, unknown>;
+              } else {
+                parseError = "Tool call arguments must be a JSON object";
               }
-            } catch {
+            } catch (err) {
               parsedArgs = {};
+              parseError = err instanceof Error ? err.message : String(err);
             }
-            return {
+            const toolCall: ToolCall = {
               id: block.id || `toolu_${idx}`,
               name: block.name,
               arguments: parsedArgs,
               rawArguments: block.inputJson || undefined,
             };
+            if (parseError !== undefined) {
+              toolCall.argumentsParseError = parseError;
+            }
+            return toolCall;
           });
       };
 
@@ -437,10 +532,14 @@ export class AnthropicProvider implements IProvider {
         const dataStr = event.data?.trim();
 
         if (eventType === "error") {
-          throw new ProviderError(`Anthropic stream error: ${dataStr}`, {
-            protocol: "anthropic",
-            rawError: dataStr,
-          });
+          let errPayload: unknown = dataStr;
+          try {
+            const parsedErr = dataStr ? JSON.parse(dataStr) : undefined;
+            errPayload = parsedErr?.error ?? parsedErr ?? dataStr;
+          } catch {
+            // keep raw string
+          }
+          throwAnthropicStreamError(errPayload, protocol);
         }
 
         if (!dataStr) continue;
@@ -450,6 +549,10 @@ export class AnthropicProvider implements IProvider {
           parsed = JSON.parse(dataStr);
         } catch {
           continue;
+        }
+
+        if (parsed?.type === "error") {
+          throwAnthropicStreamError(parsed.error ?? parsed, protocol);
         }
 
         if (parsed.type === "message_start" && parsed.message?.usage) {

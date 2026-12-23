@@ -93,7 +93,7 @@ describe("End-to-End Integration (TASK-010)", () => {
           role: "assistant",
           content: `Bot response to: ${req.messages[req.messages.length - 1].content}`,
         }),
-        chatStream: async function* () {},
+        chatStream: async () => (async function* () {})(),
       };
 
       // App Run 1: user opens session and chats
@@ -161,7 +161,7 @@ describe("End-to-End Integration (TASK-010)", () => {
             content: `Response to: ${req.messages[req.messages.length - 1].content}`,
           };
         },
-        chatStream: async function* () {},
+        chatStream: async () => (async function* () {})(),
       };
 
       const ai = new AIClient({

@@ -25,13 +25,14 @@ import {
   type ParsedScopedTag,
   type ScoredMemory,
 } from "../types/memory.js";
-import { AsyncMemoryExtractor, InlineMemoryExtractor } from "./memory-extractor.js";
+import { AsyncMemoryExtractor, InlineMemoryExtractor, detectPromptInjection, stripNestedMarkers } from "./memory-extractor.js";
 import { MemoryRetriever, formatRetrievedMemories } from "./memory-retriever.js";
 import {
   computeKeywordJaccard,
   computeTextBigramOverlap,
   extractQueryKeywords,
   normalizeKeywords,
+  normalizeTagName,
   parseScopedTag,
 } from "./tag-utils.js";
 
@@ -44,7 +45,14 @@ export function computeMemoryContentHash(summary: string): string {
 }
 
 function sanitizeFsSegment(name: string): string {
-  return name.replace(/[^a-zA-Z0-9._\u4e00-\u9fa5-]/g, "_");
+  const sanitized = name.replace(/[^a-zA-Z0-9._\u4e00-\u9fa5-]/g, "_");
+  const isDotPath = !sanitized || sanitized === "." || sanitized === ".." || name === "." || name === "..";
+  if (isDotPath || sanitized !== name) {
+    const hash = createHash("sha256").update(name).digest("hex").slice(0, 8);
+    const base = isDotPath ? "seg" : sanitized;
+    return `${base}_${hash}`;
+  }
+  return sanitized;
 }
 
 /**
@@ -60,6 +68,7 @@ export class MemoryManager {
   private readonly defaultInlineExtractor: InlineMemoryExtractor;
   private readonly defaultAsyncExtractor?: AsyncMemoryExtractor;
   private writeQueue: Promise<void> = Promise.resolve();
+  private pendingExtractions = new Set<Promise<void>>();
   private mirrorTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private closed = false;
 
@@ -116,10 +125,31 @@ export class MemoryManager {
   }
 
   /**
-   * Waits for all queued async memory writes and mirror exports to settle.
+   * Tracks an in-flight asynchronous memory extraction promise so `flush()` and
+   * `AIClient.closeAsync()` can wait for background extraction tasks to complete safely.
+   */
+  trackExtraction(promise: Promise<void>): void {
+    const tracked = Promise.resolve(promise)
+      .catch(() => {})
+      .finally(() => {
+        this.pendingExtractions.delete(tracked);
+      });
+    this.pendingExtractions.add(tracked);
+  }
+
+  /**
+   * Waits for all tracked background extractions, queued async memory writes, and mirror exports to settle.
    */
   async flush(): Promise<void> {
+    while (this.pendingExtractions.size > 0) {
+      await Promise.allSettled(Array.from(this.pendingExtractions));
+      await this.writeQueue;
+    }
     await this.writeQueue;
+    while (this.pendingExtractions.size > 0) {
+      await Promise.allSettled(Array.from(this.pendingExtractions));
+      await this.writeQueue;
+    }
     if (this.mirrorTimers.size > 0) {
       const pending = Array.from(this.mirrorTimers.keys());
       for (const key of pending) {
@@ -167,14 +197,37 @@ export class MemoryManager {
     const mirrorDir = this.config.retention?.mirrorDir;
     if (!mirrorDir) return;
     try {
+      const resolvedRoot = path.resolve(mirrorDir);
+      const dir = path.resolve(resolvedRoot, sanitizeFsSegment(scope));
+      const filePath = path.resolve(dir, `${sanitizeFsSegment(tag)}.md`);
+      if (!dir.startsWith(resolvedRoot + path.sep) || !filePath.startsWith(dir + path.sep)) {
+        this.safeReportError("mirror", new InvalidRequestError("Mirror path escapes mirrorDir"), `${scope}:${tag}`);
+        return;
+      }
+
       const content = await this.export({
         scope,
         tags: [tag],
         format: "markdown",
       });
-      const dir = path.join(mirrorDir, sanitizeFsSegment(scope));
       await fs.promises.mkdir(dir, { recursive: true });
-      const filePath = path.join(dir, `${sanitizeFsSegment(tag)}.md`);
+
+      try {
+        const stat = await fs.promises.lstat(filePath);
+        if (stat.isSymbolicLink()) {
+          this.safeReportError(
+            "mirror",
+            new InvalidRequestError(`Refusing to overwrite symbolic link: ${filePath}`),
+            `${scope}:${tag}`
+          );
+          return;
+        }
+      } catch (err: any) {
+        if (err?.code !== "ENOENT") {
+          throw err;
+        }
+      }
+
       await fs.promises.writeFile(filePath, content, "utf8");
     } catch (err) {
       this.safeReportError("mirror", err, `Failed mirroring ${scope}:${tag}`);
@@ -274,9 +327,14 @@ export class MemoryManager {
             }
           }
 
-          // 2. L1 exact contentHash dedup within the same scope
+          // 2. L1 exact contentHash dedup within the same scope.
+          // Outside private user scopes, only merge when tag sets overlap to avoid crossing permission/topic boundaries.
           const existingHash = await this.storage.findByContentHash(scope, contentHash);
-          if (existingHash) {
+          const canMergeExact =
+            existingHash !== null &&
+            (scope.startsWith("user:") ||
+              existingHash.tags.some((t) => tagNames.includes(t)));
+          if (existingHash && canMergeExact) {
             const mergedTags = Array.from(new Set([...existingHash.tags, ...tagNames]));
             const mergedKeywords = normalizeKeywords([...existingHash.keywords, ...normalizedKeywords], {
               maxCount: 32,
@@ -838,35 +896,109 @@ export class MemoryManager {
 
   /**
    * Imports previously exported JSON memory records.
+   * By default enforces write-path security validation (`allowSharedWrite`, prompt-injection check,
+   * length limits, marker stripping, and tag normalization). Pass `{ skipValidation: true }` to bypass.
    */
-  async import(data: string | MemoryRecord[]): Promise<number> {
+  async import(
+    data: string | MemoryRecord[],
+    options?: { skipValidation?: boolean; allowSharedWrite?: boolean }
+  ): Promise<number> {
     const items: MemoryRecord[] = typeof data === "string" ? JSON.parse(data) : data;
     if (!Array.isArray(items)) {
       throw new InvalidRequestError("import() expects an array of MemoryRecord or JSON string");
     }
 
+    const skipValidation = options?.skipValidation === true;
+    const allowSharedWrite =
+      options?.allowSharedWrite ??
+      this.config.security?.allowSharedWrite ??
+      DEFAULT_MEMORY_DEFAULTS.allowSharedWrite;
+    const maxSummaryLength =
+      this.config.security?.maxSummaryLength ?? DEFAULT_MEMORY_DEFAULTS.maxSummaryLength;
+    const injectionPolicy =
+      this.config.security?.injectionPolicy ?? DEFAULT_MEMORY_DEFAULTS.injectionPolicy;
+
     return this.enqueueWrite(async () => {
       let imported = 0;
       for (const item of items) {
         if (!item?.scope || !item?.summary || !Array.isArray(item.tags)) continue;
-        const hash = item.contentHash || computeMemoryContentHash(item.summary);
+
+        let summary = item.summary;
+        let tags = item.tags;
+        let keywords = item.keywords ?? extractQueryKeywords(summary);
+
+        if (!skipValidation) {
+          const isShared =
+            item.scope.startsWith("shared:") ||
+            item.scope.startsWith("org:") ||
+            item.scope.startsWith("project:") ||
+            item.scope.startsWith("team:") ||
+            item.scope === "shared";
+          if (isShared && !allowSharedWrite) {
+            this.safeReportError(
+              "ingest",
+              new InvalidRequestError(
+                `Shared memory import denied for scope "${item.scope}" (allowSharedWrite is false)`
+              ),
+              item.scope
+            );
+            continue;
+          }
+
+          summary = stripNestedMarkers(summary, this.config.boundaryTags).slice(0, maxSummaryLength);
+          if (!summary) continue;
+
+          if (detectPromptInjection(summary)) {
+            this.safeReportError(
+              "validate",
+              new Error("Potential prompt injection detected in imported memory summary"),
+              summary.slice(0, 120)
+            );
+            if (injectionPolicy === "reject") {
+              continue;
+            }
+          }
+
+          const normalizedTags: string[] = [];
+          for (const t of tags) {
+            if (typeof t !== "string") continue;
+            try {
+              const nt = normalizeTagName(t);
+              if (nt && !normalizedTags.includes(nt)) normalizedTags.push(nt);
+            } catch {
+              // skip invalid tag names
+            }
+          }
+          if (normalizedTags.length === 0) continue;
+          tags = normalizedTags;
+
+          keywords = normalizeKeywords(keywords, {
+            minLength: this.config.security?.minKeywordLength,
+            maxLength: this.config.security?.maxKeywordLength,
+            maxCount: this.config.security?.maxKeywordsPerMemory,
+          });
+        }
+
+        const hash = skipValidation
+          ? item.contentHash || computeMemoryContentHash(summary)
+          : computeMemoryContentHash(summary);
         const dup = await this.storage.findByContentHash(item.scope, hash);
         if (dup) continue;
         await this.storage.save({
           scope: item.scope,
-          tags: item.tags,
-          summary: item.summary,
+          tags,
+          summary,
           kind: item.kind ?? "fact",
-          importance: item.importance ?? 0.5,
+          importance: Math.max(0, Math.min(1, item.importance ?? 0.5)),
           pinned: Boolean(item.pinned),
           status: item.status ?? "active",
           supersedesId: item.supersedesId,
           contentHash: hash,
-          tokens: item.tokens || defaultTokenEstimator(item.summary),
+          tokens: skipValidation ? item.tokens || defaultTokenEstimator(summary) : defaultTokenEstimator(summary),
           sourceUserId: item.sourceUserId,
           sourceSessionId: item.sourceSessionId,
           sourceMsgId: item.sourceMsgId,
-          keywords: item.keywords ?? extractQueryKeywords(item.summary),
+          keywords,
           metadata: item.metadata,
           expiresAt: item.expiresAt,
           createdAt: item.createdAt,

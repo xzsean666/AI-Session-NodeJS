@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { AIClient, MemoryStorage, SQLiteStorage } from "../../src/index.js";
+import { AIClient, MemoryStorage, SQLiteStorage, type LoadBalancedProvider } from "../../src/index.js";
 
 describe("Session Pinning Integration (AIClient & Session)", () => {
   it("maintains endpoint affinity across multiple turns for a session in AIClient", async () => {
@@ -248,9 +248,9 @@ describe("Session Pinning Integration (AIClient & Session)", () => {
     const session2 = client.session({ userId: "u", sessionId: "sess-to-delete-via-client" });
     await session2.chat("Hello 2");
     const lbProvider = client.getProvider() as LoadBalancedProvider;
-    expect(lbProvider.getPinnedTarget("sess-to-delete-via-client")).toBeDefined();
+    expect(lbProvider.getPinnedTarget("sess-to-delete-via-client", "u")).toBeDefined();
     await client.deleteSession("u", "sess-to-delete-via-client");
-    expect(lbProvider.getPinnedTarget("sess-to-delete-via-client")).toBeUndefined();
+    expect(lbProvider.getPinnedTarget("sess-to-delete-via-client", "u")).toBeUndefined();
   });
 
   it("evicts oldest pinned sessions when maxPinnedSessions capacity is reached", async () => {

@@ -1,3 +1,4 @@
+import { InvalidRequestError } from "../types/errors.js";
 import type { IKnowledgeStore } from "./knowledge-store-interface.js";
 import type {
   KbDocumentWriteInput,
@@ -358,6 +359,17 @@ export class InMemoryKnowledgeStore implements IKnowledgeStore {
     const uniqueTags = Array.from(new Set(input.tags));
     if (uniqueTags.length === 0) return;
 
+    const key = docKey(input.scope, input.docId);
+    const existing = this.tagDocs.get(key);
+    if (existing) {
+      const nextTagSet = new Set(uniqueTags);
+      if (existing.tags.some((t) => !nextTagSet.has(t))) {
+        throw new InvalidRequestError(
+          `Document "${input.docId}" in scope "${input.scope}" is already associated with other tags; refusing cross-tag overwrite.`
+        );
+      }
+    }
+
     for (const tag of uniqueTags) {
       if (!this.tagSources.has(tagKey(input.scope, tag))) {
         this.upsertTagSource({ scope: input.scope, tag, mode: "rag", updatedAt: now });
@@ -428,13 +440,16 @@ export class InMemoryKnowledgeStore implements IKnowledgeStore {
     for (const doc of this.tagDocs.values()) {
       const allowedTags = allowedMap.get(doc.scope);
       if (!allowedTags) continue;
-      if (!doc.tags.some((t) => allowedTags.has(t))) continue;
-      const canonicalTags = doc.tags.map((t) => `${doc.scope}:${t}`);
+      // Only expose authorized tags to prevent leaking private tag names on multi-tag documents
+      const authorizedTags = doc.tags
+        .filter((t) => allowedTags.has(t))
+        .map((t) => `${doc.scope}:${t}`);
+      if (authorizedTags.length === 0) continue;
       result.push({
         pool: "tag",
-        sourceId: canonicalTags[0] ?? doc.scope,
+        sourceId: authorizedTags[0],
         scope: doc.scope,
-        tags: canonicalTags,
+        tags: authorizedTags,
         docId: doc.docId,
         title: doc.title,
         contentHash: doc.contentHash,
@@ -449,11 +464,14 @@ export class InMemoryKnowledgeStore implements IKnowledgeStore {
   }
 
   deleteTagDocument(scope: string, docId: string, tags?: string[]): boolean {
+    if (tags !== undefined && tags.length === 0) {
+      return false;
+    }
     const key = docKey(scope, docId);
     const doc = this.tagDocs.get(key);
     if (!doc) return false;
 
-    if (!tags || tags.length === 0) {
+    if (tags === undefined) {
       return this.tagDocs.delete(key);
     }
 

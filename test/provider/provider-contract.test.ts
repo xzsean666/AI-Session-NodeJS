@@ -20,9 +20,9 @@ describe("Provider Contract & ProviderManager (TASK-005)", () => {
       const mockProvider: IProvider = {
         protocol: "mock",
         chat: async () => ({ role: "assistant", content: "mock reply" }),
-        chatStream: async function* () {
+        chatStream: async () => (async function* () {
           yield { delta: "chunk", done: true };
-        },
+        })(),
       };
 
       ProviderManager.registerProvider("mock", (_cfg) => mockProvider);

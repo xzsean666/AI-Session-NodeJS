@@ -17,8 +17,13 @@
       "require": "./dist/core.js"
     }
   },
+  "sideEffects": [
+    "./dist/index.js",
+    "./dist/index.mjs"
+  ],
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.map"
   ],
   "engines": {
     "node": ">=20.0.0"
@@ -29,6 +34,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
+    "typecheck:test": "tsc -p tsconfig.test.json --noEmit",
     "lint": "eslint src test",
     "format": "prettier --write src test",
     "format:check": "prettier --check src test"

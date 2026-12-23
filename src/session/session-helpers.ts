@@ -34,7 +34,12 @@ export function prepareTools(tools?: ToolSpec[]): PreparedTools {
  * and serializing errors into JSON tool results so the model can self-recover.
  */
 export async function executeToolCall(params: {
-  call: { id: string; name: string; arguments?: Record<string, unknown> };
+  call: {
+    id: string;
+    name: string;
+    arguments?: Record<string, unknown>;
+    argumentsParseError?: string;
+  };
   toolMap: Map<string, ToolSpec>;
   round: number;
   userId: string;
@@ -44,13 +49,32 @@ export async function executeToolCall(params: {
   logger?: Logger;
 }): Promise<string> {
   const { call, toolMap, round, userId, sessionId, signal, hooks, logger } = params;
+  if (signal?.aborted) {
+    const reason = signal.reason;
+    if (reason instanceof Error) {
+      if (reason.name !== "AbortError") {
+        const err = new Error(reason.message || "The operation was aborted");
+        err.name = "AbortError";
+        throw err;
+      }
+      throw reason;
+    }
+    const err = new Error(typeof reason === "string" ? reason : "The operation was aborted");
+    err.name = "AbortError";
+    throw err;
+  }
+
   const spec = toolMap.get(call.name);
   const toolStart = Date.now();
   let serializedResult: string;
   let toolOk = true;
   let toolErr: unknown;
 
-  if (!spec || typeof spec.execute !== "function") {
+  if (call.argumentsParseError) {
+    toolOk = false;
+    toolErr = new Error(`Invalid JSON arguments: ${call.argumentsParseError}`);
+    serializedResult = JSON.stringify({ error: (toolErr as Error).message });
+  } else if (!spec || typeof spec.execute !== "function") {
     toolOk = false;
     toolErr = new Error(`Tool "${call.name}" is not executable`);
     serializedResult = JSON.stringify({ error: (toolErr as Error).message });
@@ -66,6 +90,9 @@ export async function executeToolCall(params: {
       serializedResult =
         typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult ?? null);
     } catch (err) {
+      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted) {
+        throw err;
+      }
       toolOk = false;
       toolErr = err;
       serializedResult = JSON.stringify({

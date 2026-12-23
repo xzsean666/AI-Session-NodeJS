@@ -23,4 +23,10 @@ export interface IProvider {
    * Send a streaming chat completion request and receive an async stream of chunks.
    */
   chatStream(request: ProviderChatRequest): Promise<AsyncIterable<ProviderChunkResponse>>;
+
+  /**
+   * Optional provider identity metadata included in response cache keys
+   * to prevent cross-model or cross-endpoint collisions when sharing a `ResponseCache`.
+   */
+  getCacheIdentity?(): Record<string, unknown>;
 }

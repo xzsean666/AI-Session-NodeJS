@@ -8,6 +8,7 @@ import { ProviderManager } from "../provider/provider-manager.js";
 import { LoadBalancedProvider, type LoadBalancedProviderOptions } from "../provider/load-balanced-provider.js";
 import { CachedProvider, ResponseCache, type ResponseCacheOptions } from "../cache/response-cache.js";
 import { Session, type SessionContextBuilder } from "../session/session.js";
+import { acquireSessionLock } from "../session/session-locks.js";
 import { ContextManager, type ContextManagerOptions } from "../context/context-manager.js";
 import type { SessionOptions, SessionData } from "../types/session.js";
 import type { MemoryConfig } from "../types/memory.js";
@@ -89,6 +90,7 @@ function composeHooks(a?: AIClientHooks, b?: AIClientHooks): AIClientHooks | und
     onRequestStart: (e) => { safeInvokeHook(a.onRequestStart, e); safeInvokeHook(b.onRequestStart, e); },
     onRequestEnd: (e) => { safeInvokeHook(a.onRequestEnd, e); safeInvokeHook(b.onRequestEnd, e); },
     onRequestError: (e) => { safeInvokeHook(a.onRequestError, e); safeInvokeHook(b.onRequestError, e); },
+    onRequestCancel: (e) => { safeInvokeHook(a.onRequestCancel, e); safeInvokeHook(b.onRequestCancel, e); },
     onRetry: (e) => { safeInvokeHook(a.onRetry, e); safeInvokeHook(b.onRetry, e); },
     onFailover: (e) => { safeInvokeHook(a.onFailover, e); safeInvokeHook(b.onFailover, e); },
     onCacheHit: (e) => { safeInvokeHook(a.onCacheHit, e); safeInvokeHook(b.onCacheHit, e); },
@@ -129,11 +131,19 @@ export class AIClient {
       rawProvider = options.provider;
     } else {
       const cfg = options.provider as ProviderConfig;
+      const lbCfg = options.provider as Partial<LoadBalancedProviderOptions>;
       const isLoadBalanced =
         (cfg.targets && cfg.targets.length > 0) ||
         (cfg.baseUrls && cfg.baseUrls.length > 1) ||
         (cfg.apiKeys && cfg.apiKeys.length > 1) ||
         Boolean(cfg.loadBalance) ||
+        Boolean(lbCfg.strategy) ||
+        lbCfg.cooldownMs !== undefined ||
+        lbCfg.maxRetries !== undefined ||
+        lbCfg.repinOnFailover !== undefined ||
+        lbCfg.failoverOnAuthError !== undefined ||
+        lbCfg.maxPinnedSessions !== undefined ||
+        lbCfg.sessionAffinity !== undefined ||
         Boolean(options.sessionAffinity);
 
       const mergedHooks = composeHooks(this.hooks, cfg.hooks);
@@ -142,14 +152,15 @@ export class AIClient {
       if (isLoadBalanced) {
         rawProvider = new LoadBalancedProvider({
           ...cfg,
-          strategy: cfg.loadBalance?.strategy,
-          cooldownMs: cfg.loadBalance?.cooldownMs,
-          maxRetries: cfg.loadBalance?.maxRetries,
+          strategy: cfg.loadBalance?.strategy ?? lbCfg.strategy,
+          cooldownMs: cfg.loadBalance?.cooldownMs ?? lbCfg.cooldownMs,
+          maxRetries: cfg.loadBalance?.maxRetries ?? lbCfg.maxRetries,
           sessionAffinity:
-            options.sessionAffinity ?? cfg.loadBalance?.sessionAffinity,
-          repinOnFailover: cfg.loadBalance?.repinOnFailover,
-          failoverOnAuthError: cfg.loadBalance?.failoverOnAuthError,
-          maxPinnedSessions: options.maxPinnedSessions ?? cfg.loadBalance?.maxPinnedSessions,
+            options.sessionAffinity ?? cfg.loadBalance?.sessionAffinity ?? lbCfg.sessionAffinity,
+          repinOnFailover: cfg.loadBalance?.repinOnFailover ?? lbCfg.repinOnFailover,
+          failoverOnAuthError: cfg.loadBalance?.failoverOnAuthError ?? lbCfg.failoverOnAuthError,
+          maxPinnedSessions:
+            options.maxPinnedSessions ?? cfg.loadBalance?.maxPinnedSessions ?? lbCfg.maxPinnedSessions,
           hooks: mergedHooks,
           logger: mergedLogger,
         });
@@ -179,8 +190,12 @@ export class AIClient {
     } else {
       try {
         baseStorage = new SQLiteStorage({ dbPath: options.dbPath ?? "./data/ai-session.db" });
-      } catch {
+      } catch (err) {
         // Fallback to MemoryStorage when running in environments without filesystem/node:sqlite (e.g. Cloudflare Worker)
+        this.logger?.warn?.("SQLiteStorage initialization failed; falling back to MemoryStorage", {
+          dbPath: options.dbPath ?? "./data/ai-session.db",
+          error: err instanceof Error ? err.message : String(err),
+        });
         baseStorage = new MemoryStorage();
       }
     }
@@ -237,7 +252,11 @@ export class AIClient {
       try {
         memStorage = new SQLiteMemoryStorage({ dbPath: config.memoryDbPath, ownsConnection: true });
         this.ownsMemoryStorage = true;
-      } catch {
+      } catch (err) {
+        this.logger?.warn?.("SQLiteMemoryStorage initialization failed; falling back to InMemoryMemoryStorage", {
+          memoryDbPath: config.memoryDbPath,
+          error: err instanceof Error ? err.message : String(err),
+        });
         memStorage = new InMemoryMemoryStorage();
         this.ownsMemoryStorage = true;
       }
@@ -250,7 +269,10 @@ export class AIClient {
             ownsConnection: false,
           });
           this.ownsMemoryStorage = false;
-        } catch {
+        } catch (err) {
+          this.logger?.warn?.("Shared SQLiteMemoryStorage initialization failed; falling back to InMemoryMemoryStorage", {
+            error: err instanceof Error ? err.message : String(err),
+          });
           memStorage = new InMemoryMemoryStorage();
           this.ownsMemoryStorage = true;
         }
@@ -273,7 +295,11 @@ export class AIClient {
       try {
         kbStore = new SQLiteKnowledgeStore({ dbPath: config.knowledgeDbPath, ownsConnection: true });
         this.ownsKnowledgeStore = true;
-      } catch {
+      } catch (err) {
+        this.logger?.warn?.("SQLiteKnowledgeStore initialization failed; falling back to InMemoryKnowledgeStore", {
+          knowledgeDbPath: config.knowledgeDbPath,
+          error: err instanceof Error ? err.message : String(err),
+        });
         kbStore = new InMemoryKnowledgeStore();
         this.ownsKnowledgeStore = true;
       }
@@ -286,7 +312,10 @@ export class AIClient {
             ownsConnection: false,
           });
           this.ownsKnowledgeStore = false;
-        } catch {
+        } catch (err) {
+          this.logger?.warn?.("Shared SQLiteKnowledgeStore initialization failed; falling back to InMemoryKnowledgeStore", {
+            error: err instanceof Error ? err.message : String(err),
+          });
           kbStore = new InMemoryKnowledgeStore();
           this.ownsKnowledgeStore = true;
         }
@@ -528,7 +557,7 @@ export class AIClient {
     sessionId: string,
     options?: Pick<
       SessionOptions,
-      "reasoning" | "system" | "knowledge" | "pinSession" | "tools" | "maxToolRounds" | "optimisticLocking" | "persistToolsOnError" | "hooks" | "logger"
+      "reasoning" | "system" | "knowledge" | "memory" | "pinSession" | "tools" | "maxToolRounds" | "optimisticLocking" | "persistToolsOnError" | "hooks" | "logger"
     >
   ): Promise<Session | null> {
     const existing = await this.storage.loadSession(userId, sessionId);
@@ -547,22 +576,39 @@ export class AIClient {
         }
       : undefined;
 
-    return this.session({
+    const effectiveMemory = options?.memory !== undefined ? options.memory : restoredMemory;
+    const wantsMemory = effectiveMemory !== undefined && effectiveMemory !== false;
+    const manager = wantsMemory ? this.memory : this.memoryManager;
+    const wantsKnowledge = Boolean(
+      options?.knowledge &&
+        ((options.knowledge.kbs && options.knowledge.kbs.length > 0) ||
+          (options.knowledge.readTags && options.knowledge.readTags.length > 0) ||
+          (options.knowledge.tags && options.knowledge.tags.length > 0))
+    );
+    const kbService = wantsKnowledge ? this.knowledge : this.knowledgeService;
+
+    return new Session({
       userId,
       sessionId,
       system: options?.system ?? existing.systemContext,
       knowledge: options?.knowledge,
+      knowledgeService: kbService,
       metadata: existing.metadata,
       pinnedTarget: existing.pinnedTarget?.index ?? existing.pinnedTarget?.baseUrl,
       pinSession: options?.pinSession,
-      reasoning: options?.reasoning,
-      memory: restoredMemory,
+      reasoning: options?.reasoning ?? this.defaultReasoning,
+      memory: effectiveMemory,
+      memoryManager: manager,
       tools: options?.tools,
       maxToolRounds: options?.maxToolRounds,
       optimisticLocking: options?.optimisticLocking,
       persistToolsOnError: options?.persistToolsOnError,
-      hooks: options?.hooks,
-      logger: options?.logger,
+      hooks: composeHooks(this.hooks, options?.hooks),
+      logger: options?.logger ?? this.logger,
+      storage: this.storage,
+      provider: this.provider,
+      contextBuilder: this.contextBuilder,
+      initialData: existing,
     });
   }
 
@@ -580,7 +626,7 @@ export class AIClient {
   close(): void {
     if (this.knowledgeService) {
       this.knowledgeService.closeWatchers();
-      if (this.ownsKnowledgeStore) {
+      if (this.ownsKnowledgeStore || this.knowledgeService.store instanceof SQLiteKnowledgeStore) {
         Promise.resolve(this.knowledgeService.store.close()).catch((err) => {
           this.logger?.warn?.("Failed to close knowledge store", {
             error: err instanceof Error ? err.message : String(err),
@@ -617,21 +663,23 @@ export class AIClient {
    * Delete a session by userId and sessionId.
    */
   async deleteSession(userId: string, sessionId: string): Promise<boolean> {
-    const deleted = await this.storage.deleteSession(userId, sessionId);
-    Session.clearCachedVersion(this.storage, userId, sessionId);
-    let cur: any = this.provider;
-    while (cur) {
-      if (cur instanceof LoadBalancedProvider) {
-        cur.unpinSession(sessionId);
-        break;
+    return acquireSessionLock(this.storage, userId, sessionId, async () => {
+      const deleted = await this.storage.deleteSession(userId, sessionId);
+      Session.clearCachedVersion(this.storage, userId, sessionId);
+      let cur: any = this.provider;
+      while (cur) {
+        if (cur instanceof LoadBalancedProvider) {
+          cur.unpinSession(sessionId, userId);
+          break;
+        }
+        if (typeof cur.getUnderlyingProvider === "function") {
+          cur = cur.getUnderlyingProvider();
+        } else {
+          break;
+        }
       }
-      if (typeof cur.getUnderlyingProvider === "function") {
-        cur = cur.getUnderlyingProvider();
-      } else {
-        break;
-      }
-    }
-    return deleted;
+      return deleted;
+    });
   }
 
   /**

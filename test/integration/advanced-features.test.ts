@@ -91,7 +91,7 @@ describe("Advanced SDK Enhancements & Developer Experience", () => {
           capturedSystemPrompt = req.system || "";
           return { role: "assistant", content: "Plan details" };
         },
-        chatStream: async function* () {},
+        chatStream: async () => (async function* () {})(),
       };
 
       const ai = new AIClient({
@@ -255,7 +255,7 @@ describe("Advanced SDK Enhancements & Developer Experience", () => {
       const mockProvider: IProvider = {
         protocol: "openai",
         chat: async (req) => ({ role: "assistant", content: `Echo: ${req.messages[req.messages.length - 1].content}` }),
-        chatStream: async function* () {},
+        chatStream: async () => (async function* () {})(),
       };
 
       const ai = new AIClient({ provider: mockProvider, storage });
@@ -287,7 +287,7 @@ describe("Advanced SDK Enhancements & Developer Experience", () => {
       const mockProvider: IProvider = {
         protocol: "openai",
         chat: async () => ({ role: "assistant", content: "Answer" }),
-        chatStream: async function* () {},
+        chatStream: async () => (async function* () {})(),
       };
 
       const ai = new AIClient({ provider: mockProvider, storage });
@@ -314,7 +314,7 @@ describe("Advanced SDK Enhancements & Developer Experience", () => {
       const mockProvider: IProvider = {
         protocol: "openai",
         chat: async () => ({ role: "assistant", content: "42 is the answer." }),
-        chatStream: async function* () {},
+        chatStream: async () => (async function* () {})(),
       };
 
       const ai = new AIClient({ provider: mockProvider, storage });

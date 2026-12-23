@@ -8,7 +8,11 @@ import {
   type SessionMemorySnapshot,
 } from "../types/memory.js";
 import type { MemoryManager } from "../memory/memory-manager.js";
-import { defaultTokenEstimator } from "../context/token-estimator.js";
+import {
+  defaultTokenEstimator,
+  estimateMessageTokens,
+  type TokenEstimatorFn,
+} from "../context/token-estimator.js";
 
 export function buildMemorySnapshot(
   sessionMemoryOptions?: SessionMemoryOptions
@@ -113,7 +117,8 @@ export function injectEphemeralMemoryIntoMessages(
   messages: ChatMessage[],
   memoryBlock: string,
   maxContextTokens?: number,
-  systemPrompt?: string
+  systemPrompt?: string,
+  tokenEstimator: TokenEstimatorFn = defaultTokenEstimator
 ): ChatMessage[] {
   const cloned = messages.map((m) => toChatMessage(m, { cloneContent: true }));
 
@@ -136,16 +141,22 @@ export function injectEphemeralMemoryIntoMessages(
 
   // Drop oldest non-final messages if combined prompt would overflow maxContextTokens
   if (maxContextTokens !== undefined) {
-    const memTokens = defaultTokenEstimator(memoryBlock) + 8;
-    const sysTokens = systemPrompt ? defaultTokenEstimator(systemPrompt) : 0;
+    const memTokens = tokenEstimator(memoryBlock) + 8;
+    const sysTokens = systemPrompt ? tokenEstimator(systemPrompt) : 0;
     let total = sysTokens + memTokens;
     for (const m of messages) {
-      total += defaultTokenEstimator(extractTextFromContent(m.content)) + 4;
+      total += estimateMessageTokens(m, tokenEstimator);
     }
     while (total > maxContextTokens && cloned.length > 1 && lastUserIdx > 0) {
       const dropped = cloned.shift()!;
       lastUserIdx--;
-      total -= defaultTokenEstimator(extractTextFromContent(dropped.content)) + 4;
+      total -= estimateMessageTokens(dropped, tokenEstimator);
+    }
+    // Never leave leading orphaned `role: "tool"` messages after trimming
+    while (cloned.length > 1 && lastUserIdx > 0 && cloned[0].role === "tool") {
+      const dropped = cloned.shift()!;
+      lastUserIdx--;
+      total -= estimateMessageTokens(dropped, tokenEstimator);
     }
   }
 
@@ -275,6 +286,7 @@ export async function runPostTurnMemoryExtraction(params: {
   })();
 
   pendingMemoryOps.add(task);
+  (memoryManager as MemoryManager & { trackExtraction?: (p: Promise<void>) => void }).trackExtraction?.(task);
   task.finally(() => {
     pendingMemoryOps.delete(task);
   });

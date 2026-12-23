@@ -17,7 +17,7 @@ describe("CachedStorage", () => {
     const session: SessionData = {
       userId: "user-1",
       sessionId: "session-1",
-      messages: [{ role: "user", content: "hello", timestamp: Date.now() }],
+      messages: [{ id: "m1", role: "user", content: "hello", createdAt: Date.now() }],
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
@@ -52,7 +52,7 @@ describe("CachedStorage", () => {
     const session: SessionData = {
       userId: "user-2",
       sessionId: "session-2",
-      messages: [{ role: "user", content: "first", timestamp: Date.now() }],
+      messages: [{ id: "m1", role: "user", content: "first", createdAt: Date.now() }],
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
@@ -60,7 +60,7 @@ describe("CachedStorage", () => {
     await cachedStorage.saveSession(session);
 
     // Update
-    session.messages.push({ role: "assistant", content: "second", timestamp: Date.now() });
+    session.messages.push({ id: "m2", role: "assistant", content: "second", createdAt: Date.now() });
     await cachedStorage.updateSession(session);
 
     const reloaded = await cachedStorage.loadSession("user-2", "session-2");
@@ -79,9 +79,9 @@ describe("CachedStorage", () => {
     const mockProvider = {
       protocol: "openai",
       chat: async () => ({ role: "assistant" as const, content: "ok" }),
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "ok", done: true };
-      },
+      })(),
     };
 
     const client = new AIClient({

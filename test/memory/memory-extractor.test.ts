@@ -125,9 +125,9 @@ describe("MemoryExtractor", () => {
         role: "assistant",
         content: '{"skip":false,"summary":"User works on CRM API.","keywords":["crm","api"],"kind":"fact","importance":0.7}',
       }),
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "", done: true };
-      },
+      })(),
     };
 
     const extractor = new AsyncMemoryExtractor({ provider: mockProvider, model: "gpt-4o-mini" });
@@ -251,9 +251,9 @@ describe("MemoryExtractor", () => {
           content: '{"skip":false,"summary":"Recovered after retry.","keywords":["retry"],"kind":"fact","importance":0.8}',
         };
       },
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "", done: true };
-      },
+      })(),
     };
     const flakyExtractor = new AsyncMemoryExtractor({
       provider: flakyProvider,
@@ -287,9 +287,9 @@ describe("MemoryExtractor", () => {
             reject(err);
           });
         }),
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "", done: true };
-      },
+      })(),
     };
     const timeoutExtractor = new AsyncMemoryExtractor({
       provider: slowProvider,

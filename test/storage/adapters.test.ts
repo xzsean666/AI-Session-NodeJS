@@ -43,11 +43,17 @@ describe("Built-in Distributed Storage Adapters", () => {
       exists: async (...keys) => keys.filter((k) => kv.has(k)).length,
       sAdd: async (k, m) => {
         const s = sets.get(k) ?? new Set<string>();
-        s.add(m);
+        for (const item of Array.isArray(m) ? m : [m]) s.add(item);
         sets.set(k, s);
         return 1;
       },
-      sRem: async (k, m) => (sets.get(k)?.delete(m) ? 1 : 0),
+      sRem: async (k, m) => {
+        let removed = 0;
+        for (const item of Array.isArray(m) ? m : [m]) {
+          if (sets.get(k)?.delete(item)) removed++;
+        }
+        return removed;
+      },
       sMembers: async (k) => Array.from(sets.get(k) ?? []),
       mGet: async (keys) => keys.map((k) => kv.get(k) ?? null),
     };

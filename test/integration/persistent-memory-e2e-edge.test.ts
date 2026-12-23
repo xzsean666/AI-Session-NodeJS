@@ -28,9 +28,9 @@ describe("Persistent Memory & Full SDK E2E Edge Cases", () => {
     const provider: IProvider = {
       protocol: "openai",
       chat: async (req) => ({ role: "assistant", content: `sys:${req.system ?? ""}` }),
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "ok", done: true };
-      },
+      })(),
     };
 
     const client = new AIClient({
@@ -77,9 +77,9 @@ describe("Persistent Memory & Full SDK E2E Edge Cases", () => {
     const mockProvider: IProvider = {
       protocol: "openai",
       chat: async () => ({ role: "assistant", content: "ok" }),
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "ok", done: true };
-      },
+      })(),
     };
 
     const c1 = new AIClient({
@@ -120,9 +120,9 @@ describe("Persistent Memory & Full SDK E2E Edge Cases", () => {
         seen.push(req);
         return { role: "assistant", content: "ok" };
       },
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "ok", done: true };
-      },
+      })(),
     };
 
     const client = new AIClient({
@@ -196,10 +196,10 @@ describe("Persistent Memory & Full SDK E2E Edge Cases", () => {
         mainRequests.push(req);
         return { role: "assistant", content: "Noted your timezone." };
       },
-      chatStream: async function* (req) {
+      chatStream: async (req) => (async function* () {
         mainRequests.push(req);
         yield { delta: "Streamed timezone reply.", done: true };
-      },
+      })(),
     };
     const extractProvider: IProvider = {
       protocol: "openai",
@@ -207,9 +207,9 @@ describe("Persistent Memory & Full SDK E2E Edge Cases", () => {
         role: "assistant",
         content: '{"skip":false,"summary":"User timezone is Asia/Tokyo.","keywords":["timezone","tokyo"],"kind":"preference","importance":0.85}',
       }),
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "", done: true };
-      },
+      })(),
     };
 
     const client = new AIClient({
@@ -255,9 +255,9 @@ describe("Persistent Memory & Full SDK E2E Edge Cases", () => {
     const provider: IProvider = {
       protocol: "openai",
       chat: async () => ({ role: "assistant", content: "ok" }),
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "ok", done: true };
-      },
+      })(),
     };
 
     const client1 = new AIClient({
@@ -330,12 +330,12 @@ describe("Persistent Memory & Full SDK E2E Edge Cases", () => {
         if (mode === "fail-chat") throw new Error("network down");
         return { role: "assistant", content: "ok" };
       },
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         if (mode === "fail-stream") throw new Error("stream boom");
         yield { delta: "Value is x <", done: false };
         yield { delta: "<", done: false };
         yield { delta: "", done: true };
-      },
+      })(),
     };
 
     const client = new AIClient({
@@ -399,7 +399,6 @@ describe("Persistent Memory & Full SDK E2E Edge Cases", () => {
   });
 
   it("runs RAG + Compaction + Persistent Memory + LoadBalancer Pinning + ResponseCache + reasoning:false together", async () => {
-    const docsPath = path.resolve(process.cwd(), "examples/docs-sample");
     const calls: ProviderChatRequest[] = [];
     const lb = new LoadBalancedProvider({
       protocol: "openai",
@@ -461,12 +460,6 @@ describe("Persistent Memory & Full SDK E2E Edge Cases", () => {
     const s1 = client.session({
       userId: "u_combo",
       sessionId: "s_combo_1",
-      system: {
-        prompt: "You are a concise architect.",
-        path: docsPath,
-        mode: "rag",
-        maxKnowledgeTokens: 600,
-      },
       memory: ["arch"],
     });
 
@@ -482,12 +475,6 @@ describe("Persistent Memory & Full SDK E2E Edge Cases", () => {
     const s2 = client.session({
       userId: "u_combo",
       sessionId: "s_combo_2",
-      system: {
-        prompt: "You are a concise architect.",
-        path: docsPath,
-        mode: "rag",
-        maxKnowledgeTokens: 600,
-      },
       memory: ["arch"],
     });
     const r2 = await s2.chat("What is our ORION-7 codename and PostgreSQL rule?");

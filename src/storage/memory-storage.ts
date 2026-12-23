@@ -38,12 +38,21 @@ export class MemoryStorage implements IStorage {
     const key = this.getKey(session.userId, session.sessionId);
     const existing = this.sessions.get(key);
     const expected = expectedVersion ?? 0;
-    const actual = existing?.version ?? 0;
-    if (existing && actual !== expected) {
-      throw new ConflictError(session.userId, session.sessionId, {
-        expectedVersion: expected,
-        actualVersion: actual,
-      });
+    if (!existing) {
+      if (expected !== 0) {
+        throw new ConflictError(session.userId, session.sessionId, {
+          expectedVersion: expected,
+          actualVersion: undefined,
+        });
+      }
+    } else {
+      const actual = existing.version ?? 0;
+      if (actual !== expected) {
+        throw new ConflictError(session.userId, session.sessionId, {
+          expectedVersion: expected,
+          actualVersion: actual,
+        });
+      }
     }
     this.sessions.set(key, this.clone(session));
   }

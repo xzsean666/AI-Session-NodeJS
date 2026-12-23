@@ -31,7 +31,7 @@ describe("Production Upgrade Regressions", () => {
           summarizedInputs.push(content);
           return { role: "assistant", content: `Summary #${summarizedInputs.length}` };
         },
-        chatStream: async function* () {},
+        chatStream: async () => (async function* () {})(),
       };
 
       const manager = new ContextManager({
@@ -101,7 +101,7 @@ describe("Production Upgrade Regressions", () => {
             seenSystem = req.system;
             return { role: "assistant", content: "ok" };
           },
-          chatStream: async function* () {},
+          chatStream: async () => (async function* () {})(),
         },
         storage: new MemoryStorage(),
       });
@@ -117,11 +117,11 @@ describe("Production Upgrade Regressions", () => {
       const provider: IProvider = {
         protocol: "mock",
         chat: async () => ({ role: "assistant", content: "ok" }),
-        chatStream: async function* () {
+        chatStream: async () => (async function* () {
           yield { delta: "part1 ", done: false };
           yield { delta: "part2 ", done: false };
           yield { delta: "part3", done: true };
-        },
+        })(),
       };
 
       const client = new AIClient({ provider, storage });
@@ -149,10 +149,10 @@ describe("Production Upgrade Regressions", () => {
       const provider: IProvider = {
         protocol: "mock",
         chat: async () => ({ role: "assistant", content: "ok" }),
-        chatStream: async function* () {
+        chatStream: async () => (async function* () {
           yield { delta: "", reasoning: "thinking...", done: false };
           yield { delta: "answer", done: true };
-        },
+        })(),
       };
 
       const client = new AIClient({ provider, storage });
@@ -448,11 +448,11 @@ describe("Production Upgrade Regressions", () => {
         {
           protocol: "mock",
           chat: async () => ({ role: "assistant", content: "x" }),
-          chatStream: async function* () {
+          chatStream: async () => (async function* () {
             calls++;
             yield { delta: "", reasoning: "thought", done: false };
             yield { delta: "final", done: true };
-          },
+          })(),
         },
         cache
       );

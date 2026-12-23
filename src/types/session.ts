@@ -151,6 +151,12 @@ export interface SessionChatOptions {
    */
   maxToolRounds?: number;
   /**
+   * When `true`, `chatStream()` / `stream()` automatically execute tool calls with
+   * `execute` handlers across bounded rounds, streaming text deltas and `chunk.toolEvent`
+   * notifications in real time. Defaults to `false` for backward compatibility.
+   */
+  autoExecuteTools?: boolean;
+  /**
    * Optional override for whether executed tool messages are kept if a subsequent LLM round fails.
    */
   persistToolsOnError?: boolean;

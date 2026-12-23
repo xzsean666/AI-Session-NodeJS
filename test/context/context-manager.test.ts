@@ -12,7 +12,7 @@ describe("ContextManager (TASK-009)", () => {
       role: "assistant",
       content: "Summary of older messages: Alice likes coding in Node.js.",
     }),
-    chatStream: async function* () {},
+    chatStream: async () => (async function* () {})(),
   };
 
   const createTestSession = (messageCount = 6): SessionData => {
@@ -111,7 +111,7 @@ describe("ContextManager (TASK-009)", () => {
         role: "assistant",
         content: `Summary revision ${summaryCycle++}`,
       }),
-      chatStream: async function* () {},
+      chatStream: async () => (async function* () {})(),
     };
 
     const manager = new ContextManager({

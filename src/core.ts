@@ -48,10 +48,15 @@ export * from "./provider/openai-compatible.js";
 export * from "./provider/anthropic.js";
 export * from "./provider/gemini.js";
 export * from "./provider/load-balanced-provider.js";
+export * from "./provider/multimodal.js";
+
+// Tools (zero-dependency adapters)
+export * from "./tools/mcp-adapter.js";
 
 // Cache & Context
 export * from "./cache/response-cache.js";
 export * from "./context/token-estimator.js";
+export * from "./context/image-trimmer.js";
 export * from "./context/context-manager.js";
 export * from "./compact/compact-strategy.js";
 

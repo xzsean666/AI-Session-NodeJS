@@ -304,7 +304,7 @@ export function calculateDiscount(price: number, role: UserRole): number {
           callCount++;
           return { role: "assistant", content: `reply-${callCount}:${req.system?.includes("ALICE-ONLY") ? "alice" : "bob"}` };
         },
-        chatStream: async function* () {},
+        chatStream: async () => (async function* () {})(),
       };
 
       const client = new AIClient({

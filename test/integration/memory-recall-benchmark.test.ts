@@ -26,9 +26,9 @@ describe("Persistent Memory LOCOMO Replay & Performance Benchmark (TASK-020)", (
     const mockProvider: IProvider = {
       protocol: "openai",
       chat: async () => ({ role: "assistant", content: "ok" }),
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "", done: true };
-      },
+      })(),
     };
     const client = new AIClient({
       provider: mockProvider,
@@ -147,9 +147,9 @@ describe("Persistent Memory LOCOMO Replay & Performance Benchmark (TASK-020)", (
         role: "assistant",
         content: `ack:${req.sessionId}`,
       }),
-      chatStream: async function* () {
+      chatStream: async () => (async function* () {
         yield { delta: "", done: true };
-      },
+      })(),
     };
 
     const client = new AIClient({ provider: mockProvider, dbPath });

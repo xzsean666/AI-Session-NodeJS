@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { VERSION } from "../src/index.js";
 import { VERSION as CORE_VERSION } from "../src/core.js";
 
-const ROOT = path.resolve(import.meta.dirname, "..");
+const ROOT = path.resolve(__dirname, "..");
 
 const DOC_FILES = [
   "AGENTS.md",

@@ -158,10 +158,10 @@ describe("Unified Domain Types & Errors (TASK-003)", () => {
       const mockProvider: IProvider = {
         protocol: "custom",
         chat: async (_req) => ({ role: "assistant", content: "mock response" }),
-        chatStream: async function* (_req) {
+        chatStream: async (_req) => (async function* () {
           yield { delta: "mock ", done: false };
           yield { delta: "response", done: true };
-        },
+        })(),
       };
 
       expect(mockStorage).toBeDefined();

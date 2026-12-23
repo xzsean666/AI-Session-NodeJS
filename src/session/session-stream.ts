@@ -6,6 +6,11 @@ export interface SessionStreamFinalResult {
   usage?: Usage;
 }
 
+export interface SessionStreamOptions {
+  /** Optional callback invoked when the consumer cancels the stream early (e.g. ReadableStream cancel or HTTP disconnect). */
+  onCancel?: () => void;
+}
+
 /**
  * SessionStream wraps a provider's chunk stream and provides rich developer ergonomics:
  * - AsyncIterable for `for await (const chunk of stream)`
@@ -15,6 +20,7 @@ export interface SessionStreamFinalResult {
  */
 export class SessionStream implements AsyncIterable<ProviderChunkResponse> {
   private readonly source: AsyncIterable<ProviderChunkResponse>;
+  private readonly onCancel?: () => void;
   private textBuffer = "";
   private reasoningBuffer = "";
   private finalUsage?: Usage;
@@ -28,8 +34,9 @@ export class SessionStream implements AsyncIterable<ProviderChunkResponse> {
   private resolveCompletion!: (res: SessionStreamFinalResult) => void;
   private rejectCompletion!: (err: unknown) => void;
 
-  constructor(source: AsyncIterable<ProviderChunkResponse>) {
+  constructor(source: AsyncIterable<ProviderChunkResponse>, options?: SessionStreamOptions) {
     this.source = source;
+    this.onCancel = options?.onCancel;
     this.completionPromise = new Promise((resolve, reject) => {
       this.resolveCompletion = resolve;
       this.rejectCompletion = reject;
@@ -101,7 +108,11 @@ export class SessionStream implements AsyncIterable<ProviderChunkResponse> {
       };
 
       for (const listener of this.finishListeners) {
-        listener(result);
+        try {
+          listener(result);
+        } catch {
+          // Isolate finish listener errors so an already-persisted stream never rejects
+        }
       }
       this.isSettled = true;
       this.resolveCompletion(result);
@@ -162,12 +173,16 @@ export class SessionStream implements AsyncIterable<ProviderChunkResponse> {
   toReadableStream(format: "text" | "sse" = "text"): ReadableStream<Uint8Array> {
     const encoder = new TextEncoder();
     const iterator = this[Symbol.asyncIterator]();
+    const onCancel = this.onCancel;
+    let cancelled = false;
 
     return new ReadableStream<Uint8Array>({
       async pull(controller) {
+        if (cancelled) return;
         try {
-          while (true) {
+          while (!cancelled) {
             const { value, done } = await iterator.next();
+            if (cancelled) return;
             if (done) {
               if (format === "sse") {
                 controller.enqueue(encoder.encode("data: [DONE]\n\n"));
@@ -195,11 +210,23 @@ export class SessionStream implements AsyncIterable<ProviderChunkResponse> {
             return;
           }
         } catch (err) {
-          controller.error(err);
+          if (!cancelled) {
+            controller.error(err);
+          }
         }
       },
       async cancel() {
-        await iterator.return?.();
+        cancelled = true;
+        try {
+          onCancel?.();
+        } catch {
+          // ignore cancel hook errors
+        }
+        // Kick off iterator cleanup without deadlocking on an in-flight pull
+        const ret = iterator.return?.();
+        if (ret) {
+          ret.catch(() => {});
+        }
       },
     });
   }
@@ -219,11 +246,53 @@ export class SessionStream implements AsyncIterable<ProviderChunkResponse> {
       }
     }
 
+    let clientClosed = false;
+    const onClose = () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+        try {
+          this.onCancel?.();
+        } catch {
+          // ignore cancel hook errors
+        }
+      }
+    };
+
+    if (typeof res.on === "function") {
+      res.on("close", onClose);
+    }
+
+    const writeChunk = async (data: string): Promise<boolean> => {
+      if (clientClosed || res.writableEnded || res.destroyed) return false;
+      const ok = res.write(data);
+      if (ok === false && typeof res.once === "function" && !clientClosed && !res.destroyed) {
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            res.off?.("drain", done);
+            res.off?.("close", done);
+            res.off?.("error", done);
+            res.removeListener?.("drain", done);
+            res.removeListener?.("close", done);
+            res.removeListener?.("error", done);
+            resolve();
+          };
+          res.once("drain", done);
+          res.once("close", done);
+          res.once("error", done);
+        });
+      }
+      return !clientClosed && !res.writableEnded && !res.destroyed;
+    };
+
     try {
       for await (const chunk of this) {
+        if (clientClosed || res.writableEnded || res.destroyed) {
+          break;
+        }
         if (format === "text") {
           if (chunk.delta) {
-            res.write(chunk.delta);
+            const keepGoing = await writeChunk(chunk.delta);
+            if (!keepGoing) break;
           }
         } else if (format === "sse") {
           const payload = JSON.stringify({
@@ -232,14 +301,20 @@ export class SessionStream implements AsyncIterable<ProviderChunkResponse> {
             done: chunk.done,
             usage: chunk.usage,
           });
-          res.write(`data: ${payload}\n\n`);
+          const keepGoing = await writeChunk(`data: ${payload}\n\n`);
+          if (!keepGoing) break;
         }
       }
-      if (format === "sse") {
-        res.write("data: [DONE]\n\n");
+      if (format === "sse" && !clientClosed && !res.writableEnded && !res.destroyed) {
+        await writeChunk("data: [DONE]\n\n");
       }
     } finally {
-      if (typeof res.end === "function") {
+      if (typeof res.off === "function") {
+        res.off("close", onClose);
+      } else if (typeof res.removeListener === "function") {
+        res.removeListener("close", onClose);
+      }
+      if (typeof res.end === "function" && !res.writableEnded && !res.destroyed) {
         res.end();
       }
     }

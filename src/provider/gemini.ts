@@ -7,7 +7,7 @@ import type {
   Usage,
 } from "../types/provider.js";
 import type { ToolCall } from "../types/message.js";
-import { ProviderError, InvalidRequestError } from "../types/errors.js";
+import { ProviderError, RateLimitError, InvalidRequestError } from "../types/errors.js";
 import {
   handleProviderHttpError,
   iterateSSEEvents,
@@ -15,8 +15,58 @@ import {
   executeProviderFetch,
   resolveReasoningSetting,
   reasoningEffortToBudgetTokens,
+  appendEndpointUrl,
+  mergeHeaders,
 } from "./utils.js";
+import { parseDataUrl } from "./multimodal.js";
 import { ProviderManager } from "./provider-manager.js";
+
+function parseGeminiUsage(usageMetadata: any): Usage | undefined {
+  if (!usageMetadata) return undefined;
+  const candidatesTokens = usageMetadata.candidatesTokenCount;
+  const thoughtsTokens = usageMetadata.thoughtsTokenCount;
+  const completionTokens =
+    candidatesTokens !== undefined || thoughtsTokens !== undefined
+      ? (candidatesTokens ?? 0) + (thoughtsTokens ?? 0)
+      : undefined;
+  return {
+    promptTokens: usageMetadata.promptTokenCount,
+    completionTokens,
+    totalTokens: usageMetadata.totalTokenCount,
+  };
+}
+
+function throwGeminiPayloadError(errorPayload: unknown, protocol: string): never {
+  let message = `Provider "${protocol}" returned an error payload`;
+  let statusCode: number | undefined;
+  let statusText = "";
+
+  if (typeof errorPayload === "string") {
+    message = errorPayload;
+  } else if (errorPayload && typeof errorPayload === "object") {
+    const errObj = errorPayload as Record<string, unknown>;
+    if (typeof errObj.message === "string") {
+      message = errObj.message;
+    }
+    if (typeof errObj.code === "number") {
+      statusCode = errObj.code;
+    }
+    if (typeof errObj.status === "string") {
+      statusText = errObj.status;
+    }
+  }
+
+  const options = {
+    protocol,
+    statusCode,
+    rawError: errorPayload,
+  };
+
+  if (statusCode === 429 || statusText === "RESOURCE_EXHAUSTED") {
+    throw new RateLimitError(message, options);
+  }
+  throw new ProviderError(message, options);
+}
 
 /**
  * Provider adapter for Google Gemini API and compatible proxies.
@@ -35,38 +85,49 @@ export class GeminiProvider implements IProvider {
     this.baseUrl = config.baseUrl;
   }
 
-  private getBaseUrl(): string {
-    return this.baseUrl.replace(/\/+$/, "");
+  getCacheIdentity(): Record<string, unknown> {
+    return {
+      model: this.config.model,
+      baseUrl: this.baseUrl,
+      reasoning: this.config.reasoning,
+      customOptions: this.config.customOptions ? { ...this.config.customOptions } : undefined,
+    };
   }
 
   private getEndpoint(model: string, streaming: boolean): string {
-    const base = this.getBaseUrl();
-    const action = streaming ? ":streamGenerateContent?alt=sse" : ":generateContent";
+    const modelId = model.replace(/^models\//, "");
+    const encodedModel = encodeURIComponent(modelId);
+    const action = streaming ? ":streamGenerateContent" : ":generateContent";
+    const ensureQuery = streaming ? { alt: "sse" } : undefined;
 
-    if (base.includes(":generateContent") || base.includes(":streamGenerateContent")) {
-      return base;
+    let pathname = "";
+    try {
+      pathname = new URL(this.baseUrl).pathname.replace(/\/+$/, "");
+    } catch {
+      pathname = this.baseUrl.replace(/[?#].*$/, "").replace(/\/+$/, "");
     }
 
-    if (base.includes("/models/")) {
-      return `${base}${action}`;
+    if (pathname.includes(":streamGenerateContent")) {
+      return appendEndpointUrl(this.baseUrl, "", { alt: "sse" });
     }
-
-    if (base.endsWith("/v1beta") || base.endsWith("/v1")) {
-      return `${base}/models/${model}${action}`;
+    if (pathname.includes(":generateContent")) {
+      return appendEndpointUrl(this.baseUrl, "");
     }
-
-    return `${base}/v1beta/models/${model}${action}`;
+    if (pathname.includes("/models/")) {
+      return appendEndpointUrl(this.baseUrl, action, ensureQuery);
+    }
+    if (pathname.endsWith("/v1beta") || pathname.endsWith("/v1")) {
+      return appendEndpointUrl(this.baseUrl, `/models/${encodedModel}${action}`, ensureQuery);
+    }
+    return appendEndpointUrl(this.baseUrl, `/v1beta/models/${encodedModel}${action}`, ensureQuery);
   }
 
   private getHeaders(): Record<string, string> {
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      ...this.config.headers,
-    };
-    if (this.config.apiKey) {
-      headers["x-goog-api-key"] = this.config.apiKey;
-    }
-    return headers;
+    return mergeHeaders(
+      { "Content-Type": "application/json" },
+      this.config.headers,
+      this.config.apiKey ? { "x-goog-api-key": this.config.apiKey } : undefined
+    );
   }
 
   private buildContents(request: ProviderChatRequest): {
@@ -137,17 +198,15 @@ export class GeminiProvider implements IProvider {
                 parts.push({ text: item.text });
               } else if (item.type === "image_url" && (item as any).image_url?.url) {
                 const url = (item as any).image_url.url;
-                if (url.startsWith("data:")) {
-                  const match = url.match(/^data:([^;]+);base64,(.+)$/);
-                  if (match) {
-                    parts.push({
-                      inlineData: {
-                        mimeType: match[1],
-                        data: match[2],
-                      },
-                    });
-                  }
-                } else if (url.startsWith("http://") || url.startsWith("https://")) {
+                const parsed = parseDataUrl(url);
+                if (parsed) {
+                  parts.push({
+                    inlineData: {
+                      mimeType: parsed.mimeType,
+                      data: parsed.data,
+                    },
+                  });
+                } else if (/^https?:\/\//i.test(url)) {
                   this.config.logger?.warn?.(
                     "Gemini inlineData does not support remote HTTP(S) image_url directly; skipping image part",
                     { url }
@@ -208,7 +267,16 @@ export class GeminiProvider implements IProvider {
     const headers = this.getHeaders();
     const { systemInstruction, contents } = this.buildContents(request);
 
-    const generationConfig: Record<string, unknown> = {};
+    const { customOptions, retries, retryDelayMs, timeoutMs } = extractProviderRequestOptions(
+      this.config,
+      request
+    );
+
+    const rawGenConfig = customOptions.generationConfig;
+    const generationConfig: Record<string, unknown> =
+      rawGenConfig && typeof rawGenConfig === "object" && !Array.isArray(rawGenConfig)
+        ? { ...(rawGenConfig as Record<string, unknown>) }
+        : {};
     if (request.temperature !== undefined) {
       generationConfig.temperature = request.temperature;
     }
@@ -227,11 +295,6 @@ export class GeminiProvider implements IProvider {
         };
       }
     }
-
-    const { customOptions, retries, retryDelayMs, timeoutMs } = extractProviderRequestOptions(
-      this.config,
-      request
-    );
 
     const payload: Record<string, unknown> = {
       contents,
@@ -339,14 +402,7 @@ export class GeminiProvider implements IProvider {
     const reasoning =
       reasoningSetting?.enabled === false ? undefined : thoughtPart || undefined;
 
-    let usage: Usage | undefined;
-    if (data.usageMetadata) {
-      usage = {
-        promptTokens: data.usageMetadata.promptTokenCount,
-        completionTokens: data.usageMetadata.candidatesTokenCount,
-        totalTokens: data.usageMetadata.totalTokenCount,
-      };
-    }
+    const usage = parseGeminiUsage(data.usageMetadata);
 
     return {
       role: "assistant",
@@ -371,7 +427,16 @@ export class GeminiProvider implements IProvider {
     const headers = this.getHeaders();
     const { systemInstruction, contents } = this.buildContents(request);
 
-    const generationConfig: Record<string, unknown> = {};
+    const { customOptions, retries, retryDelayMs, timeoutMs } = extractProviderRequestOptions(
+      this.config,
+      request
+    );
+
+    const rawGenConfig = customOptions.generationConfig;
+    const generationConfig: Record<string, unknown> =
+      rawGenConfig && typeof rawGenConfig === "object" && !Array.isArray(rawGenConfig)
+        ? { ...(rawGenConfig as Record<string, unknown>) }
+        : {};
     if (request.temperature !== undefined) {
       generationConfig.temperature = request.temperature;
     }
@@ -391,11 +456,6 @@ export class GeminiProvider implements IProvider {
         };
       }
     }
-
-    const { customOptions, retries, retryDelayMs, timeoutMs } = extractProviderRequestOptions(
-      this.config,
-      request
-    );
 
     const payload: Record<string, unknown> = {
       contents,
@@ -463,6 +523,8 @@ export class GeminiProvider implements IProvider {
       });
     }
 
+    const protocol = this.protocol;
+
     return (async function* () {
       let lastUsage: Usage | undefined;
       let lastStopReason: string | undefined;
@@ -477,6 +539,10 @@ export class GeminiProvider implements IProvider {
           parsed = JSON.parse(dataStr);
         } catch {
           continue;
+        }
+
+        if (parsed?.error) {
+          throwGeminiPayloadError(parsed.error, protocol);
         }
 
         const candidate = parsed.candidates?.[0];
@@ -513,13 +579,7 @@ export class GeminiProvider implements IProvider {
           lastStopReason = String(finishReason);
         }
 
-        const usage = parsed.usageMetadata
-          ? {
-              promptTokens: parsed.usageMetadata.promptTokenCount,
-              completionTokens: parsed.usageMetadata.candidatesTokenCount,
-              totalTokens: parsed.usageMetadata.totalTokenCount,
-            }
-          : undefined;
+        const usage = parseGeminiUsage(parsed.usageMetadata);
         if (usage) {
           lastUsage = usage;
         }

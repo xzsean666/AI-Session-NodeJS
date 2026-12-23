@@ -1,8 +1,17 @@
+import { InvalidRequestError } from "../types/errors.js";
 import {
   DEFAULT_MEMORY_END_TAG,
   DEFAULT_MEMORY_START_TAG,
   type MemoryBoundaryTags,
 } from "../types/memory.js";
+
+const DEFAULT_MAX_CAPTURE_CHARS = 65_536;
+const MAX_FENCE_LINE_BUFFER = 512;
+
+export interface MemoryStreamFilterOptions extends MemoryBoundaryTags {
+  /** Maximum number of characters buffered inside a single captured memory block (default: 65536). */
+  maxCaptureChars?: number;
+}
 
 /**
  * Resolves start and end boundary marker strings, optionally appending a nonce suffix.
@@ -52,10 +61,13 @@ export interface MemoryStreamFilterResult {
 export class MemoryStreamFilter {
   public readonly startTag: string;
   public readonly endTag: string;
+  private readonly maxCaptureChars: number;
 
   private state: FilterState = "NORMAL";
   private pending = "";
   private captureBuffer = "";
+  private captureTail = "";
+  private captureTruncated = false;
   private nestingDepth = 0;
   private lastCompleteJson: string | null = null;
   private cleanChunks: string[] = [];
@@ -67,10 +79,20 @@ export class MemoryStreamFilter {
   private lineStartBuffer = "";
   private activeFence: { char: "`" | "~"; len: number } | null = null;
 
-  constructor(options?: MemoryBoundaryTags) {
+  constructor(options?: MemoryStreamFilterOptions) {
     const tags = resolveBoundaryTags(options);
+    if (!tags.startTag || !tags.endTag) {
+      throw new InvalidRequestError("Memory boundary tags must be non-empty strings");
+    }
+    if (tags.startTag.includes(tags.endTag) || tags.endTag.includes(tags.startTag)) {
+      throw new InvalidRequestError("Memory startTag and endTag must not contain each other");
+    }
     this.startTag = tags.startTag;
     this.endTag = tags.endTag;
+    this.maxCaptureChars = Math.max(
+      this.startTag.length + this.endTag.length,
+      options?.maxCaptureChars ?? DEFAULT_MAX_CAPTURE_CHARS
+    );
   }
 
   /**
@@ -85,22 +107,38 @@ export class MemoryStreamFilter {
     let replay = "";
     let replayIdx = 0;
     let chunkIdx = 0;
+    const maxTailLen = Math.max(this.startTag.length, this.endTag.length);
 
     while (replayIdx < replay.length || chunkIdx < chunk.length) {
       const ch = replayIdx < replay.length ? replay[replayIdx++] : chunk[chunkIdx++];
 
       if (this.state === "CAPTURING") {
-        this.captureBuffer += ch;
-        if (this.captureBuffer.endsWith(this.startTag)) {
+        if (!this.captureTruncated) {
+          if (this.captureBuffer.length < this.maxCaptureChars) {
+            this.captureBuffer += ch;
+          } else {
+            this.captureTruncated = true;
+            this.truncated = true;
+          }
+        }
+        this.captureTail = (this.captureTail + ch).slice(-maxTailLen);
+
+        if (this.captureTail.endsWith(this.startTag)) {
           this.nestingDepth++;
-        } else if (this.captureBuffer.endsWith(this.endTag)) {
+        } else if (this.captureTail.endsWith(this.endTag)) {
           if (this.nestingDepth > 0) {
             this.nestingDepth--;
           } else {
-            const payload = this.captureBuffer.slice(0, this.captureBuffer.length - this.endTag.length).trim();
-            this.lastCompleteJson = payload;
+            if (!this.captureTruncated) {
+              const payload = this.captureBuffer
+                .slice(0, this.captureBuffer.length - this.endTag.length)
+                .trim();
+              this.lastCompleteJson = payload;
+            }
             this.hadBlock = true;
             this.captureBuffer = "";
+            this.captureTail = "";
+            this.captureTruncated = false;
             this.state = "DONE_CAPTURED";
           }
         }
@@ -110,12 +148,14 @@ export class MemoryStreamFilter {
       if (this.state === "DONE_CAPTURED") {
         // Swallow whitespace/newlines immediately following an end tag
         if (ch === "\r" || ch === "\n" || ch === " " || ch === "\t") {
+          if (ch === "\n") {
+            this.atLineStart = true;
+            this.lineStartBuffer = "";
+          }
           continue;
         }
-        // Resume normal parsing (supports trailing text or another memory block)
+        // Resume normal parsing without forcing atLineStart = true unless a newline occurred
         this.state = "NORMAL";
-        this.atLineStart = true;
-        this.lineStartBuffer = "";
         // Fall through to handle `ch` normally
       }
 
@@ -125,6 +165,8 @@ export class MemoryStreamFilter {
           // Full match -> enter CAPTURING without emitting anything
           this.pending = "";
           this.captureBuffer = "";
+          this.captureTail = "";
+          this.captureTruncated = false;
           this.nestingDepth = 0;
           this.state = "CAPTURING";
         } else if (!this.startTag.startsWith(this.pending)) {
@@ -154,7 +196,7 @@ export class MemoryStreamFilter {
   }
 
   private emitLiteralChar(ch: string): string {
-    // Track Markdown fenced code blocks (``` or ~~~) at line starts
+    // Track Markdown fenced code blocks (``` or ~~~) at line starts per CommonMark rules
     if (this.atLineStart) {
       if (ch === "\n") {
         this.checkFenceToggle(this.lineStartBuffer);
@@ -162,13 +204,19 @@ export class MemoryStreamFilter {
         this.atLineStart = true;
       } else if (ch === "\r") {
         this.lineStartBuffer += ch;
-      } else if (
-        this.lineStartBuffer.length < 16 &&
-        (ch === " " || ch === "\t" || ch === "`" || ch === "~" || this.isFenceLinePrefix())
-      ) {
-        this.lineStartBuffer += ch;
+      } else if (this.lineStartBuffer.length < MAX_FENCE_LINE_BUFFER) {
+        if (ch === " " || ch === "\t" || ch === "`" || ch === "~" || this.isFenceLinePrefix()) {
+          this.lineStartBuffer += ch;
+        } else {
+          // Not a fence line prefix -> stop buffering
+          this.lineStartBuffer = "";
+          this.atLineStart = false;
+        }
       } else {
-        this.checkFenceToggle(this.lineStartBuffer);
+        // Line exceeded max fence prefix buffer -> evaluate opening fence only (cannot be closing fence)
+        if (!this.activeFence) {
+          this.checkFenceToggle(this.lineStartBuffer);
+        }
         this.lineStartBuffer = "";
         this.atLineStart = false;
       }
@@ -194,20 +242,31 @@ export class MemoryStreamFilter {
   }
 
   private isFenceLinePrefix(): boolean {
-    const trimmed = this.lineStartBuffer.replace(/^[ \t]+/, "");
+    const trimmed = this.lineStartBuffer.replace(/^[ \t]{0,3}/, "");
     return trimmed.startsWith("```") || trimmed.startsWith("~~~");
   }
 
   private checkFenceToggle(linePrefix: string): void {
-    const trimmed = linePrefix.replace(/\r$/, "").replace(/^[ \t]{0,3}/, "");
-    const match = trimmed.match(/^(`{3,}|~{3,})/);
+    const withoutCr = linePrefix.replace(/\r$/, "");
+    // CommonMark allows at most 3 leading spaces before a fenced code block marker
+    const match = withoutCr.match(/^[ \t]{0,3}(`{3,}|~{3,})([\s\S]*)$/);
     if (!match) return;
     const fenceChar = match[1][0] as "`" | "~";
     const fenceLen = match[1].length;
+    const rest = match[2] ?? "";
 
     if (!this.activeFence) {
+      // CommonMark: backtick fence info string MUST NOT contain backtick characters
+      if (fenceChar === "`" && rest.includes("`")) {
+        return;
+      }
       this.activeFence = { char: fenceChar, len: fenceLen };
-    } else if (this.activeFence.char === fenceChar && fenceLen >= this.activeFence.len) {
+    } else if (
+      this.activeFence.char === fenceChar &&
+      fenceLen >= this.activeFence.len &&
+      /^[ \t]*$/.test(rest)
+    ) {
+      // CommonMark: closing fence line may only contain optional trailing whitespace
       this.activeFence = null;
     }
   }
@@ -232,6 +291,8 @@ export class MemoryStreamFilter {
       this.truncated = true;
       this.hadBlock = true;
       this.captureBuffer = "";
+      this.captureTail = "";
+      this.captureTruncated = false;
       this.state = "DONE_CAPTURED";
     }
 
@@ -253,7 +314,7 @@ export class MemoryStreamFilter {
  */
 export function stripMemoryBlock(
   fullText: string,
-  options?: MemoryBoundaryTags
+  options?: MemoryStreamFilterOptions
 ): MemoryStreamFilterResult {
   const filter = new MemoryStreamFilter(options);
   filter.push(fullText);

@@ -15,14 +15,78 @@ export interface DocumentTOC {
 }
 
 /**
+ * Linear-time replacement for `![alt](url)` to prevent regex backtracking on malformed markdown.
+ */
+function stripMarkdownImages(input: string): string {
+  let out = "";
+  let i = 0;
+  const len = input.length;
+  while (i < len) {
+    const start = input.indexOf("![", i);
+    if (start === -1) {
+      out += input.slice(i);
+      break;
+    }
+    const closeBracket = input.indexOf("](", start + 2);
+    if (closeBracket === -1) {
+      out += input.slice(i);
+      break;
+    }
+    // Check there is no newline/closing bracket before "](" to keep match tight
+    const alt = input.slice(start + 2, closeBracket);
+    if (alt.includes("]") || alt.includes("\n")) {
+      out += input.slice(i, start + 2);
+      i = start + 2;
+      continue;
+    }
+    const closeParen = input.indexOf(")", closeBracket + 2);
+    if (closeParen === -1 || input.slice(closeBracket + 2, closeParen).includes("\n")) {
+      out += input.slice(i, start + 2);
+      i = start + 2;
+      continue;
+    }
+    out += input.slice(i, start) + alt;
+    i = closeParen + 1;
+  }
+  return out;
+}
+
+interface FenceState {
+  char: "`" | "~";
+  len: number;
+}
+
+function updateFenceState(current: FenceState | null, line: string): { next: FenceState | null; isFenceLine: boolean } {
+  const match = line.match(/^[ \t]{0,3}(`{3,}|~{3,})([\s\S]*)$/);
+  if (!match) {
+    return { next: current, isFenceLine: false };
+  }
+  const fenceChar = match[1][0] as "`" | "~";
+  const fenceLen = match[1].length;
+  const rest = match[2] ?? "";
+
+  if (!current) {
+    // CommonMark: backtick fence info string cannot contain backticks
+    if (fenceChar === "`" && rest.includes("`")) {
+      return { next: null, isFenceLine: false };
+    }
+    return { next: { char: fenceChar, len: fenceLen }, isFenceLine: true };
+  }
+
+  if (current.char === fenceChar && fenceLen >= current.len && /^[ \t\r]*$/.test(rest)) {
+    return { next: null, isFenceLine: true };
+  }
+  return { next: current, isFenceLine: false };
+}
+
+/**
  * Clean up markdown noise: remove binary images, HTML comments, and extra whitespace.
  */
 export function cleanMarkdown(content: string): string {
-  return content
+  return stripMarkdownImages(
     // Remove HTML comments
-    .replace(/<!--[\s\S]*?-->/g, "")
-    // Remove embedded image links ![]() but keep alt text if useful
-    .replace(/!\[(.*?)\]\([^)]*\)/g, "$1")
+    content.replace(/<!--[\s\S]*?-->/g, "")
+  )
     // Remove consecutive empty lines (more than 2)
     .replace(/\n{3,}/g, "\n\n")
     .trim();
@@ -145,17 +209,17 @@ export function chunkMarkdown(
   };
 
   const headingRegex = /^(#{1,6})\s+(.+)$/;
-  let inCodeBlock = false;
+  let activeFence: FenceState | null = null;
 
   for (const line of lines) {
-    const trimmedLine = line.trim();
-    if (trimmedLine.startsWith("```") || trimmedLine.startsWith("~~~")) {
-      inCodeBlock = !inCodeBlock;
+    const fenceResult = updateFenceState(activeFence, line);
+    if (fenceResult.isFenceLine) {
+      activeFence = fenceResult.next;
       currentLines.push(line);
       continue;
     }
 
-    if (!inCodeBlock) {
+    if (!activeFence) {
       const match = line.match(headingRegex);
       if (match) {
         flush();
@@ -197,16 +261,16 @@ export function extractMarkdownTOC(filePath: string, content: string): DocumentT
   let title = filePath;
 
   const headingRegex = /^(#{1,4})\s+(.+)$/;
-  let inCodeBlock = false;
+  let activeFence: FenceState | null = null;
 
   for (const line of lines) {
-    const trimmedLine = line.trim();
-    if (trimmedLine.startsWith("```") || trimmedLine.startsWith("~~~")) {
-      inCodeBlock = !inCodeBlock;
+    const fenceResult = updateFenceState(activeFence, line);
+    if (fenceResult.isFenceLine) {
+      activeFence = fenceResult.next;
       continue;
     }
 
-    if (!inCodeBlock) {
+    if (!activeFence) {
       const match = line.match(headingRegex);
       if (match) {
         const level = match[1].length;

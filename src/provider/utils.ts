@@ -161,16 +161,149 @@ export async function handleProviderHttpError(
   throw new ProviderError(errorMessage, options);
 }
 
+const SENSITIVE_QUERY_PARAMS = new Set([
+  "key",
+  "api_key",
+  "apikey",
+  "token",
+  "access_token",
+  "auth",
+  "authorization",
+  "sig",
+  "signature",
+  "x-api-key",
+  "x-goog-api-key",
+  "secret",
+  "password",
+  "client_secret",
+]);
+
+/**
+ * Redacts sensitive query parameters (e.g. `key`, `api_key`, `token`, `sig`) from a URL
+ * before passing it to telemetry hooks or logs.
+ */
+export function redactUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    let mutated = false;
+    for (const param of Array.from(parsed.searchParams.keys())) {
+      if (SENSITIVE_QUERY_PARAMS.has(param.toLowerCase())) {
+        parsed.searchParams.set(param, "REDACTED");
+        mutated = true;
+      }
+    }
+    return mutated ? parsed.toString() : url;
+  } catch {
+    return url.replace(
+      /([?&](?:key|api_?key|token|access_token|auth|authorization|sig|signature|x-api-key|x-goog-api-key|secret|password|client_secret)=)[^&#]*/gi,
+      "$1REDACTED"
+    );
+  }
+}
+
+/**
+ * Safely appends a path suffix to a base URL while preserving existing query parameters
+ * (e.g. Azure `?api-version=...` or Gemini `?key=...`).
+ */
+export function appendEndpointUrl(
+  baseUrl: string,
+  pathSuffix: string,
+  ensureQuery?: Record<string, string>
+): string {
+  try {
+    const parsed = new URL(baseUrl);
+    const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+    if (!pathSuffix) {
+      parsed.pathname = normalizedPath;
+    } else if (pathSuffix.startsWith(":")) {
+      parsed.pathname = `${normalizedPath}${pathSuffix}`;
+    } else {
+      const cleanSuffix = pathSuffix.startsWith("/") ? pathSuffix : `/${pathSuffix}`;
+      parsed.pathname = `${normalizedPath}${cleanSuffix}`;
+    }
+    if (ensureQuery) {
+      for (const [k, v] of Object.entries(ensureQuery)) {
+        if (!parsed.searchParams.has(k)) {
+          parsed.searchParams.set(k, v);
+        }
+      }
+    }
+    return parsed.toString();
+  } catch {
+    const hashIdx = baseUrl.indexOf("#");
+    const hash = hashIdx >= 0 ? baseUrl.slice(hashIdx) : "";
+    const withoutHash = hashIdx >= 0 ? baseUrl.slice(0, hashIdx) : baseUrl;
+    const queryIdx = withoutHash.indexOf("?");
+    const rawQuery = queryIdx >= 0 ? withoutHash.slice(queryIdx + 1) : "";
+    const rawPath = (queryIdx >= 0 ? withoutHash.slice(0, queryIdx) : withoutHash).replace(/\/+$/, "");
+
+    let nextPath = rawPath;
+    if (pathSuffix) {
+      if (pathSuffix.startsWith(":")) {
+        nextPath = `${rawPath}${pathSuffix}`;
+      } else {
+        const cleanSuffix = pathSuffix.startsWith("/") ? pathSuffix : `/${pathSuffix}`;
+        nextPath = `${rawPath}${cleanSuffix}`;
+      }
+    }
+
+    const params = new URLSearchParams(rawQuery);
+    if (ensureQuery) {
+      for (const [k, v] of Object.entries(ensureQuery)) {
+        if (!params.has(k)) {
+          params.set(k, v);
+        }
+      }
+    }
+    const qs = params.toString();
+    return `${nextPath}${qs ? `?${qs}` : ""}${hash}`;
+  }
+}
+
+/**
+ * Merges HTTP header records case-insensitively so later overrides replace earlier keys
+ * regardless of casing (preventing duplicate `authorization`/`Authorization` headers).
+ */
+export function mergeHeaders(
+  baseHeaders: Record<string, string>,
+  ...overrideMaps: Array<Record<string, string> | undefined>
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  const keyByLower = new Map<string, string>();
+
+  const applyMap = (map: Record<string, string> | undefined) => {
+    if (!map) return;
+    for (const [key, value] of Object.entries(map)) {
+      if (value === undefined) continue;
+      const lower = key.toLowerCase();
+      const prevKey = keyByLower.get(lower);
+      if (prevKey !== undefined && prevKey !== key) {
+        delete result[prevKey];
+      }
+      keyByLower.set(lower, key);
+      result[key] = value;
+    }
+  };
+
+  applyMap(baseHeaders);
+  for (const map of overrideMaps) {
+    applyMap(map);
+  }
+  return result;
+}
+
 /**
  * Parse Retry-After header (seconds or HTTP date) to milliseconds.
  */
 export function parseRetryAfter(header: string | null): number | undefined {
   if (!header) return undefined;
-  const sec = Number(header);
-  if (!isNaN(sec) && sec >= 0) {
+  const trimmed = header.trim();
+  if (!trimmed) return undefined;
+  const sec = Number(trimmed);
+  if (Number.isFinite(sec) && sec >= 0) {
     return sec * 1000;
   }
-  const date = Date.parse(header);
+  const date = Date.parse(trimmed);
   if (!isNaN(date)) {
     const diff = date - Date.now();
     return diff > 0 ? diff : 0;
@@ -276,7 +409,7 @@ export async function fetchWithRetry(
           const delay = Math.min(baseDelayMs * Math.pow(1.5, attempt - 1), 10000) + Math.floor(Math.random() * 150);
           safeInvokeHook(retryContext?.hooks?.onRetry, {
             protocol: retryContext?.protocol ?? "unknown",
-            url,
+            url: redactUrl(url),
             attempt,
             maxRetries,
             delayMs: delay,
@@ -304,7 +437,7 @@ export async function fetchWithRetry(
         const delay = Math.min(baseDelayMs * Math.pow(1.5, attempt - 1), 10000) + Math.floor(Math.random() * 150);
         safeInvokeHook(retryContext?.hooks?.onRetry, {
           protocol: retryContext?.protocol ?? "unknown",
-          url,
+          url: redactUrl(url),
           attempt,
           maxRetries,
           delayMs: delay,
@@ -325,9 +458,10 @@ export async function fetchWithRetry(
       attempt <= maxRetries &&
       (response.status === 429 ||
         response.status === 500 ||
-        response.status === 503 ||
         response.status === 502 ||
-        response.status === 504)
+        response.status === 503 ||
+        response.status === 504 ||
+        response.status === 529)
     ) {
       const retryAfterMs = parseRetryAfter(response.headers?.get?.("retry-after") ?? null);
       // Release underlying socket/body before retrying to prevent connection pool leaks
@@ -341,7 +475,7 @@ export async function fetchWithRetry(
         : Math.min(baseDelayMs * Math.pow(1.5, attempt - 1), 10000) + Math.floor(Math.random() * 150);
       safeInvokeHook(retryContext?.hooks?.onRetry, {
         protocol: retryContext?.protocol ?? "unknown",
-        url,
+        url: redactUrl(url),
         attempt,
         maxRetries,
         delayMs: delay,
@@ -412,62 +546,93 @@ export async function* iterateSSEEvents(
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let currentEvent: Partial<SSEEvent> = {};
+  let completed = false;
+
+  const parseLine = (rawLine: string): SSEEvent | undefined => {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+
+    if (line.trim() === "") {
+      if (currentEvent.data !== undefined) {
+        const emitted: SSEEvent = {
+          data: currentEvent.data,
+          event: currentEvent.event,
+          id: currentEvent.id,
+        };
+        currentEvent = {};
+        return emitted;
+      }
+      return undefined;
+    }
+
+    if (line.startsWith(":")) {
+      // Comment line, ignore
+      return undefined;
+    }
+
+    const colonIndex = line.indexOf(":");
+    let field: string;
+    let val: string;
+
+    if (colonIndex === -1) {
+      field = line;
+      val = "";
+    } else {
+      field = line.slice(0, colonIndex);
+      val = line.slice(colonIndex + 1);
+      if (val.startsWith(" ")) {
+        val = val.slice(1);
+      }
+    }
+
+    if (field === "data") {
+      currentEvent.data = currentEvent.data !== undefined ? `${currentEvent.data}\n${val}` : val;
+    } else if (field === "event") {
+      currentEvent.event = val;
+    } else if (field === "id") {
+      currentEvent.id = val;
+    }
+    return undefined;
+  };
 
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        completed = true;
+        break;
+      }
 
       buffer += decoder.decode(value, { stream: true });
 
+      let start = 0;
       let newlineIndex: number;
-      while ((newlineIndex = buffer.indexOf("\n")) !== -1) {
-        let line = buffer.slice(0, newlineIndex);
-        buffer = buffer.slice(newlineIndex + 1);
-
-        if (line.endsWith("\r")) {
-          line = line.slice(0, -1);
+      while ((newlineIndex = buffer.indexOf("\n", start)) !== -1) {
+        const emitted = parseLine(buffer.slice(start, newlineIndex));
+        start = newlineIndex + 1;
+        if (emitted) {
+          yield emitted;
         }
+      }
+      if (start > 0) {
+        buffer = buffer.slice(start);
+      }
+    }
 
-        if (line.trim() === "") {
-          if (currentEvent.data !== undefined) {
-            yield {
-              data: currentEvent.data,
-              event: currentEvent.event,
-              id: currentEvent.id,
-            };
-            currentEvent = {};
-          }
-          continue;
+    // Flush any remaining trailing UTF-8 bytes before final EOF parsing
+    buffer += decoder.decode();
+
+    if (buffer.length > 0) {
+      let start = 0;
+      let newlineIndex: number;
+      while ((newlineIndex = buffer.indexOf("\n", start)) !== -1) {
+        const emitted = parseLine(buffer.slice(start, newlineIndex));
+        start = newlineIndex + 1;
+        if (emitted) {
+          yield emitted;
         }
-
-        if (line.startsWith(":")) {
-          // Comment line, ignore
-          continue;
-        }
-
-        const colonIndex = line.indexOf(":");
-        let field: string;
-        let val: string;
-
-        if (colonIndex === -1) {
-          field = line;
-          val = "";
-        } else {
-          field = line.slice(0, colonIndex);
-          val = line.slice(colonIndex + 1);
-          if (val.startsWith(" ")) {
-            val = val.slice(1);
-          }
-        }
-
-        if (field === "data") {
-          currentEvent.data = currentEvent.data !== undefined ? `${currentEvent.data}\n${val}` : val;
-        } else if (field === "event") {
-          currentEvent.event = val;
-        } else if (field === "id") {
-          currentEvent.id = val;
-        }
+      }
+      if (start > 0) {
+        buffer = buffer.slice(start);
       }
     }
 
@@ -488,6 +653,9 @@ export async function* iterateSSEEvents(
       };
     }
   } finally {
+    if (!completed) {
+      await reader.cancel().catch(() => {});
+    }
     reader.releaseLock();
   }
 }

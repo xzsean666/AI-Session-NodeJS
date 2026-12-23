@@ -4,15 +4,20 @@ import { ConflictError, InvalidRequestError, SessionNotFoundError } from "../typ
 
 const CAS_LUA_SCRIPT = `
 local cur = redis.call('GET', KEYS[1])
-local curVer = 0
-if cur then
+local expected = tonumber(ARGV[1])
+if not cur then
+  if expected ~= 0 then
+    return {0, -1}
+  end
+else
+  local curVer = 0
   local ok, parsed = pcall(cjson.decode, cur)
   if ok and parsed and parsed.version then
     curVer = tonumber(parsed.version) or 0
   end
-end
-if curVer ~= tonumber(ARGV[1]) then
-  return {0, curVer}
+  if curVer ~= expected then
+    return {0, curVer}
+  end
 end
 local ttl = tonumber(ARGV[3])
 if ttl > 0 then
@@ -21,7 +26,35 @@ else
   redis.call('SET', KEYS[1], ARGV[2])
 end
 redis.call('SADD', KEYS[2], ARGV[4])
-return {1, curVer}
+if ttl > 0 then
+  local idxTtl = ttl + 60
+  local curIdxTtl = redis.call('TTL', KEYS[2])
+  if curIdxTtl < idxTtl then
+    redis.call('EXPIRE', KEYS[2], idxTtl)
+  end
+end
+return {1, expected}
+`;
+
+const UPDATE_LUA_SCRIPT = `
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  return 0
+end
+local ttl = tonumber(ARGV[2])
+if ttl > 0 then
+  redis.call('SET', KEYS[1], ARGV[1], 'EX', ttl)
+else
+  redis.call('SET', KEYS[1], ARGV[1])
+end
+redis.call('SADD', KEYS[2], ARGV[3])
+if ttl > 0 then
+  local idxTtl = ttl + 60
+  local curIdxTtl = redis.call('TTL', KEYS[2])
+  if curIdxTtl < idxTtl then
+    redis.call('EXPIRE', KEYS[2], idxTtl)
+  end
+end
+return 1
 `;
 
 const MGET_BATCH_SIZE = 500;
@@ -36,10 +69,11 @@ export interface RedisLikeClient {
   set(key: string, value: string, ...args: any[]): Promise<unknown>;
   del(...keys: string[]): Promise<number>;
   exists?(...keys: string[]): Promise<number>;
-  sAdd?(key: string, member: string): Promise<number>;
-  sadd?(key: string, member: string): Promise<number>;
-  sRem?(key: string, member: string): Promise<number>;
-  srem?(key: string, member: string): Promise<number>;
+  expire?(key: string, seconds: number): Promise<number | boolean>;
+  sAdd?(key: string, member: string | string[]): Promise<number>;
+  sadd?(key: string, ...members: string[]): Promise<number>;
+  sRem?(key: string, member: string | string[]): Promise<number>;
+  srem?(key: string, ...members: string[]): Promise<number>;
   sMembers?(key: string): Promise<string[]>;
   smembers?(key: string): Promise<string[]>;
   mGet?(keys: string[]): Promise<Array<string | null>>;
@@ -62,6 +96,12 @@ export interface RedisStorageOptions {
    * - `"ioredis"`: always calls `set(key, value, "EX", ttl)`.
    */
   flavor?: RedisClientFlavor;
+  /**
+   * When `true`, wraps the user ID portion of session and user-index keys in Redis Cluster
+   * hash tags (`{<encodedUserId>}`) so Lua scripts in `EVAL` never trigger `CROSSSLOT` errors.
+   * Defaults to `false` to preserve the existing key format.
+   */
+  clusterSafeHashTag?: boolean;
 }
 
 /**
@@ -73,6 +113,7 @@ export class RedisStorage implements IStorage {
   private readonly prefix: string;
   private readonly ttlSeconds: number;
   private readonly flavor: RedisClientFlavor;
+  private readonly clusterSafeHashTag: boolean;
 
   constructor(client: RedisLikeClient, options: RedisStorageOptions = {}) {
     if (!client) {
@@ -82,14 +123,20 @@ export class RedisStorage implements IStorage {
     this.prefix = (options.prefix ?? "ai-session").replace(/:+$/, "");
     this.ttlSeconds = options.ttlSeconds && options.ttlSeconds > 0 ? Math.floor(options.ttlSeconds) : 0;
     this.flavor = options.flavor ?? "auto";
+    this.clusterSafeHashTag = options.clusterSafeHashTag ?? false;
+  }
+
+  private userSegment(userId: string): string {
+    const encoded = encodeURIComponent(userId);
+    return this.clusterSafeHashTag ? `{${encoded}}` : encoded;
   }
 
   private sessionKey(userId: string, sessionId: string): string {
-    return `${this.prefix}:s:${encodeURIComponent(userId)}:${encodeURIComponent(sessionId)}`;
+    return `${this.prefix}:s:${this.userSegment(userId)}:${encodeURIComponent(sessionId)}`;
   }
 
   private userIndexKey(userId: string): string {
-    return `${this.prefix}:u:${encodeURIComponent(userId)}`;
+    return `${this.prefix}:u:${this.userSegment(userId)}`;
   }
 
   private async addToIndex(userId: string, sessionId: string): Promise<void> {
@@ -99,6 +146,9 @@ export class RedisStorage implements IStorage {
     } else if (typeof this.client.sadd === "function") {
       await this.client.sadd(idxKey, sessionId);
     }
+    if (this.ttlSeconds > 0 && typeof this.client.expire === "function") {
+      await this.client.expire(idxKey, this.ttlSeconds + 60);
+    }
   }
 
   private async removeFromIndex(userId: string, sessionId: string): Promise<void> {
@@ -107,6 +157,26 @@ export class RedisStorage implements IStorage {
       await this.client.sRem(idxKey, sessionId);
     } else if (typeof this.client.srem === "function") {
       await this.client.srem(idxKey, sessionId);
+    }
+  }
+
+  private async removeManyFromIndex(userId: string, sessionIds: string[]): Promise<void> {
+    if (sessionIds.length === 0) return;
+    if (sessionIds.length === 1) {
+      await this.removeFromIndex(userId, sessionIds[0]);
+      return;
+    }
+    const idxKey = this.userIndexKey(userId);
+    const BATCH = 500;
+    for (let i = 0; i < sessionIds.length; i += BATCH) {
+      const batch = sessionIds.slice(i, i + BATCH);
+      if (this.usesNodeRedisOptions() && typeof this.client.sRem === "function") {
+        await this.client.sRem(idxKey, batch);
+      } else if (typeof this.client.srem === "function") {
+        await this.client.srem(idxKey, ...batch);
+      } else if (typeof this.client.sRem === "function") {
+        await Promise.all(batch.map((id) => this.client.sRem!(idxKey, id)));
+      }
     }
   }
 
@@ -181,17 +251,27 @@ export class RedisStorage implements IStorage {
           );
 
       if (Array.isArray(result) && Number(result[0]) === 0) {
-        const actual = result[1] !== undefined ? Number(result[1]) : undefined;
+        const rawActual = result[1] !== undefined ? Number(result[1]) : undefined;
+        const actual = rawActual !== undefined && rawActual >= 0 && Number.isFinite(rawActual)
+          ? rawActual
+          : undefined;
         throw new ConflictError(session.userId, session.sessionId, {
           expectedVersion: expected,
-          actualVersion: Number.isFinite(actual) ? actual : undefined,
+          actualVersion: actual,
         });
       }
       return;
     }
 
     const raw = await this.client.get(key);
-    if (raw) {
+    if (!raw) {
+      if (expected !== 0) {
+        throw new ConflictError(session.userId, session.sessionId, {
+          expectedVersion: expected,
+          actualVersion: undefined,
+        });
+      }
+    } else {
       const existing = JSON.parse(raw) as SessionData;
       const actual = existing?.version ?? 0;
       if (actual !== expected) {
@@ -221,6 +301,30 @@ export class RedisStorage implements IStorage {
       throw new InvalidRequestError("Session must contain valid userId and sessionId");
     }
     const key = this.sessionKey(session.userId, session.sessionId);
+    const idxKey = this.userIndexKey(session.userId);
+    const payload = JSON.stringify(session);
+
+    if (typeof this.client.eval === "function") {
+      const result = this.usesNodeRedisOptions()
+        ? await this.client.eval(UPDATE_LUA_SCRIPT, {
+            keys: [key, idxKey],
+            arguments: [payload, String(this.ttlSeconds), session.sessionId],
+          })
+        : await this.client.eval(
+            UPDATE_LUA_SCRIPT,
+            2,
+            key,
+            idxKey,
+            payload,
+            String(this.ttlSeconds),
+            session.sessionId
+          );
+      if (Number(result) === 0) {
+        throw new SessionNotFoundError(session.userId, session.sessionId);
+      }
+      return;
+    }
+
     const exists =
       typeof this.client.exists === "function"
         ? (await this.client.exists(key)) > 0
@@ -228,7 +332,20 @@ export class RedisStorage implements IStorage {
     if (!exists) {
       throw new SessionNotFoundError(session.userId, session.sessionId);
     }
-    await this.setValue(key, JSON.stringify(session));
+
+    // Use atomic SET ... XX so a concurrent DELETE between EXISTS and SET cannot resurrect the key
+    const setRes = this.usesNodeRedisOptions()
+      ? await this.client.set(
+          key,
+          payload,
+          this.ttlSeconds > 0 ? { EX: this.ttlSeconds, XX: true } : { XX: true }
+        )
+      : this.ttlSeconds > 0
+        ? await this.client.set(key, payload, "EX", this.ttlSeconds, "XX")
+        : await this.client.set(key, payload, "XX");
+    if (setRes === null || setRes === false) {
+      throw new SessionNotFoundError(session.userId, session.sessionId);
+    }
     await this.addToIndex(session.userId, session.sessionId);
   }
 
@@ -266,12 +383,13 @@ export class RedisStorage implements IStorage {
 
     const searchLower = options?.search?.toLowerCase();
     let results: SessionData[] = [];
+    const expiredIds: string[] = [];
 
     for (let i = 0; i < rawValues.length; i++) {
       const raw = rawValues[i];
       if (!raw) {
-        // Lazily prune expired/deleted members from the per-user Set index
-        await this.removeFromIndex(userId, sessionIds[i]).catch(() => {});
+        // Collect expired/deleted members and prune in batch to avoid N+1 RTT
+        expiredIds.push(sessionIds[i]);
         continue;
       }
       const session = JSON.parse(raw) as SessionData;
@@ -287,6 +405,10 @@ export class RedisStorage implements IStorage {
         }
       }
       results.push(session);
+    }
+
+    if (expiredIds.length > 0) {
+      await this.removeManyFromIndex(userId, expiredIds).catch(() => {});
     }
 
     const sortBy = options?.sortBy ?? "updatedAt";

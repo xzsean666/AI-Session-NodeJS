@@ -196,7 +196,7 @@ export class PaymentProcessor {
           callOrder.push(`end:${userMsg}`);
           return { role: "assistant", content: `Echo: ${userMsg}` };
         },
-        chatStream: async function* () {},
+        chatStream: async () => (async function* () {})(),
       };
 
       const ai = new AIClient({
@@ -244,7 +244,7 @@ export class PaymentProcessor {
           capturedSystemPrompt = req.system || "";
           return { role: "assistant", content: "Assistant answer" };
         },
-        chatStream: async function* () {},
+        chatStream: async () => (async function* () {})(),
       };
 
       const ai = new AIClient({

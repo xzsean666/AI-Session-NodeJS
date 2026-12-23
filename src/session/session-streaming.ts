@@ -1,0 +1,641 @@
+import type { IStorage } from "../storage/storage.js";
+import type { IProvider } from "../provider/provider.js";
+import type { MemoryManager } from "../memory/memory-manager.js";
+import { MemoryStreamFilter } from "../memory/memory-stream-filter.js";
+import type { ResolvedSessionTags, SessionMemoryOptions } from "../types/memory.js";
+import type { Message, MessageInput, ToolCall } from "../types/message.js";
+import type {
+  ChatMessage,
+  EndpointTarget,
+  ProviderChunkResponse,
+  ReasoningSetting,
+  TargetInfo,
+} from "../types/provider.js";
+import type { SessionChatOptions, SessionData, ToolSpec } from "../types/session.js";
+import type { AIClientHooks, Logger } from "../types/telemetry.js";
+import { safeInvokeHook } from "../types/telemetry.js";
+import { ConflictError } from "../types/errors.js";
+import { executeToolCall, prepareTools } from "./session-helpers.js";
+import { getCommittedSessionVersion } from "./session-locks.js";
+import { getEffectiveBoundaryTags, getEffectiveExtractMode } from "./session-memory.js";
+import { normalizeMessageInput } from "./session-turn.js";
+import type { SessionStateSnapshot } from "./session-json.js";
+
+export interface OpenChatStreamDeps {
+  userId: string;
+  sessionId: string;
+  storage: IStorage;
+  provider: IProvider;
+  hooks?: AIClientHooks;
+  logger?: Logger;
+  explicitPinnedTarget?: number | string | EndpointTarget;
+  pinSessionOption?: boolean;
+  defaultReasoning?: ReasoningSetting;
+  defaultTools?: ToolSpec[];
+  defaultMaxToolRounds?: number;
+  defaultPersistToolsOnError?: boolean;
+  memoryManager?: MemoryManager;
+  sessionMemoryOptions?: SessionMemoryOptions;
+  resolvedMemoryTags?: ResolvedSessionTags;
+  acquireLock: <T>(fn: () => Promise<T>) => Promise<T>;
+  generateId: () => string;
+  ensureLoaded: () => Promise<SessionData>;
+  getLoadedData: () => SessionData | undefined;
+  getLoadedVersion: () => number | undefined;
+  snapshotState: (data: SessionData) => SessionStateSnapshot;
+  restoreState: (data: SessionData, snap: SessionStateSnapshot) => void;
+  persistSession: (data: SessionData) => Promise<void>;
+  buildTurnRequest: (
+    sessionData: SessionData,
+    userMessage: Message,
+    options?: SessionChatOptions
+  ) => Promise<{
+    requestMessages: ChatMessage[];
+    systemPrompt?: string;
+    compacted: boolean;
+    customOptions?: Record<string, unknown>;
+  }>;
+  runPostTurnMemoryExtraction: (params: {
+    userMessage: Message;
+    assistantRawText?: string;
+    extractedJsonText?: string | null;
+    truncated?: boolean;
+  }) => Promise<void>;
+}
+
+/**
+ * Opens a streaming chat turn with inline memory filtering, lock-protected persistence,
+ * `partialAssistant` recovery on error/abort/cancel, and lifecycle telemetry hooks.
+ */
+export async function openChatStream(
+  deps: OpenChatStreamDeps,
+  input: MessageInput,
+  options?: SessionChatOptions
+): Promise<{
+  rawStream: AsyncIterable<ProviderChunkResponse>;
+  cancelStream: () => void;
+}> {
+  return deps.acquireLock(async () => {
+    const requestId = deps.generateId();
+    const startedAt = Date.now();
+    const sessionData = await deps.ensureLoaded();
+    const baseSessionRef = sessionData;
+    const baseVersion = deps.getLoadedVersion() ?? 0;
+    const snapshot = deps.snapshotState(sessionData);
+
+    const streamAbort = new AbortController();
+    let consumerCancelled = false;
+    const onParentAbort = () => {
+      streamAbort.abort(options?.signal?.reason);
+    };
+    if (options?.signal) {
+      if (options.signal.aborted) {
+        streamAbort.abort(options.signal.reason);
+      } else {
+        options.signal.addEventListener("abort", onParentAbort, { once: true });
+      }
+    }
+    const cleanupAbortListener = () => {
+      options?.signal?.removeEventListener("abort", onParentAbort);
+    };
+
+    const linkedOptions: SessionChatOptions = {
+      ...options,
+      signal: streamAbort.signal,
+    };
+
+    let requestStarted = false;
+    let userMessage!: Message;
+    let compacted = false;
+    let stream: AsyncIterable<ProviderChunkResponse>;
+
+    const effectiveTools = options?.tools ?? deps.defaultTools;
+    const { toolDefs, toolMap } = prepareTools(effectiveTools);
+    const effectiveReasoning = options?.reasoning ?? deps.defaultReasoning;
+    const maxToolRounds = options?.maxToolRounds ?? deps.defaultMaxToolRounds ?? 5;
+    const hasExecutableTool = Array.from(toolMap.values()).some(
+      (t) => typeof t.execute === "function"
+    );
+    const autoExecuteTools = Boolean(options?.autoExecuteTools) && hasExecutableTool && maxToolRounds > 0;
+    const baseSystemPrompt = (() => {
+      // Captured once per turn inside try block below
+      return undefined as string | undefined;
+    })();
+    let turnSystemPrompt = baseSystemPrompt;
+    let turnCustomOptions: Record<string, unknown> | undefined;
+    let loopMessages: ChatMessage[] = [];
+
+    try {
+      userMessage = normalizeMessageInput(input, deps.generateId());
+      sessionData.messages.push(userMessage);
+      sessionData.updatedAt = Date.now();
+
+      const turn = await deps.buildTurnRequest(sessionData, userMessage, linkedOptions);
+      compacted = turn.compacted;
+      turnSystemPrompt = turn.systemPrompt;
+      turnCustomOptions = turn.customOptions;
+      loopMessages = [...turn.requestMessages];
+
+      requestStarted = true;
+      safeInvokeHook(deps.hooks?.onRequestStart, {
+        requestId,
+        userId: deps.userId,
+        sessionId: deps.sessionId,
+        protocol: deps.provider.protocol,
+        streaming: true,
+        messageCount: loopMessages.length,
+      });
+
+      stream = await deps.provider.chatStream({
+        messages: loopMessages,
+        system: turnSystemPrompt,
+        temperature: options?.temperature,
+        maxTokens: options?.maxTokens,
+        signal: streamAbort.signal,
+        tools: toolDefs,
+        toolChoice: options?.toolChoice,
+        customOptions: turnCustomOptions,
+        sessionId: deps.sessionId,
+        userId: deps.userId,
+        pinnedTarget: deps.explicitPinnedTarget,
+        pinSession: deps.pinSessionOption,
+        reasoning: effectiveReasoning,
+      });
+    } catch (err) {
+      cleanupAbortListener();
+      deps.restoreState(sessionData, snapshot);
+      if (requestStarted) {
+        safeInvokeHook(deps.hooks?.onRequestError, {
+          requestId,
+          userId: deps.userId,
+          sessionId: deps.sessionId,
+          protocol: deps.provider.protocol,
+          streaming: true,
+          durationMs: Date.now() - startedAt,
+          error: err,
+        });
+      }
+      throw err;
+    }
+
+    const useInlineFilter =
+      Boolean(deps.memoryManager && deps.resolvedMemoryTags) &&
+      getEffectiveExtractMode(deps.memoryManager, deps.sessionMemoryOptions) === "inline";
+    const memoryFilter = useInlineFilter
+      ? new MemoryStreamFilter(
+          getEffectiveBoundaryTags(deps.memoryManager, deps.sessionMemoryOptions)
+        )
+      : null;
+
+    const isSessionStillCurrent = (): boolean => {
+      if (deps.getLoadedData() !== baseSessionRef) {
+        return false;
+      }
+      const committedVersion = getCommittedSessionVersion(
+        deps.storage,
+        deps.userId,
+        deps.sessionId
+      );
+      if (committedVersion !== undefined && committedVersion !== baseVersion) {
+        return false;
+      }
+      return true;
+    };
+
+    const rawStream = (async function* () {
+      let fullContent = "";
+      let toolRounds = 0;
+      let totalToolCalls = 0;
+      let finalUsage: ProviderChunkResponse["usage"];
+      let finalToolCalls: ToolCall[] | undefined;
+      let finalStopReason: string | undefined;
+      let finalTarget: TargetInfo | undefined;
+      let lastRaw: unknown;
+      let wasCached = false;
+      let completed = false;
+      let failed = false;
+      let persistAttempted = false;
+      let persisted = false;
+      let cancelEmitted = false;
+      let currentStream = stream;
+
+      try {
+        while (true) {
+          let roundContent = "";
+          let roundToolCalls: ToolCall[] | undefined;
+          let roundStopReason: string | undefined;
+          let roundDoneChunk: ProviderChunkResponse | undefined;
+
+          for await (const chunk of currentStream) {
+            if (chunk.usage) {
+              finalUsage = chunk.usage;
+            }
+            if (chunk.toolCalls && chunk.toolCalls.length > 0) {
+              roundToolCalls = chunk.toolCalls;
+              finalToolCalls = chunk.toolCalls;
+            }
+            if (chunk.stopReason) {
+              roundStopReason = chunk.stopReason;
+              finalStopReason = chunk.stopReason;
+            }
+            if (chunk.target) {
+              finalTarget = chunk.target;
+            }
+            if (chunk.raw !== undefined) {
+              lastRaw = chunk.raw;
+            }
+            if (chunk.cached) {
+              wasCached = true;
+            }
+
+            if (autoExecuteTools && chunk.done) {
+              // Defer final `done: true` until we know whether another tool round follows
+              roundDoneChunk = chunk;
+              continue;
+            }
+
+            if (memoryFilter) {
+              const safeDelta = chunk.delta ? memoryFilter.push(chunk.delta) : "";
+              if (safeDelta) {
+                roundContent += safeDelta;
+                fullContent += safeDelta;
+              }
+              if (
+                safeDelta ||
+                chunk.reasoning ||
+                chunk.done ||
+                chunk.usage ||
+                chunk.toolCalls?.length
+              ) {
+                yield {
+                  ...chunk,
+                  delta: safeDelta,
+                };
+              }
+            } else {
+              if (chunk.delta) {
+                roundContent += chunk.delta;
+                fullContent += chunk.delta;
+              }
+              yield chunk;
+            }
+          }
+
+          const canExecuteNextRound =
+            autoExecuteTools &&
+            Boolean(roundToolCalls && roundToolCalls.length > 0) &&
+            toolRounds < maxToolRounds &&
+            roundToolCalls!.some((tc) => typeof toolMap.get(tc.name)?.execute === "function");
+
+          if (!canExecuteNextRound) {
+            if (autoExecuteTools && roundDoneChunk) {
+              yield {
+                ...roundDoneChunk,
+                usage: finalUsage ?? roundDoneChunk.usage,
+                toolCalls: finalToolCalls ?? roundDoneChunk.toolCalls,
+                stopReason: roundStopReason ?? finalStopReason ?? roundDoneChunk.stopReason,
+                target: finalTarget ?? roundDoneChunk.target,
+              };
+            }
+            break;
+          }
+
+          // Record assistant tool-call message and execute each tool call sequentially
+          const assistantCallMsg: Message = {
+            id: deps.generateId(),
+            role: "assistant",
+            content: roundContent,
+            toolCalls: roundToolCalls,
+            createdAt: Date.now(),
+          };
+          sessionData.messages.push(assistantCallMsg);
+          loopMessages.push({
+            role: "assistant",
+            content: roundContent,
+            toolCalls: roundToolCalls,
+          });
+
+          toolRounds++;
+          fullContent = "";
+          finalToolCalls = undefined;
+
+          for (const call of roundToolCalls!) {
+            totalToolCalls++;
+            yield {
+              delta: "",
+              role: "assistant" as const,
+              done: false,
+              target: finalTarget,
+              toolEvent: {
+                type: "call" as const,
+                round: toolRounds,
+                call,
+              },
+            };
+
+            const toolStart = Date.now();
+            const serialized = await executeToolCall({
+              call,
+              toolMap,
+              round: toolRounds,
+              userId: deps.userId,
+              sessionId: deps.sessionId,
+              signal: streamAbort.signal,
+              hooks: deps.hooks,
+              logger: deps.logger,
+            });
+            const durationMs = Date.now() - toolStart;
+            let toolError: string | undefined;
+            try {
+              const maybeErr = JSON.parse(serialized);
+              if (maybeErr && typeof maybeErr === "object" && typeof maybeErr.error === "string") {
+                toolError = maybeErr.error;
+              }
+            } catch {
+              // non-JSON result
+            }
+
+            yield {
+              delta: "",
+              role: "assistant" as const,
+              done: false,
+              target: finalTarget,
+              toolEvent: {
+                type: "result" as const,
+                round: toolRounds,
+                call,
+                result: toolError ? undefined : serialized,
+                error: toolError,
+                durationMs,
+              },
+            };
+
+            const toolMsg: Message = {
+              id: deps.generateId(),
+              role: "tool",
+              toolCallId: call.id,
+              name: call.name,
+              content: serialized,
+              createdAt: Date.now(),
+            };
+            sessionData.messages.push(toolMsg);
+            loopMessages.push({
+              role: "tool",
+              toolCallId: call.id,
+              name: call.name,
+              content: serialized,
+            });
+          }
+
+          sessionData.updatedAt = Date.now();
+          currentStream = await deps.provider.chatStream({
+            messages: loopMessages,
+            system: turnSystemPrompt,
+            temperature: options?.temperature,
+            maxTokens: options?.maxTokens,
+            signal: streamAbort.signal,
+            tools: toolDefs,
+            toolChoice: options?.toolChoice,
+            customOptions: turnCustomOptions,
+            sessionId: deps.sessionId,
+            userId: deps.userId,
+            pinnedTarget: deps.explicitPinnedTarget,
+            pinSession: deps.pinSessionOption,
+            reasoning: effectiveReasoning,
+          });
+        }
+
+        let capturedJson: string | null = null;
+        let truncated = false;
+        let flushedChunk: ProviderChunkResponse | undefined;
+
+        if (memoryFilter) {
+          const { flushed, result } = memoryFilter.finish();
+          if (flushed) {
+            flushedChunk = {
+              delta: flushed,
+              role: "assistant" as const,
+              done: false,
+              target: finalTarget,
+              raw: lastRaw,
+            };
+          }
+          fullContent = result.cleanText;
+          capturedJson = result.capturedJson;
+          truncated = result.truncated;
+        }
+
+        // Persist BEFORE yielding any final `flushed` chunk so a consumer breaking
+        // right after the last delta never misclassifies the turn as cancelled.
+        await deps.acquireLock(async () => {
+          if (!isSessionStillCurrent()) {
+            deps.logger?.warn?.(
+              "Skipping stream persistence because session was concurrently modified or deleted",
+              { sessionId: deps.sessionId, userId: deps.userId }
+            );
+            return;
+          }
+          const hitMaxToolRounds = Boolean(
+            autoExecuteTools &&
+            finalToolCalls &&
+            finalToolCalls.length > 0 &&
+            toolRounds >= maxToolRounds &&
+            maxToolRounds > 0 &&
+            finalToolCalls.some((tc) => typeof toolMap.get(tc.name)?.execute === "function")
+          );
+
+          const assistantMessage: Message = {
+            id: deps.generateId(),
+            role: "assistant",
+            content: fullContent,
+            toolCalls: hitMaxToolRounds ? undefined : finalToolCalls,
+            createdAt: Date.now(),
+          };
+
+          sessionData.messages.push(assistantMessage);
+          sessionData.updatedAt = Date.now();
+
+          if (finalTarget) {
+            sessionData.pinnedTarget = {
+              index: finalTarget.index,
+              baseUrl: finalTarget.baseUrl,
+              protocol: finalTarget.protocol,
+              model: finalTarget.model,
+            };
+          }
+
+          persistAttempted = true;
+          await deps.persistSession(sessionData);
+          persisted = true;
+        });
+
+        completed = true;
+
+        safeInvokeHook(deps.hooks?.onRequestEnd, {
+          requestId,
+          userId: deps.userId,
+          sessionId: deps.sessionId,
+          protocol: deps.provider.protocol,
+          streaming: true,
+          durationMs: Date.now() - startedAt,
+          usage: finalUsage,
+          cached: wasCached || Boolean((lastRaw as Record<string, unknown> | undefined)?.cached),
+          compacted,
+          target: finalTarget,
+          toolCallCount: totalToolCalls,
+        });
+
+        if (deps.memoryManager && deps.resolvedMemoryTags && !truncated) {
+          await deps.runPostTurnMemoryExtraction({
+            userMessage,
+            assistantRawText: fullContent,
+            extractedJsonText: capturedJson,
+            truncated: false,
+          });
+        } else if (deps.memoryManager && deps.resolvedMemoryTags && truncated) {
+          await deps.runPostTurnMemoryExtraction({
+            userMessage,
+            assistantRawText: fullContent,
+            extractedJsonText: null,
+            truncated: true,
+          });
+        }
+
+        if (flushedChunk) {
+          yield flushedChunk;
+        }
+      } catch (err) {
+        if (memoryFilter) {
+          // Swallow any unclosed memory JSON on abort/error
+          const { result } = memoryFilter.finish();
+          fullContent = result.cleanText;
+        }
+        const isAbort =
+          (err instanceof Error && err.name === "AbortError") || streamAbort.signal.aborted;
+
+        if (consumerCancelled && !persistAttempted && !persisted) {
+          // Consumer actively cancelled via ReadableStream.cancel() or HTTP disconnect;
+          // let finally handle cancellation semantics via onRequestCancel.
+          return;
+        }
+
+        failed = true;
+
+        await deps.acquireLock(async () => {
+          if (err instanceof ConflictError) {
+            // persistSession() already discarded stale cache
+            return;
+          }
+          if (persistAttempted && !persisted) {
+            // persistSession() threw a transient StorageError; restore snapshot instead of
+            // appending a duplicate partialAssistant message.
+            if (isSessionStillCurrent()) {
+              deps.restoreState(sessionData, snapshot);
+            }
+            return;
+          }
+          if (persisted || !isSessionStillCurrent()) {
+            return;
+          }
+          const shouldPersistTools =
+            toolRounds > 0 && (options?.persistToolsOnError ?? deps.defaultPersistToolsOnError ?? true);
+          if (shouldPersistTools) {
+            sessionData.updatedAt = Date.now();
+            await deps.persistSession(sessionData).catch((persistErr) => {
+              if (!(persistErr instanceof ConflictError)) {
+                deps.restoreState(sessionData, snapshot);
+              }
+            });
+          } else if (fullContent.length === 0 && !isAbort) {
+            deps.restoreState(sessionData, snapshot);
+          } else {
+            // Keep user message and record partial assistant turn
+            const partialAssistant: Message = {
+              id: deps.generateId(),
+              role: "assistant",
+              content: fullContent,
+              createdAt: Date.now(),
+              metadata: { interrupted: true, aborted: Boolean(isAbort) },
+            };
+            sessionData.messages.push(partialAssistant);
+            sessionData.updatedAt = Date.now();
+            await deps.persistSession(sessionData).catch((persistErr) => {
+              if (!(persistErr instanceof ConflictError)) {
+                deps.restoreState(sessionData, snapshot);
+              }
+            });
+          }
+        });
+
+        safeInvokeHook(deps.hooks?.onRequestError, {
+          requestId,
+          userId: deps.userId,
+          sessionId: deps.sessionId,
+          protocol: deps.provider.protocol,
+          streaming: true,
+          durationMs: Date.now() - startedAt,
+          error: err,
+        });
+        throw err;
+      } finally {
+        cleanupAbortListener();
+        // Handle early consumer cancellation (`break` / `return` out of `for await` or stream cancel)
+        if (!completed && !failed) {
+          if (memoryFilter) {
+            const { result } = memoryFilter.finish();
+            fullContent = result.cleanText;
+          }
+          const isAbort = Boolean(options?.signal?.aborted);
+          await deps.acquireLock(async () => {
+            if (persistAttempted || persisted || !isSessionStillCurrent()) {
+              return;
+            }
+            const userIdx = sessionData.messages.findIndex((m) => m.id === userMessage.id);
+            if (userIdx === -1) {
+              return;
+            }
+            if (fullContent.length === 0 && !isAbort) {
+              deps.restoreState(sessionData, snapshot);
+            } else {
+              const partialAssistant: Message = {
+                id: deps.generateId(),
+                role: "assistant",
+                content: fullContent,
+                createdAt: Date.now(),
+                metadata: { interrupted: true, cancelled: true, aborted: isAbort },
+              };
+              sessionData.messages.push(partialAssistant);
+              sessionData.updatedAt = Date.now();
+              await deps.persistSession(sessionData).catch((persistErr) => {
+                if (!(persistErr instanceof ConflictError)) {
+                  deps.restoreState(sessionData, snapshot);
+                }
+              });
+            }
+          });
+
+          if (!cancelEmitted) {
+            cancelEmitted = true;
+            safeInvokeHook(deps.hooks?.onRequestCancel, {
+              requestId,
+              userId: deps.userId,
+              sessionId: deps.sessionId,
+              protocol: deps.provider.protocol,
+              streaming: true,
+              durationMs: Date.now() - startedAt,
+              error: options?.signal?.reason ?? new Error("Stream cancelled by consumer"),
+            });
+          }
+        }
+      }
+    })();
+
+    return {
+      rawStream,
+      cancelStream: () => {
+        consumerCancelled = true;
+        streamAbort.abort(new Error("Stream cancelled by consumer"));
+      },
+    };
+  });
+}

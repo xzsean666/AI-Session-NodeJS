@@ -103,16 +103,26 @@ export function createOTelHooks(options: CreateOTelHooksOptions): AIClientHooks 
     unit: "ms",
   });
 
-  // Track active spans per (userId, sessionId, streaming) with FIFO queue for concurrent safety
+  // Track active spans by exact requestId when available, falling back to a
+  // per-(userId, sessionId, streaming) FIFO queue for backwards compatibility.
+  const activeSpansById = new Map<string, OTelSpanLike>();
   const activeSpans = new Map<string, OTelSpanLike[]>();
   const spanKey = (userId: string | undefined, sessionId: string | undefined, streaming: boolean) =>
     `${userId ?? ""}\0${sessionId ?? ""}\0${streaming ? "1" : "0"}`;
 
   const popSpan = (
+    requestId: string | undefined,
     userId: string | undefined,
     sessionId: string | undefined,
     streaming: boolean
   ): OTelSpanLike | undefined => {
+    if (requestId !== undefined) {
+      const exact = activeSpansById.get(requestId);
+      if (exact) {
+        activeSpansById.delete(requestId);
+        return exact;
+      }
+    }
     const key = spanKey(userId, sessionId, streaming);
     const list = activeSpans.get(key);
     if (!list || list.length === 0) return undefined;
@@ -133,14 +143,19 @@ export function createOTelHooks(options: CreateOTelHooksOptions): AIClientHooks 
         if (e.model) attrs["gen_ai.request.model"] = e.model;
         if (e.userId) attrs[`${prefix}.user_id`] = e.userId;
         if (e.sessionId) attrs[`${prefix}.session_id`] = e.sessionId;
+        if (e.requestId) attrs[`${prefix}.request_id`] = e.requestId;
 
         const span = tracer.startSpan(e.streaming ? `${prefix}.chat_stream` : `${prefix}.chat`, {
           attributes: attrs,
         });
-        const key = spanKey(e.userId, e.sessionId, e.streaming);
-        const list = activeSpans.get(key) ?? [];
-        list.push(span);
-        activeSpans.set(key, list);
+        if (e.requestId !== undefined) {
+          activeSpansById.set(e.requestId, span);
+        } else {
+          const key = spanKey(e.userId, e.sessionId, e.streaming);
+          const list = activeSpans.get(key) ?? [];
+          list.push(span);
+          activeSpans.set(key, list);
+        }
       }),
 
     onRequestEnd: (e) =>
@@ -163,7 +178,7 @@ export function createOTelHooks(options: CreateOTelHooksOptions): AIClientHooks 
           tokensCounter?.add(e.usage.completionTokens, { ...attrs, token_type: "output" });
         }
 
-        const span = popSpan(e.userId, e.sessionId, e.streaming);
+        const span = popSpan(e.requestId, e.userId, e.sessionId, e.streaming);
         if (span) {
           if (e.usage?.promptTokens !== undefined) {
             span.setAttribute("gen_ai.usage.input_tokens", e.usage.promptTokens);
@@ -194,13 +209,22 @@ export function createOTelHooks(options: CreateOTelHooksOptions): AIClientHooks 
         errorsCounter?.add(1, attrs);
         durationHistogram?.record(e.durationMs, attrs);
 
-        const span = popSpan(e.userId, e.sessionId, e.streaming);
+        const span = popSpan(e.requestId, e.userId, e.sessionId, e.streaming);
         if (span) {
           span.recordException?.(e.error);
           span.setStatus?.({
             code: OTEL_STATUS_ERROR,
             message: e.error instanceof Error ? e.error.message : String(e.error),
           });
+          span.end();
+        }
+      }),
+
+    onRequestCancel: (e) =>
+      safeCall(() => {
+        const span = popSpan(e.requestId, e.userId, e.sessionId, e.streaming);
+        if (span) {
+          span.setAttribute(`${prefix}.canceled`, true);
           span.end();
         }
       }),
@@ -231,11 +255,9 @@ export function createOTelHooks(options: CreateOTelHooksOptions): AIClientHooks 
         });
       }),
 
-    onCompact: (e) =>
+    onCompact: () =>
       safeCall(() => {
-        compactionsCounter?.add(1, {
-          ...(e.userId ? { [`${prefix}.user_id`]: e.userId } : {}),
-        });
+        compactionsCounter?.add(1);
       }),
 
     onToolCall: (e) =>

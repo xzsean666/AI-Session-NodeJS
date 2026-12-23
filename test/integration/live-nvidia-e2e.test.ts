@@ -397,6 +397,7 @@ describe.skipIf(!RUN_LIVE || !apiKey)("Live NVIDIA NIM E2E Suite (reasoning: fal
 
   it("9. AsyncMemoryExtractor live secondary-call extraction with reasoning disabled", async () => {
     const extractorProvider = new OpenAICompatibleProvider({
+      protocol: "openai",
       baseUrl,
       apiKey,
       model,

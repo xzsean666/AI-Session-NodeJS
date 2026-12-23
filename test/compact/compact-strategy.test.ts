@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   summarizeConversation,
   CompactError,
+  extractTextFromContent,
   type IProvider,
   type Message,
 } from "../../src/index.js";
@@ -22,13 +23,13 @@ describe("Compact Strategy (TASK-009)", () => {
       protocol: "mock",
       chat: async (req) => {
         capturedSystem = req.system || "";
-        capturedPrompt = req.messages[0].content;
+        capturedPrompt = extractTextFromContent(req.messages[0].content);
         return {
           role: "assistant",
           content: "User Alice likes pizza and lives in Tokyo.",
         };
       },
-      chatStream: async function* () {},
+      chatStream: async () => (async function* () {})(),
     };
 
     const summary = await summarizeConversation(sampleMessages, undefined, mockProvider);
@@ -44,13 +45,13 @@ describe("Compact Strategy (TASK-009)", () => {
     const mockProvider: IProvider = {
       protocol: "mock",
       chat: async (req) => {
-        capturedPrompt = req.messages[0].content;
+        capturedPrompt = extractTextFromContent(req.messages[0].content);
         return {
           role: "assistant",
           content: "Updated combined summary.",
         };
       },
-      chatStream: async function* () {},
+      chatStream: async () => (async function* () {})(),
     };
 
     const summary = await summarizeConversation(
@@ -70,7 +71,7 @@ describe("Compact Strategy (TASK-009)", () => {
       chat: async () => {
         throw new Error("Provider rate limit error");
       },
-      chatStream: async function* () {},
+      chatStream: async () => (async function* () {})(),
     };
 
     await expect(

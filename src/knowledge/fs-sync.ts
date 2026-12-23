@@ -21,7 +21,7 @@ export interface KnowledgeFsWatcherHandle {
 
 export interface KnowledgeFsAdapter {
   scanPath(targetPath: string, options?: KnowledgeFsScanOptions): ScannedKnowledgeFile[];
-  readFile(absPath: string): { content: string; hash: string };
+  readFile(absPath: string, maxFileBytes?: number): { content: string; hash: string };
   resolvePath(targetPath: string): string;
   extname(filePath: string): string;
   watch(
@@ -30,6 +30,8 @@ export interface KnowledgeFsAdapter {
     onChange: () => void
   ): KnowledgeFsWatcherHandle | null;
 }
+
+const DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024; // 5 MiB
 
 const DEFAULT_EXTENSIONS = [
   ".md",
@@ -58,12 +60,28 @@ const DEFAULT_IGNORE = [
 
 function shouldIgnore(relativePath: string, patterns: string[]): boolean {
   const normalized = relativePath.replace(/\\/g, "/");
-  for (const pattern of patterns) {
-    if (normalized.includes(pattern)) {
+  const segments = normalized.split("/").filter(Boolean);
+  for (const rawPattern of patterns) {
+    const pattern = rawPattern.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (!pattern) continue;
+    if (pattern.includes("/")) {
+      if (
+        normalized === pattern ||
+        normalized.startsWith(`${pattern}/`) ||
+        normalized.includes(`/${pattern}/`) ||
+        normalized.endsWith(`/${pattern}`)
+      ) {
+        return true;
+      }
+    } else if (segments.includes(pattern)) {
       return true;
     }
   }
   return false;
+}
+
+function isWithinRoot(targetRealPath: string, rootRealPath: string): boolean {
+  return targetRealPath === rootRealPath || targetRealPath.startsWith(rootRealPath + path.sep);
 }
 
 /**
@@ -95,9 +113,13 @@ export const nodeKnowledgeFsAdapter: KnowledgeFsAdapter = {
 
     const stat = fs.statSync(resolved);
     if (stat.isFile()) {
+      const base = path.basename(resolved);
+      if (shouldIgnore(base, ignorePatterns)) {
+        return files;
+      }
       files.push({
         absPath: resolved,
-        relPath: path.basename(resolved),
+        relPath: base,
         mtime: Math.floor(stat.mtimeMs),
         size: stat.size,
       });
@@ -105,6 +127,13 @@ export const nodeKnowledgeFsAdapter: KnowledgeFsAdapter = {
     }
 
     if (!stat.isDirectory()) {
+      return files;
+    }
+
+    let rootReal: string;
+    try {
+      rootReal = fs.realpathSync(resolved);
+    } catch {
       return files;
     }
 
@@ -117,6 +146,8 @@ export const nodeKnowledgeFsAdapter: KnowledgeFsAdapter = {
       } catch {
         return;
       }
+      // Prevent symlink escape outside the configured root directory
+      if (!isWithinRoot(realDir, rootReal)) return;
       if (visitedDirs.has(realDir)) return;
       visitedDirs.add(realDir);
 
@@ -137,7 +168,9 @@ export const nodeKnowledgeFsAdapter: KnowledgeFsAdapter = {
           scanDir(fullPath, depth + 1);
         } else if (entry.isFile() && exts.has(path.extname(entry.name).toLowerCase())) {
           try {
-            const fstat = fs.statSync(fullPath);
+            const realFile = fs.realpathSync(fullPath);
+            if (!isWithinRoot(realFile, rootReal)) continue;
+            const fstat = fs.statSync(realFile);
             files.push({
               absPath: fullPath,
               relPath,
@@ -155,7 +188,13 @@ export const nodeKnowledgeFsAdapter: KnowledgeFsAdapter = {
     return files;
   },
 
-  readFile(absPath: string): { content: string; hash: string } {
+  readFile(absPath: string, maxFileBytes: number = DEFAULT_MAX_FILE_BYTES): { content: string; hash: string } {
+    const stat = fs.statSync(absPath);
+    if (stat.size > maxFileBytes) {
+      throw new InvalidRequestError(
+        `Knowledge file "${absPath}" (${stat.size} bytes) exceeds maxFileBytes limit (${maxFileBytes} bytes)`
+      );
+    }
     const content = fs.readFileSync(absPath, "utf-8");
     const hash = crypto.createHash("sha256").update(content).digest("hex").slice(0, 16);
     return { content, hash };

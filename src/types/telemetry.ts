@@ -16,6 +16,7 @@ export interface Logger {
 export const noopLogger: Logger = {};
 
 export interface RequestStartEvent {
+  requestId?: string;
   userId?: string;
   sessionId?: string;
   protocol: string;
@@ -25,6 +26,7 @@ export interface RequestStartEvent {
 }
 
 export interface RequestEndEvent {
+  requestId?: string;
   userId?: string;
   sessionId?: string;
   protocol: string;
@@ -39,6 +41,7 @@ export interface RequestEndEvent {
 }
 
 export interface RequestErrorEvent {
+  requestId?: string;
   userId?: string;
   sessionId?: string;
   protocol: string;
@@ -112,6 +115,7 @@ export interface AIClientHooks {
   onRequestStart?: (event: RequestStartEvent) => void;
   onRequestEnd?: (event: RequestEndEvent) => void;
   onRequestError?: (event: RequestErrorEvent) => void;
+  onRequestCancel?: (event: RequestErrorEvent) => void;
   onRetry?: (event: RetryEvent) => void;
   onFailover?: (event: FailoverEvent) => void;
   onCacheHit?: (event: CacheHitEvent) => void;

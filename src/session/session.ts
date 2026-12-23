@@ -1,77 +1,60 @@
 import type { IStorage } from "../storage/storage.js";
 import type { IProvider } from "../provider/provider.js";
-import {
-  type Message,
-  type MessageInput,
-  toChatMessage,
-} from "../types/message.js";
-import {
-  executeToolCall,
-  formatSessionAsMarkdown,
-  prepareTools,
-  rollbackLastTurn,
-} from "./session-helpers.js";
+import type { Message, MessageInput } from "../types/message.js";
 import type {
-  SessionData,
-  SessionChatOptions,
-  SessionChatResult,
-  SessionJsonOptions,
-  SessionJsonResult,
-  PinnedTargetInfo,
-  ToolSpec,
+  PinnedTargetInfo, SessionChatOptions, SessionChatResult,
+  SessionData, SessionJsonOptions, SessionJsonResult, ToolSpec,
 } from "../types/session.js";
-import type {
-  ProviderChunkResponse,
-  ChatMessage,
-  EndpointTarget,
-  ReasoningSetting,
-  TargetInfo,
-} from "../types/provider.js";
-import type { AIClientHooks, Logger } from "../types/telemetry.js";
-import { safeInvokeHook } from "../types/telemetry.js";
+import type { ChatMessage, EndpointTarget, ProviderChunkResponse, ReasoningSetting } from "../types/provider.js";
+import { safeInvokeHook, type AIClientHooks, type Logger } from "../types/telemetry.js";
 import { LoadBalancedProvider } from "../provider/load-balanced-provider.js";
 import { ConflictError, InvalidRequestError } from "../types/errors.js";
-import { parseTolerantMemoryJson } from "../memory/memory-extractor.js";
-import { SessionStream } from "./session-stream.js";
 import type { SessionKnowledgeOptions } from "../types/knowledge.js";
 import type { KnowledgeService } from "../knowledge/knowledge-service.js";
-import type { ToolCall } from "../types/message.js";
 import {
-  DEFAULT_MEMORY_DEFAULTS,
-  type MemoryKind,
-  type MemoryRecord,
-  type MemoryRetrievalOptions,
-  type ResolvedSessionTags,
-  type ScoredMemory,
-  type SessionMemoryOptions,
+  DEFAULT_MEMORY_DEFAULTS, type MemoryKind, type MemoryRecord,
+  type MemoryRetrievalOptions, type ResolvedSessionTags,
+  type ScoredMemory, type SessionMemoryOptions,
 } from "../types/memory.js";
 import type { MemoryManager } from "../memory/memory-manager.js";
-import { MemoryStreamFilter, stripMemoryBlock } from "../memory/memory-stream-filter.js";
+import { stripMemoryBlock } from "../memory/memory-stream-filter.js";
 import { resolveSessionTags } from "../memory/tag-utils.js";
+import { executeToolCall, prepareTools, rollbackLastTurn } from "./session-helpers.js";
+import { SessionStream } from "./session-stream.js";
 import {
-  acquireSessionLock,
-  clearCommittedSessionVersion,
-  getCommittedSessionVersion,
-  setCommittedSessionVersion,
+  acquireSessionLock, clearCommittedSessionVersion,
+  getCommittedSessionVersion, setCommittedSessionVersion,
 } from "./session-locks.js";
 import {
-  buildMemorySnapshot,
-  getEffectiveBoundaryTags,
-  getEffectiveExtractMode,
-  getEffectiveMemoryHooks,
-  runPostTurnMemoryExtraction,
+  buildMemorySnapshot, getEffectiveBoundaryTags, getEffectiveExtractMode,
+  getEffectiveMemoryHooks, runPostTurnMemoryExtraction,
 } from "./session-memory.js";
 import { buildTurnRequest, normalizeMessageInput } from "./session-turn.js";
+import { runChatJson, type SessionStateSnapshot } from "./session-json.js";
+import { openChatStream } from "./session-streaming.js";
+import { exportSessionData } from "./session-export.js";
+
+function createAbortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error) {
+    if (reason.name !== "AbortError") {
+      const err = new Error(reason.message || "The operation was aborted");
+      err.name = "AbortError";
+      return err;
+    }
+    return reason;
+  }
+  const err = new Error(typeof reason === "string" ? reason : "The operation was aborted");
+  err.name = "AbortError";
+  return err;
+}
 
 export interface SessionContextBuilder {
   buildContext(
     session: SessionData,
-    provider: IProvider
-  ): Promise<{
-    system?: string;
-    messages: ChatMessage[];
-    compacted: boolean;
-  }>;
+    provider: IProvider,
+    options?: { signal?: AbortSignal; reservedSystemTokens?: number }
+  ): Promise<{ system?: string; messages: ChatMessage[]; compacted: boolean }>;
 }
 
 /**
@@ -131,12 +114,7 @@ export class Session {
           this.data = undefined;
           this.loadedVersion = undefined;
           if (err.actualVersion !== undefined) {
-            setCommittedSessionVersion(
-              this.storage,
-              this.userId,
-              this.sessionId,
-              err.actualVersion
-            );
+            setCommittedSessionVersion(this.storage, this.userId, this.sessionId, err.actualVersion);
           }
         }
         throw err;
@@ -145,10 +123,29 @@ export class Session {
     }
 
     await this.storage.saveSession(data);
-    if (typeof data.version === "number") {
-      this.loadedVersion = data.version;
-      setCommittedSessionVersion(this.storage, this.userId, this.sessionId, data.version);
-    }
+    const nextVersion = typeof data.version === "number" ? data.version : (this.loadedVersion ?? 0);
+    this.loadedVersion = nextVersion;
+    setCommittedSessionVersion(this.storage, this.userId, this.sessionId, nextVersion);
+  }
+
+  private snapshotState(data: SessionData): SessionStateSnapshot {
+    return {
+      messageCount: data.messages.length,
+      summary: data.summary,
+      compactedMessageCount: data.compactedMessageCount,
+      lastCompactedMessageId: data.lastCompactedMessageId,
+      pinnedTarget: data.pinnedTarget ? { ...data.pinnedTarget } : undefined,
+      updatedAt: data.updatedAt,
+    };
+  }
+
+  private restoreState(data: SessionData, snap: SessionStateSnapshot): void {
+    data.messages.length = snap.messageCount;
+    data.summary = snap.summary;
+    data.compactedMessageCount = snap.compactedMessageCount;
+    data.lastCompactedMessageId = snap.lastCompactedMessageId;
+    data.pinnedTarget = snap.pinnedTarget;
+    data.updatedAt = snap.updatedAt;
   }
 
   constructor(options: {
@@ -172,6 +169,7 @@ export class Session {
     storage: IStorage;
     provider: IProvider;
     contextBuilder?: SessionContextBuilder;
+    initialData?: SessionData;
   }) {
     if (!options.userId || !options.sessionId) {
       throw new InvalidRequestError("Session requires non-empty userId and sessionId");
@@ -191,17 +189,20 @@ export class Session {
     this.storage = options.storage;
     this.provider = options.provider;
     this.contextBuilder = options.contextBuilder;
+    this.knowledgeService = options.knowledgeService;
+    this.sessionKnowledgeOptions = options.knowledge;
+    if (typeof options.system === "string") {
+      this.initialSystem = options.system;
+    }
 
     // Configure persistent memory if enabled on this session
     if (options.memory && options.memoryManager) {
-      let memOpts: SessionMemoryOptions;
-      if (options.memory === true) {
-        memOpts = { enabled: true };
-      } else if (Array.isArray(options.memory)) {
-        memOpts = { enabled: true, tags: options.memory };
-      } else {
-        memOpts = { enabled: options.memory.enabled !== false, ...options.memory };
-      }
+      const memOpts: SessionMemoryOptions =
+        options.memory === true
+          ? { enabled: true }
+          : Array.isArray(options.memory)
+            ? { enabled: true, tags: options.memory }
+            : { enabled: options.memory.enabled !== false, ...options.memory };
 
       if (memOpts.enabled !== false) {
         this.memoryManager = options.memoryManager;
@@ -231,34 +232,30 @@ export class Session {
       const lb = this.getUnderlyingLoadBalancedProvider();
       if (lb) {
         try {
-          lb.pinSession(this.sessionId, this.explicitPinnedTarget);
+          lb.pinSession(this.sessionId, this.explicitPinnedTarget, this.userId);
         } catch {
           // Gracefully ignore if target not found yet
         }
       }
     }
 
-    this.knowledgeService = options.knowledgeService;
-    this.sessionKnowledgeOptions = options.knowledge;
-    if (typeof options.system === "string") {
-      this.initialSystem = options.system;
+    if (options.initialData) {
+      this.data = options.initialData;
+      this.loadedVersion = options.initialData.version ?? 0;
+      const committed = getCommittedSessionVersion(this.storage, this.userId, this.sessionId);
+      if (committed === undefined || this.loadedVersion > committed) {
+        setCommittedSessionVersion(this.storage, this.userId, this.sessionId, this.loadedVersion);
+      }
     }
   }
 
-  /**
-   * Helper to unwrap underlying LoadBalancedProvider across proxy wrappers (like CachedProvider).
-   */
+  /** Helper to unwrap underlying LoadBalancedProvider across proxy wrappers (like CachedProvider). */
   private getUnderlyingLoadBalancedProvider(): LoadBalancedProvider | undefined {
     let cur: any = this.provider;
     while (cur) {
-      if (cur instanceof LoadBalancedProvider) {
-        return cur;
-      }
-      if (typeof cur.getUnderlyingProvider === "function") {
-        cur = cur.getUnderlyingProvider();
-      } else {
-        break;
-      }
+      if (cur instanceof LoadBalancedProvider) return cur;
+      if (typeof cur.getUnderlyingProvider === "function") cur = cur.getUnderlyingProvider();
+      else break;
     }
     return undefined;
   }
@@ -270,19 +267,10 @@ export class Session {
     return `msg_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
   }
 
-  /**
-   * Ensures the session data is loaded from storage or initialized.
-   */
+  /** Ensures the session data is loaded from storage or initialized. */
   private async ensureLoaded(): Promise<SessionData> {
-    const committedVersion = getCommittedSessionVersion(
-      this.storage,
-      this.userId,
-      this.sessionId
-    );
-    if (
-      this.data &&
-      (committedVersion === undefined || (this.loadedVersion ?? 0) === committedVersion)
-    ) {
+    const committedVersion = getCommittedSessionVersion(this.storage, this.userId, this.sessionId);
+    if (this.data && committedVersion !== undefined && (this.loadedVersion ?? 0) === committedVersion) {
       return this.data;
     }
 
@@ -291,122 +279,122 @@ export class Session {
       this.data = existing;
       this.loadedVersion = existing.version ?? 0;
       if (committedVersion === undefined || this.loadedVersion > committedVersion) {
-        setCommittedSessionVersion(
-          this.storage,
-          this.userId,
-          this.sessionId,
-          this.loadedVersion
-        );
+        setCommittedSessionVersion(this.storage, this.userId, this.sessionId, this.loadedVersion);
       }
 
-      if (this.initialSystem && !this.data.systemContext) {
-        this.data.systemContext = this.initialSystem;
-        await this.persistSession(this.data);
-      }
-
+      const needsSystem = Boolean(this.initialSystem && !this.data.systemContext);
       const memSnapshot = buildMemorySnapshot(this.sessionMemoryOptions);
-      if (memSnapshot && !this.data.memoryConfig) {
-        this.data.memoryConfig = memSnapshot;
-        await this.persistSession(this.data);
+      const needsMemory = Boolean(memSnapshot && !this.data.memoryConfig);
+      if (needsSystem || needsMemory) {
+        const prevSystem = this.data.systemContext;
+        const prevMemory = this.data.memoryConfig;
+        const prevUpdatedAt = this.data.updatedAt;
+        if (needsSystem) this.data.systemContext = this.initialSystem;
+        if (needsMemory) this.data.memoryConfig = memSnapshot;
+        this.data.updatedAt = Date.now();
+        try {
+          await this.persistSession(this.data);
+        } catch (err) {
+          this.data.systemContext = prevSystem;
+          this.data.memoryConfig = prevMemory;
+          this.data.updatedAt = prevUpdatedAt;
+          throw err;
+        }
       }
 
       // Re-activate previously pinned target from persistent session data if not explicitly set
       if (this.data.pinnedTarget && this.explicitPinnedTarget === undefined) {
         const lb = this.getUnderlyingLoadBalancedProvider();
-        if (lb) {
-          const matcher =
-            this.data.pinnedTarget.index !== undefined
-              ? this.data.pinnedTarget.index
-              : this.data.pinnedTarget.baseUrl;
-          if (matcher !== undefined) {
-            try {
-              lb.pinSession(this.sessionId, matcher);
-            } catch {
-              // Ignore if previously pinned target is no longer configured
-            }
+        const matcher =
+          this.data.pinnedTarget.index !== undefined
+            ? this.data.pinnedTarget.index
+            : this.data.pinnedTarget.baseUrl;
+        if (lb && matcher !== undefined) {
+          try {
+            lb.pinSession(this.sessionId, matcher, this.userId);
+          } catch {
+            // Ignore if previously pinned target is no longer configured
           }
         }
       }
-
       return this.data;
     }
 
     const now = Date.now();
     this.loadedVersion = 0;
     const newData: SessionData = {
-      userId: this.userId,
-      sessionId: this.sessionId,
-      systemContext: this.initialSystem,
-      messages: [],
-      summary: undefined,
+      userId: this.userId, sessionId: this.sessionId, systemContext: this.initialSystem,
+      messages: [], summary: undefined,
       metadata: this.initialMetadata ? { ...this.initialMetadata } : {},
       memoryConfig: buildMemorySnapshot(this.sessionMemoryOptions),
-      createdAt: now,
-      updatedAt: now,
+      createdAt: now, updatedAt: now,
     };
-
-    await this.persistSession(newData);
+    try {
+      await this.persistSession(newData);
+    } catch (err) {
+      this.loadedVersion = undefined;
+      throw err;
+    }
     this.data = newData;
     return this.data;
   }
 
-  private normalizeMessageInput(input: MessageInput): Message {
-    return normalizeMessageInput(input, this.generateId());
-  }
-
-  private getEffectiveMemoryHooks() {
-    return getEffectiveMemoryHooks(this.memoryManager, this.sessionMemoryOptions);
-  }
-
-  private getEffectiveBoundaryTags() {
-    return getEffectiveBoundaryTags(this.memoryManager, this.sessionMemoryOptions);
-  }
-
-  private getEffectiveExtractMode() {
-    return getEffectiveExtractMode(this.memoryManager, this.sessionMemoryOptions);
-  }
-
   private runPostTurnMemoryExtraction(params: {
-    userMessage: Message;
-    assistantRawText?: string;
-    extractedJsonText?: string | null;
-    truncated?: boolean;
+    userMessage: Message; assistantRawText?: string; extractedJsonText?: string | null; truncated?: boolean;
   }): Promise<void> {
     return runPostTurnMemoryExtraction({
-      userId: this.userId,
-      sessionId: this.sessionId,
-      memoryManager: this.memoryManager,
-      sessionMemoryOptions: this.sessionMemoryOptions,
-      resolvedMemoryTags: this.resolvedMemoryTags,
-      pendingMemoryOps: this.pendingMemoryOps,
+      userId: this.userId, sessionId: this.sessionId,
+      memoryManager: this.memoryManager, sessionMemoryOptions: this.sessionMemoryOptions,
+      resolvedMemoryTags: this.resolvedMemoryTags, pendingMemoryOps: this.pendingMemoryOps,
       ...params,
     });
   }
 
-  /**
-   * Builds the provider request messages and system prompt for a single turn.
-   * Shared by both `chat()` and `chatStream()` to avoid drift.
-   */
+  /** Builds the provider request messages and system prompt for a single turn. */
   private buildTurnRequest(
     sessionData: SessionData,
     userMessage: Message,
-    options?: SessionChatOptions
+    options?: SessionChatOptions,
+    extra?: { skipInlineMemoryPrompt?: boolean }
   ) {
     return buildTurnRequest({
+      userId: this.userId, sessionId: this.sessionId, sessionData, userMessage,
+      provider: this.provider, knowledgeService: this.knowledgeService,
+      sessionKnowledgeOptions: this.sessionKnowledgeOptions, contextBuilder: this.contextBuilder,
+      memoryManager: this.memoryManager, sessionMemoryOptions: this.sessionMemoryOptions,
+      resolvedMemoryTags: this.resolvedMemoryTags, hooks: this.hooks, options,
+      skipInlineMemoryPrompt: extra?.skipInlineMemoryPrompt,
+    });
+  }
+
+  private getExecutionDeps() {
+    return {
       userId: this.userId,
       sessionId: this.sessionId,
-      sessionData,
-      userMessage,
+      storage: this.storage,
       provider: this.provider,
-      knowledgeService: this.knowledgeService,
-      sessionKnowledgeOptions: this.sessionKnowledgeOptions,
-      contextBuilder: this.contextBuilder,
+      hooks: this.hooks,
+      logger: this.logger,
+      explicitPinnedTarget: this.explicitPinnedTarget,
+      pinSessionOption: this.pinSessionOption,
+      defaultReasoning: this.defaultReasoning,
+      defaultTools: this.defaultTools,
+      defaultMaxToolRounds: this.defaultMaxToolRounds,
+      defaultPersistToolsOnError: this.defaultPersistToolsOnError,
       memoryManager: this.memoryManager,
       sessionMemoryOptions: this.sessionMemoryOptions,
       resolvedMemoryTags: this.resolvedMemoryTags,
-      hooks: this.hooks,
-      options,
-    });
+      acquireLock: <T>(fn: () => Promise<T>) => this.acquireLock(fn),
+      generateId: this.generateId.bind(this),
+      ensureLoaded: this.ensureLoaded.bind(this),
+      getLoadedData: () => this.data,
+      getLoadedVersion: () => this.loadedVersion,
+      snapshotState: this.snapshotState.bind(this),
+      restoreState: this.restoreState.bind(this),
+      persistSession: this.persistSession.bind(this),
+      buildTurnRequest: this.buildTurnRequest.bind(this),
+      runPostTurnMemoryExtraction: this.runPostTurnMemoryExtraction.bind(this),
+    };
   }
 
   /**
@@ -415,50 +403,53 @@ export class Session {
    */
   async chat(input: MessageInput, options?: SessionChatOptions): Promise<SessionChatResult> {
     return this.acquireLock(async () => {
+      const requestId = this.generateId();
       const startedAt = Date.now();
       const sessionData = await this.ensureLoaded();
-      const initialMessageCount = sessionData.messages.length;
-      const userMessage = this.normalizeMessageInput(input);
+      const snapshot = this.snapshotState(sessionData);
 
-      // Append user message to full history
-      sessionData.messages.push(userMessage);
-      sessionData.updatedAt = Date.now();
-
-      const effectiveTools = options?.tools ?? this.defaultTools;
-      const { toolDefs, toolMap } = prepareTools(effectiveTools);
+      const { toolDefs, toolMap } = prepareTools(options?.tools ?? this.defaultTools);
       const maxToolRounds = Math.max(0, options?.maxToolRounds ?? this.defaultMaxToolRounds);
-
-      const { requestMessages, systemPrompt, compacted, customOptions } = await this.buildTurnRequest(
-        sessionData,
-        userMessage,
-        options
-      );
-
-      safeInvokeHook(this.hooks?.onRequestStart, {
-        userId: this.userId,
-        sessionId: this.sessionId,
-        protocol: this.provider.protocol,
-        streaming: false,
-        messageCount: requestMessages.length,
-      });
-
       const effectiveReasoning = options?.reasoning ?? this.defaultReasoning;
-      const loopMessages: ChatMessage[] = [...requestMessages];
+
       let toolRounds = 0;
       let totalToolCalls = 0;
+      let requestStarted = false;
+      let persistAttempted = false;
+      let userMessage!: Message;
+      let compacted = false;
       let response;
 
       try {
+        userMessage = normalizeMessageInput(input, this.generateId());
+        sessionData.messages.push(userMessage);
+        sessionData.updatedAt = Date.now();
+
+        const turn = await this.buildTurnRequest(sessionData, userMessage, options);
+        compacted = turn.compacted;
+
+        requestStarted = true;
+        safeInvokeHook(this.hooks?.onRequestStart, {
+          requestId,
+          userId: this.userId,
+          sessionId: this.sessionId,
+          protocol: this.provider.protocol,
+          streaming: false,
+          messageCount: turn.requestMessages.length,
+        });
+
+        const loopMessages: ChatMessage[] = [...turn.requestMessages];
+
         while (true) {
           response = await this.provider.chat({
             messages: loopMessages,
-            system: systemPrompt,
+            system: turn.systemPrompt,
             temperature: options?.temperature,
             maxTokens: options?.maxTokens,
             signal: options?.signal,
             tools: toolDefs,
             toolChoice: options?.toolChoice,
-            customOptions,
+            customOptions: turn.customOptions,
             sessionId: this.sessionId,
             userId: this.userId,
             pinnedTarget: this.explicitPinnedTarget,
@@ -472,23 +463,19 @@ export class Session {
             requestedCalls.length > 0 &&
             toolRounds < maxToolRounds &&
             requestedCalls.some((tc) => typeof toolMap.get(tc.name)?.execute === "function");
-
-          if (!canExecute || !requestedCalls) {
-            break;
-          }
+          if (!canExecute || !requestedCalls) break;
 
           toolRounds++;
           totalToolCalls += requestedCalls.length;
 
           // Record assistant tool-call message in both loop context and persisted session history
-          const assistantCallMsg: Message = {
+          sessionData.messages.push({
             id: this.generateId(),
             role: "assistant",
             content: response.content,
             toolCalls: requestedCalls,
             createdAt: Date.now(),
-          };
-          sessionData.messages.push(assistantCallMsg);
+          });
           loopMessages.push({
             role: "assistant",
             content: response.content,
@@ -496,6 +483,7 @@ export class Session {
           });
 
           for (const call of requestedCalls) {
+            if (options?.signal?.aborted) throw createAbortError(options.signal);
             const serializedResult = await executeToolCall({
               call,
               toolMap,
@@ -506,127 +494,152 @@ export class Session {
               hooks: this.hooks,
               logger: this.logger,
             });
-
-            const toolMsg: Message = {
+            sessionData.messages.push({
               id: this.generateId(),
               role: "tool",
               toolCallId: call.id,
               name: call.name,
               content: serializedResult,
               createdAt: Date.now(),
-            };
-            sessionData.messages.push(toolMsg);
-            loopMessages.push({
-              role: "tool",
-              toolCallId: call.id,
-              name: call.name,
-              content: serializedResult,
             });
+            loopMessages.push({ role: "tool", toolCallId: call.id, name: call.name, content: serializedResult });
           }
         }
+
+        let cleanContent = response.content;
+        let extractedJson: string | null = null;
+        let truncated = false;
+        if (
+          this.memoryManager &&
+          this.resolvedMemoryTags &&
+          getEffectiveExtractMode(this.memoryManager, this.sessionMemoryOptions) === "inline"
+        ) {
+          const stripped = stripMemoryBlock(
+            response.content,
+            getEffectiveBoundaryTags(this.memoryManager, this.sessionMemoryOptions)
+          );
+          cleanContent = stripped.cleanText;
+          extractedJson = stripped.capturedJson;
+          truncated = stripped.truncated;
+        }
+
+        // If auto-execution exited because maxToolRounds was reached while the model still
+        // requested executable tools, strip unexecuted toolCalls from the persisted copy so
+        // the next turn never fails with dangling assistant(toolCalls) lacking role:"tool" results.
+        const hitMaxToolRounds = Boolean(
+          response.toolCalls &&
+          response.toolCalls.length > 0 &&
+          toolRounds >= maxToolRounds &&
+          maxToolRounds > 0 &&
+          response.toolCalls.some((tc) => typeof toolMap.get(tc.name)?.execute === "function")
+        );
+
+        const assistantMessage: Message = {
+          id: this.generateId(),
+          role: "assistant",
+          content: cleanContent,
+          toolCalls: hitMaxToolRounds ? undefined : response.toolCalls,
+          createdAt: Date.now(),
+        };
+        sessionData.messages.push(assistantMessage);
+        sessionData.updatedAt = Date.now();
+        if (response.target) {
+          sessionData.pinnedTarget = {
+            index: response.target.index,
+            baseUrl: response.target.baseUrl,
+            protocol: response.target.protocol,
+            model: response.target.model,
+          };
+        }
+
+        persistAttempted = true;
+        await this.persistSession(sessionData);
+
+        if (this.memoryManager && this.resolvedMemoryTags) {
+          await this.runPostTurnMemoryExtraction({
+            userMessage,
+            assistantRawText: cleanContent,
+            extractedJsonText: extractedJson,
+            truncated,
+          });
+        }
+
+        const cached = Boolean(response.cached ?? (response.raw as Record<string, unknown> | undefined)?.cached);
+        safeInvokeHook(this.hooks?.onRequestEnd, {
+          requestId,
+          userId: this.userId,
+          sessionId: this.sessionId,
+          protocol: this.provider.protocol,
+          streaming: false,
+          durationMs: Date.now() - startedAt,
+          usage: response.usage,
+          cached,
+          compacted,
+          target: response.target,
+          toolCallCount: totalToolCalls,
+        });
+
+        return {
+          message: assistantMessage,
+          content: cleanContent,
+          reasoning: response.reasoning,
+          toolCalls: response.toolCalls,
+          toolRounds: toolRounds > 0 ? toolRounds : undefined,
+          stopReason: response.stopReason,
+          usage: response.usage,
+          compacted,
+          cached,
+          target: response.target,
+          raw: response.raw,
+        };
       } catch (err) {
         const shouldPersistTools =
           toolRounds > 0 && (options?.persistToolsOnError ?? this.defaultPersistToolsOnError);
-        if (shouldPersistTools) {
+        if (err instanceof ConflictError) {
+          // persistSession() already cleared this.data and this.loadedVersion
+        } else if (persistAttempted) {
+          if (shouldPersistTools) {
+            // Force reload on next operation so local cache cannot drift from persisted state
+            this.data = undefined;
+            this.loadedVersion = undefined;
+          } else {
+            this.restoreState(sessionData, snapshot);
+          }
+        } else if (shouldPersistTools) {
           sessionData.updatedAt = Date.now();
           await this.persistSession(sessionData).catch((persistErr) => {
             this.logger?.warn?.("Failed to persist partial tool-calling turn after error", {
               sessionId: this.sessionId,
               error: persistErr instanceof Error ? persistErr.message : String(persistErr),
             });
+            if (!(persistErr instanceof ConflictError)) {
+              this.data = undefined;
+              this.loadedVersion = undefined;
+            }
           });
         } else {
-          // Rollback uncommitted messages from this turn if provider call fails before any tool ran
-          sessionData.messages.length = initialMessageCount;
+          this.restoreState(sessionData, snapshot);
         }
-        safeInvokeHook(this.hooks?.onRequestError, {
-          userId: this.userId,
-          sessionId: this.sessionId,
-          protocol: this.provider.protocol,
-          streaming: false,
-          durationMs: Date.now() - startedAt,
-          error: err,
-        });
+
+        if (requestStarted) {
+          safeInvokeHook(this.hooks?.onRequestError, {
+            requestId,
+            userId: this.userId,
+            sessionId: this.sessionId,
+            protocol: this.provider.protocol,
+            streaming: false,
+            durationMs: Date.now() - startedAt,
+            error: err,
+          });
+        }
         throw err;
       }
-
-      let cleanContent = response.content;
-      let extractedJson: string | null = null;
-      let truncated = false;
-
-      if (this.memoryManager && this.resolvedMemoryTags && this.getEffectiveExtractMode() === "inline") {
-        const stripped = stripMemoryBlock(response.content, this.getEffectiveBoundaryTags());
-        cleanContent = stripped.cleanText;
-        extractedJson = stripped.capturedJson;
-        truncated = stripped.truncated;
-      }
-
-      const assistantMessage: Message = {
-        id: this.generateId(),
-        role: "assistant",
-        content: cleanContent,
-        toolCalls: response.toolCalls,
-        createdAt: Date.now(),
-      };
-
-      sessionData.messages.push(assistantMessage);
-      sessionData.updatedAt = Date.now();
-
-      if (response.target) {
-        sessionData.pinnedTarget = {
-          index: response.target.index,
-          baseUrl: response.target.baseUrl,
-          protocol: response.target.protocol,
-          model: response.target.model,
-        };
-      }
-
-      await this.persistSession(sessionData);
-
-      if (this.memoryManager && this.resolvedMemoryTags) {
-        await this.runPostTurnMemoryExtraction({
-          userMessage,
-          assistantRawText: cleanContent,
-          extractedJsonText: extractedJson,
-          truncated,
-        });
-      }
-
-      const cached = Boolean(
-        response.cached ?? (response.raw as Record<string, unknown> | undefined)?.cached
-      );
-      safeInvokeHook(this.hooks?.onRequestEnd, {
-        userId: this.userId,
-        sessionId: this.sessionId,
-        protocol: this.provider.protocol,
-        streaming: false,
-        durationMs: Date.now() - startedAt,
-        usage: response.usage,
-        cached,
-        compacted,
-        target: response.target,
-        toolCallCount: totalToolCalls,
-      });
-
-      return {
-        message: assistantMessage,
-        content: cleanContent,
-        reasoning: response.reasoning,
-        toolCalls: response.toolCalls,
-        toolRounds: toolRounds > 0 ? toolRounds : undefined,
-        stopReason: response.stopReason,
-        usage: response.usage,
-        compacted,
-        cached,
-        target: response.target,
-        raw: response.raw,
-      };
     });
   }
 
   /**
-   * Send a chat message expecting a structured JSON object response.
-   * Performs tolerant JSON extraction (markdown fence stripping / outer brace recovery),
+   * Send a chat message expecting a structured JSON value response.
+   * Performs tolerant JSON extraction (markdown fence stripping / outer brace or bracket recovery),
    * optional runtime validation (e.g. Zod `schema.parse`), and bounded corrective retries.
    *
    * JSON schema instructions and failed retry turns are kept ephemeral so persisted session
@@ -636,185 +649,7 @@ export class Session {
     input: MessageInput,
     options?: SessionJsonOptions<T>
   ): Promise<SessionJsonResult<T>> {
-    return this.acquireLock(async () => {
-      const startedAt = Date.now();
-      const maxParseRetries = Math.max(0, options?.maxParseRetries ?? 1);
-      const schemaBlock = options?.schema
-        ? `\nMatch this JSON Schema strictly:\n${JSON.stringify(options.schema)}`
-        : "";
-      const jsonInstruction =
-        `Respond ONLY with a valid JSON value (no prose or explanation outside JSON).${schemaBlock}`;
-
-      const sessionData = await this.ensureLoaded();
-      const initialMessageCount = sessionData.messages.length;
-      const userMessage = this.normalizeMessageInput(input);
-
-      // Persist ONLY the clean user prompt without verbose JSON schema instructions
-      sessionData.messages.push(userMessage);
-      sessionData.updatedAt = Date.now();
-
-      const customOptions =
-        this.provider.protocol === "openai" && options?.customOptions?.response_format === undefined
-          ? { ...options?.customOptions, response_format: { type: "json_object" } }
-          : options?.customOptions;
-
-      const { requestMessages, systemPrompt, compacted } = await this.buildTurnRequest(
-        sessionData,
-        userMessage,
-        { ...options, customOptions }
-      );
-
-      // Attach JSON instruction ephemerally to the last user message in the outbound request only
-      const loopMessages: ChatMessage[] = requestMessages.map((m) =>
-        toChatMessage(m, { cloneContent: true })
-      );
-      let lastUserIdx = -1;
-      for (let i = loopMessages.length - 1; i >= 0; i--) {
-        if (loopMessages[i].role === "user") {
-          lastUserIdx = i;
-          break;
-        }
-      }
-      if (lastUserIdx !== -1) {
-        const target = loopMessages[lastUserIdx];
-        if (typeof target.content === "string") {
-          target.content = `${target.content}\n\n${jsonInstruction}`;
-        } else if (Array.isArray(target.content)) {
-          target.content = [...target.content, { type: "text", text: `\n\n${jsonInstruction}` }];
-        }
-      } else {
-        loopMessages.push({ role: "user", content: jsonInstruction });
-      }
-
-      const effectiveTools = options?.tools ?? this.defaultTools;
-      const { toolDefs } = prepareTools(effectiveTools);
-      const effectiveReasoning = options?.reasoning ?? this.defaultReasoning;
-
-      safeInvokeHook(this.hooks?.onRequestStart, {
-        userId: this.userId,
-        sessionId: this.sessionId,
-        protocol: this.provider.protocol,
-        streaming: false,
-        messageCount: loopMessages.length,
-      });
-
-      let lastError: string | undefined;
-      try {
-        for (let attempt = 0; attempt <= maxParseRetries; attempt++) {
-          const response = await this.provider.chat({
-            messages: loopMessages,
-            system: systemPrompt,
-            temperature: options?.temperature,
-            maxTokens: options?.maxTokens,
-            signal: options?.signal,
-            tools: toolDefs,
-            toolChoice: options?.toolChoice,
-            customOptions,
-            sessionId: this.sessionId,
-            userId: this.userId,
-            pinnedTarget: this.explicitPinnedTarget,
-            pinSession: this.pinSessionOption,
-            reasoning: effectiveReasoning,
-          });
-
-          let cleanContent = response.content;
-          if (
-            this.memoryManager &&
-            this.resolvedMemoryTags &&
-            this.getEffectiveExtractMode() === "inline"
-          ) {
-            cleanContent = stripMemoryBlock(response.content, this.getEffectiveBoundaryTags()).cleanText;
-          }
-
-          const parsed = parseTolerantMemoryJson(cleanContent);
-          if (parsed.ok) {
-            try {
-              const validated = options?.validate
-                ? options.validate(parsed.data)
-                : (parsed.data as T);
-
-              const assistantMessage: Message = {
-                id: this.generateId(),
-                role: "assistant",
-                content: cleanContent,
-                createdAt: Date.now(),
-              };
-              sessionData.messages.push(assistantMessage);
-              sessionData.updatedAt = Date.now();
-
-              if (response.target) {
-                sessionData.pinnedTarget = {
-                  index: response.target.index,
-                  baseUrl: response.target.baseUrl,
-                  protocol: response.target.protocol,
-                  model: response.target.model,
-                };
-              }
-
-              await this.persistSession(sessionData);
-
-              const cached = Boolean(
-                response.cached ?? (response.raw as Record<string, unknown> | undefined)?.cached
-              );
-              safeInvokeHook(this.hooks?.onRequestEnd, {
-                userId: this.userId,
-                sessionId: this.sessionId,
-                protocol: this.provider.protocol,
-                streaming: false,
-                durationMs: Date.now() - startedAt,
-                usage: response.usage,
-                cached,
-                compacted,
-                target: response.target,
-              });
-
-              return {
-                message: assistantMessage,
-                content: cleanContent,
-                reasoning: response.reasoning,
-                toolCalls: response.toolCalls,
-                stopReason: response.stopReason,
-                usage: response.usage,
-                compacted,
-                cached,
-                target: response.target,
-                raw: response.raw,
-                data: validated,
-              };
-            } catch (err) {
-              lastError = err instanceof Error ? err.message : String(err);
-            }
-          } else {
-            lastError = parsed.reason;
-          }
-
-          if (attempt < maxParseRetries) {
-            loopMessages.push({ role: "assistant", content: cleanContent });
-            loopMessages.push({
-              role: "user",
-              content:
-                `Your previous response was invalid JSON (${lastError}). ` +
-                `Please reply again with ONLY the corrected valid JSON.${schemaBlock}`,
-            });
-          }
-        }
-
-        throw new InvalidRequestError(
-          `Failed to parse structured JSON response after ${maxParseRetries + 1} attempt(s): ${lastError}`
-        );
-      } catch (err) {
-        sessionData.messages.length = initialMessageCount;
-        safeInvokeHook(this.hooks?.onRequestError, {
-          userId: this.userId,
-          sessionId: this.sessionId,
-          protocol: this.provider.protocol,
-          streaming: false,
-          durationMs: Date.now() - startedAt,
-          error: err,
-        });
-        throw err;
-      }
-    });
+    return runChatJson(this.getExecutionDeps(), input, options);
   }
 
   /**
@@ -826,291 +661,30 @@ export class Session {
     input: MessageInput,
     options?: SessionChatOptions
   ): Promise<AsyncIterable<ProviderChunkResponse>> {
-    return this.acquireLock(async () => {
-      const sessionData = await this.ensureLoaded();
-      const userMessage = this.normalizeMessageInput(input);
-
-      sessionData.messages.push(userMessage);
-      sessionData.updatedAt = Date.now();
-
-      const startedAt = Date.now();
-      const { requestMessages, systemPrompt, compacted, customOptions } = await this.buildTurnRequest(
-        sessionData,
-        userMessage,
-        options
-      );
-
-      safeInvokeHook(this.hooks?.onRequestStart, {
-        userId: this.userId,
-        sessionId: this.sessionId,
-        protocol: this.provider.protocol,
-        streaming: true,
-        messageCount: requestMessages.length,
-      });
-
-      const effectiveTools = options?.tools ?? this.defaultTools;
-      const { toolDefs } = prepareTools(effectiveTools);
-      const effectiveReasoning = options?.reasoning ?? this.defaultReasoning;
-      let stream: AsyncIterable<ProviderChunkResponse>;
-      try {
-        stream = await this.provider.chatStream({
-          messages: requestMessages,
-          system: systemPrompt,
-          temperature: options?.temperature,
-          maxTokens: options?.maxTokens,
-          signal: options?.signal,
-          tools: toolDefs,
-          toolChoice: options?.toolChoice,
-          customOptions,
-          sessionId: this.sessionId,
-          userId: this.userId,
-          pinnedTarget: this.explicitPinnedTarget,
-          pinSession: this.pinSessionOption,
-          reasoning: effectiveReasoning,
-        });
-      } catch (err) {
-        sessionData.messages.pop();
-        safeInvokeHook(this.hooks?.onRequestError, {
-          userId: this.userId,
-          sessionId: this.sessionId,
-          protocol: this.provider.protocol,
-          streaming: true,
-          durationMs: Date.now() - startedAt,
-          error: err,
-        });
-        throw err;
-      }
-
-      // eslint-disable-next-line @typescript-eslint/no-this-alias
-      const self = this;
-      const useInlineFilter =
-        Boolean(this.memoryManager && this.resolvedMemoryTags) &&
-        this.getEffectiveExtractMode() === "inline";
-      const memoryFilter = useInlineFilter
-        ? new MemoryStreamFilter(this.getEffectiveBoundaryTags())
-        : null;
-
-      return (async function* () {
-        let fullContent = "";
-        let finalUsage;
-        let finalToolCalls: ToolCall[] | undefined;
-        let finalTarget: TargetInfo | undefined;
-        let lastRaw: unknown;
-        let wasCached = false;
-        let completed = false;
-        let failed = false;
-
-        try {
-          for await (const chunk of stream) {
-            if (chunk.usage) {
-              finalUsage = chunk.usage;
-            }
-            if (chunk.toolCalls && chunk.toolCalls.length > 0) {
-              finalToolCalls = chunk.toolCalls;
-            }
-            if (chunk.target) {
-              finalTarget = chunk.target;
-            }
-            if (chunk.raw !== undefined) {
-              lastRaw = chunk.raw;
-            }
-            if (chunk.cached) {
-              wasCached = true;
-            }
-
-            if (memoryFilter) {
-              const safeDelta = chunk.delta ? memoryFilter.push(chunk.delta) : "";
-              if (safeDelta) {
-                fullContent += safeDelta;
-              }
-              if (safeDelta || chunk.reasoning || chunk.done || chunk.usage || chunk.toolCalls?.length) {
-                yield {
-                  ...chunk,
-                  delta: safeDelta,
-                };
-              }
-            } else {
-              if (chunk.delta) {
-                fullContent += chunk.delta;
-              }
-              yield chunk;
-            }
-          }
-
-          let capturedJson: string | null = null;
-          let truncated = false;
-
-          if (memoryFilter) {
-            const { flushed, result } = memoryFilter.finish();
-            if (flushed) {
-              fullContent += flushed;
-              yield {
-                delta: flushed,
-                role: "assistant" as const,
-                done: false,
-                target: finalTarget,
-                raw: lastRaw,
-              };
-            }
-            fullContent = result.cleanText;
-            capturedJson = result.capturedJson;
-            truncated = result.truncated;
-          }
-
-          await self.acquireLock(async () => {
-            const assistantMessage: Message = {
-              id: self.generateId(),
-              role: "assistant",
-              content: fullContent,
-              toolCalls: finalToolCalls,
-              createdAt: Date.now(),
-            };
-
-            sessionData.messages.push(assistantMessage);
-            sessionData.updatedAt = Date.now();
-
-            if (finalTarget) {
-              sessionData.pinnedTarget = {
-                index: finalTarget.index,
-                baseUrl: finalTarget.baseUrl,
-                protocol: finalTarget.protocol,
-                model: finalTarget.model,
-              };
-            }
-
-            await self.persistSession(sessionData);
-          });
-
-          completed = true;
-
-          safeInvokeHook(self.hooks?.onRequestEnd, {
-            userId: self.userId,
-            sessionId: self.sessionId,
-            protocol: self.provider.protocol,
-            streaming: true,
-            durationMs: Date.now() - startedAt,
-            usage: finalUsage,
-            cached: wasCached || Boolean((lastRaw as Record<string, unknown> | undefined)?.cached),
-            compacted,
-            target: finalTarget,
-          });
-
-          if (self.memoryManager && self.resolvedMemoryTags && !truncated) {
-            await self.runPostTurnMemoryExtraction({
-              userMessage,
-              assistantRawText: fullContent,
-              extractedJsonText: capturedJson,
-              truncated: false,
-            });
-          } else if (self.memoryManager && self.resolvedMemoryTags && truncated) {
-            await self.runPostTurnMemoryExtraction({
-              userMessage,
-              assistantRawText: fullContent,
-              extractedJsonText: null,
-              truncated: true,
-            });
-          }
-        } catch (err) {
-          failed = true;
-          if (memoryFilter) {
-            // Swallow any unclosed memory JSON on abort/error
-            const { result } = memoryFilter.finish();
-            fullContent = result.cleanText;
-          }
-          const isAbort =
-            (err instanceof Error && err.name === "AbortError") || options?.signal?.aborted;
-          await self.acquireLock(async () => {
-            if (fullContent.length === 0 && !isAbort) {
-              const idx = sessionData.messages.findIndex((m) => m.id === userMessage.id);
-              if (idx !== -1) {
-                sessionData.messages.splice(idx, 1);
-              }
-            } else {
-              // Keep user message and record partial assistant turn
-              const partialAssistant: Message = {
-                id: self.generateId(),
-                role: "assistant",
-                content: fullContent,
-                createdAt: Date.now(),
-                metadata: { interrupted: true, aborted: Boolean(isAbort) },
-              };
-              sessionData.messages.push(partialAssistant);
-              sessionData.updatedAt = Date.now();
-              await self.persistSession(sessionData).catch(() => {});
-            }
-          });
-          safeInvokeHook(self.hooks?.onRequestError, {
-            userId: self.userId,
-            sessionId: self.sessionId,
-            protocol: self.provider.protocol,
-            streaming: true,
-            durationMs: Date.now() - startedAt,
-            error: err,
-          });
-          throw err;
-        } finally {
-          // Handle early consumer cancellation (`break` / `return` out of `for await`)
-          if (!completed && !failed) {
-            if (memoryFilter) {
-              const { result } = memoryFilter.finish();
-              fullContent = result.cleanText;
-            }
-            const isAbort = Boolean(options?.signal?.aborted);
-            await self.acquireLock(async () => {
-              const userIdx = sessionData.messages.findIndex((m) => m.id === userMessage.id);
-              if (userIdx === -1) {
-                return;
-              }
-              if (fullContent.length === 0 && !isAbort) {
-                sessionData.messages.splice(userIdx, 1);
-              } else {
-                const partialAssistant: Message = {
-                  id: self.generateId(),
-                  role: "assistant",
-                  content: fullContent,
-                  createdAt: Date.now(),
-                  metadata: { interrupted: true, cancelled: true, aborted: isAbort },
-                };
-                sessionData.messages.push(partialAssistant);
-                sessionData.updatedAt = Date.now();
-                await self.persistSession(sessionData).catch(() => {});
-              }
-            });
-          }
-        }
-      })();
-    });
+    const { rawStream } = await openChatStream(this.getExecutionDeps(), input, options);
+    return rawStream;
   }
 
   /**
    * Stream a chat response returning an ergonomic SessionStream wrapper.
    * SessionStream provides .text(), .reasoning(), .onText(), .onReasoning(), .toReadableStream(), and .pipeToResponse().
    */
-  async stream(
-    input: MessageInput,
-    options?: SessionChatOptions
-  ): Promise<SessionStream> {
-    const rawStream = await this.chatStream(input, options);
-    return new SessionStream(rawStream);
+  async stream(input: MessageInput, options?: SessionChatOptions): Promise<SessionStream> {
+    const { rawStream, cancelStream } = await openChatStream(this.getExecutionDeps(), input, options);
+    return new SessionStream(rawStream, { onCancel: cancelStream });
   }
 
-  /**
-   * Access attached KnowledgeService instance, if configured.
-   */
+  /** Access attached KnowledgeService instance, if configured. */
   getKnowledgeService(): KnowledgeService | undefined {
     return this.knowledgeService;
   }
 
-  /**
-   * Access attached MemoryManager instance, if memory is enabled for this session.
-   */
+  /** Access attached MemoryManager instance, if memory is enabled for this session. */
   getMemoryManager(): MemoryManager | undefined {
     return this.memoryManager;
   }
 
-  /**
-   * Manually persist a memory into this session's configured write tags (or explicit tags).
-   */
+  /** Manually persist a memory into this session's configured write tags (or explicit tags). */
   async remember(input: {
     summary: string;
     keywords?: string[];
@@ -1141,70 +715,45 @@ export class Session {
     });
   }
 
-  /**
-   * Manually retrieve memories relevant to `query` from this session's configured read tags.
-   */
-  async recall(
-    query: string,
-    options?: MemoryRetrievalOptions
-  ): Promise<ScoredMemory[]> {
-    if (!this.memoryManager || !this.resolvedMemoryTags) {
-      return [];
-    }
+  /** Manually retrieve memories relevant to `query` from this session's configured read tags. */
+  async recall(query: string, options?: MemoryRetrievalOptions): Promise<ScoredMemory[]> {
+    if (!this.memoryManager || !this.resolvedMemoryTags) return [];
     const res = await this.memoryManager.retriever.retrieve({
       query,
       readTags: this.resolvedMemoryTags.readTags,
       userId: this.userId,
       sessionId: this.sessionId,
-      options: {
-        ...this.sessionMemoryOptions?.retrieval,
-        ...options,
-      },
-      hooks: this.getEffectiveMemoryHooks(),
+      options: { ...this.sessionMemoryOptions?.retrieval, ...options },
+      hooks: getEffectiveMemoryHooks(this.memoryManager, this.sessionMemoryOptions),
       recordHits: false,
     });
     return res.memories;
   }
 
-  /**
-   * Waits for any in-flight memory extraction and persistence operations for this session.
-   */
+  /** Waits for any in-flight memory extraction and persistence operations for this session. */
   async flushMemory(): Promise<void> {
     if (this.pendingMemoryOps.size > 0) {
       await Promise.allSettled(Array.from(this.pendingMemoryOps));
     }
-    if (this.memoryManager) {
-      await this.memoryManager.flush();
-    }
+    if (this.memoryManager) await this.memoryManager.flush();
   }
 
-  /**
-   * Get the complete message history for this session.
-   */
+  /** Get the complete message history for this session. */
   async getHistory(): Promise<Message[]> {
-    const data = await this.ensureLoaded();
-    return structuredClone(data.messages);
+    return structuredClone((await this.ensureLoaded()).messages);
   }
 
-  /**
-   * Get the current compact summary, if any exists.
-   */
+  /** Get the current compact summary, if any exists. */
   async getSummary(): Promise<string | undefined> {
-    const data = await this.ensureLoaded();
-    return data.summary;
+    return (await this.ensureLoaded()).summary;
   }
 
-  /**
-   * Get metadata associated with this session.
-   */
+  /** Get metadata associated with this session. */
   async getMetadata(): Promise<Record<string, unknown>> {
-    const data = await this.ensureLoaded();
-    return structuredClone(data.metadata ?? {});
+    return structuredClone((await this.ensureLoaded()).metadata ?? {});
   }
 
-  /**
-   * Update metadata for this session.
-   */
+  /** Update metadata for this session. */
   async updateMetadata(metadata: Record<string, unknown>): Promise<void> {
     return this.acquireLock(async () => {
       const data = await this.ensureLoaded();
@@ -1214,9 +763,7 @@ export class Session {
     });
   }
 
-  /**
-   * Clear conversation history while retaining session identity and systemContext.
-   */
+  /** Clear conversation history while retaining session identity and systemContext. */
   async clearHistory(): Promise<void> {
     return this.acquireLock(async () => {
       const data = await this.ensureLoaded();
@@ -1229,107 +776,78 @@ export class Session {
     });
   }
 
-  /**
-   * Delete this session from storage.
-   */
+  /** Delete this session from storage. */
   async delete(): Promise<boolean> {
-    const deleted = await this.storage.deleteSession(this.userId, this.sessionId);
-    this.unpinTarget();
-    this.data = undefined;
-    this.loadedVersion = undefined;
-    clearCommittedSessionVersion(this.storage, this.userId, this.sessionId);
-    return deleted;
+    return this.acquireLock(async () => {
+      const deleted = await this.storage.deleteSession(this.userId, this.sessionId);
+      this.unpinTarget();
+      this.data = undefined;
+      this.loadedVersion = undefined;
+      clearCommittedSessionVersion(this.storage, this.userId, this.sessionId);
+      return deleted;
+    });
   }
 
-  /**
-   * Return complete raw SessionData snapshot.
-   */
+  /** Return complete raw SessionData snapshot. */
   async getData(): Promise<SessionData> {
-    const data = await this.ensureLoaded();
-    return structuredClone(data);
+    return structuredClone(await this.ensureLoaded());
   }
 
-  /**
-   * Force reload session data from storage, discarding in-memory cache.
-   */
+  /** Force reload session data from storage, discarding in-memory cache. */
   async reload(): Promise<SessionData> {
-    this.data = undefined;
-    this.loadedVersion = undefined;
-    return this.ensureLoaded();
+    return this.acquireLock(async () => {
+      this.data = undefined;
+      this.loadedVersion = undefined;
+      return this.ensureLoaded();
+    });
   }
 
-  /**
-   * Get pinned EndpointTarget object for this session, if currently bound to a LoadBalancedProvider.
-   */
+  /** Get pinned EndpointTarget object for this session, if currently bound to a LoadBalancedProvider. */
   getPinnedTarget(): EndpointTarget | undefined {
-    const lb = this.getUnderlyingLoadBalancedProvider();
-    if (lb) {
-      return lb.getPinnedTarget(this.sessionId);
-    }
-    return undefined;
+    return this.getUnderlyingLoadBalancedProvider()?.getPinnedTarget(this.sessionId, this.userId);
   }
 
-  /**
-   * Get pinned target info (index, baseUrl, protocol, model) for this session.
-   */
+  /** Get pinned target info (index, baseUrl, protocol, model) for this session. */
   getPinnedTargetInfo(): PinnedTargetInfo | undefined {
     const lb = this.getUnderlyingLoadBalancedProvider();
     if (lb) {
-      const idx = lb.getPinnedTargetIndex(this.sessionId);
-      const target = lb.getPinnedTarget(this.sessionId);
+      const idx = lb.getPinnedTargetIndex(this.sessionId, this.userId);
+      const target = lb.getPinnedTarget(this.sessionId, this.userId);
       if (target) {
-        return {
-          index: idx,
-          baseUrl: target.baseUrl,
-          protocol: target.protocol,
-          model: target.model,
-        };
+        return { index: idx, baseUrl: target.baseUrl, protocol: target.protocol, model: target.model };
       }
     }
     return this.data?.pinnedTarget;
   }
 
-  /**
-   * Explicitly pin this session to a specific API target index, URL, or EndpointTarget.
-   */
+  /** Explicitly pin this session to a specific API target index, URL, or EndpointTarget. */
   pinTarget(target: number | string | EndpointTarget): void {
     this.explicitPinnedTarget = target;
     const lb = this.getUnderlyingLoadBalancedProvider();
-    if (lb) {
-      lb.pinSession(this.sessionId, target);
-      const targetIdx = lb.findTargetIndex(target);
-      const epTarget = targetIdx >= 0 ? lb.getTargets()[targetIdx] : undefined;
-      if (this.data) {
-        this.data.pinnedTarget = {
-          index: targetIdx >= 0 ? targetIdx : undefined,
-          baseUrl: epTarget ? epTarget.baseUrl : typeof target === "string" ? target : undefined,
-          protocol: epTarget?.protocol,
-          model: epTarget?.model,
-        };
-      }
+    if (!lb) return;
+    lb.pinSession(this.sessionId, target, this.userId);
+    const targetIdx = lb.findTargetIndex(target);
+    const epTarget = targetIdx >= 0 ? lb.getTargets()[targetIdx] : undefined;
+    if (this.data) {
+      this.data.pinnedTarget = {
+        index: targetIdx >= 0 ? targetIdx : undefined,
+        baseUrl: epTarget ? epTarget.baseUrl : typeof target === "string" ? target : undefined,
+        protocol: epTarget?.protocol,
+        model: epTarget?.model,
+      };
     }
   }
 
-  /**
-   * Unpin this session, allowing dynamic load balancing to distribute subsequent requests.
-   */
+  /** Unpin this session, allowing dynamic load balancing to distribute subsequent requests. */
   unpinTarget(): void {
     this.explicitPinnedTarget = undefined;
-    const lb = this.getUnderlyingLoadBalancedProvider();
-    if (lb) {
-      lb.unpinSession(this.sessionId);
-    }
-    if (this.data) {
-      this.data.pinnedTarget = undefined;
-    }
+    this.getUnderlyingLoadBalancedProvider()?.unpinSession(this.sessionId, this.userId);
+    if (this.data) this.data.pinnedTarget = undefined;
   }
 
-  /**
-   * Return total count of messages currently in history.
-   */
+  /** Return total count of messages currently in history. */
   async getMessageCount(): Promise<number> {
-    const data = await this.ensureLoaded();
-    return data.messages.length;
+    return (await this.ensureLoaded()).messages.length;
   }
 
   /**
@@ -1340,26 +858,23 @@ export class Session {
     return this.acquireLock(async () => {
       const data = await this.ensureLoaded();
       const rolled = rollbackLastTurn(data.messages);
-      if (!rolled) {
-        return null;
-      }
+      if (!rolled) return null;
 
-      if (
+      if (data.messages.length === 0) {
+        data.summary = undefined;
+        data.compactedMessageCount = undefined;
+        data.lastCompactedMessageId = undefined;
+      } else if (
         typeof data.compactedMessageCount === "number" &&
         data.compactedMessageCount > data.messages.length
       ) {
         data.compactedMessageCount = data.messages.length;
-        data.lastCompactedMessageId =
-          data.messages.length > 0 ? data.messages[data.messages.length - 1].id : undefined;
+        data.lastCompactedMessageId = data.messages[data.messages.length - 1].id;
       }
 
       data.updatedAt = Date.now();
       await this.persistSession(data);
-
-      return {
-        userMessage: rolled.userMessage,
-        assistantMessage: rolled.assistantMessage,
-      };
+      return { userMessage: rolled.userMessage, assistantMessage: rolled.assistantMessage };
     });
   }
 
@@ -1368,64 +883,56 @@ export class Session {
    * Optionally copies messages only up to `upToMessageIndex` (exclusive), enabling "retry from message #N".
    */
   async fork(newSessionId?: string, upToMessageIndex?: number): Promise<Session> {
-    const data = await this.ensureLoaded();
-    const targetSessionId = newSessionId || `${this.sessionId}_fork_${Date.now()}`;
+    const { data, targetSessionId, forkedData } = await this.acquireLock(async () => {
+      const current = await this.ensureLoaded();
+      const targetId = newSessionId || `${this.sessionId}_fork_${Date.now()}`;
+      const sliceMessages =
+        upToMessageIndex !== undefined ? current.messages.slice(0, upToMessageIndex) : current.messages;
 
-    const sliceMessages =
-      upToMessageIndex !== undefined
-        ? data.messages.slice(0, upToMessageIndex)
-        : data.messages;
+      const forked: SessionData = {
+        userId: this.userId,
+        sessionId: targetId,
+        messages: structuredClone(sliceMessages),
+        systemContext: current.systemContext,
+        summary: upToMessageIndex === undefined ? current.summary : undefined,
+        compactedMessageCount: upToMessageIndex === undefined ? current.compactedMessageCount : undefined,
+        lastCompactedMessageId: upToMessageIndex === undefined ? current.lastCompactedMessageId : undefined,
+        metadata: structuredClone(current.metadata),
+        pinnedTarget: current.pinnedTarget ? structuredClone(current.pinnedTarget) : undefined,
+        memoryConfig: current.memoryConfig ? structuredClone(current.memoryConfig) : undefined,
+        version: this.optimisticLocking ? 1 : undefined,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      return { data: current, targetSessionId: targetId, forkedData: forked };
+    });
 
-    const forkedData: SessionData = {
-      userId: this.userId,
-      sessionId: targetSessionId,
-      messages: structuredClone(sliceMessages),
-      systemContext: data.systemContext,
-      summary: upToMessageIndex === undefined ? data.summary : undefined,
-      compactedMessageCount:
-        upToMessageIndex === undefined ? data.compactedMessageCount : undefined,
-      lastCompactedMessageId:
-        upToMessageIndex === undefined ? data.lastCompactedMessageId : undefined,
-      metadata: structuredClone(data.metadata),
-      pinnedTarget: data.pinnedTarget ? structuredClone(data.pinnedTarget) : undefined,
-      memoryConfig: data.memoryConfig ? structuredClone(data.memoryConfig) : undefined,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-
-    await this.storage.saveSession(forkedData);
+    await acquireSessionLock(this.storage, this.userId, targetSessionId, async () => {
+      await this.storage.saveSession(forkedData);
+      if (typeof forkedData.version === "number") {
+        setCommittedSessionVersion(this.storage, this.userId, targetSessionId, forkedData.version);
+      } else {
+        clearCommittedSessionVersion(this.storage, this.userId, targetSessionId);
+      }
+    });
 
     return new Session({
-      userId: this.userId,
-      sessionId: targetSessionId,
-      system: data.systemContext,
-      knowledge: this.sessionKnowledgeOptions,
-      knowledgeService: this.knowledgeService,
-      metadata: forkedData.metadata,
-      pinnedTarget: this.explicitPinnedTarget,
-      pinSession: this.pinSessionOption,
-      reasoning: this.defaultReasoning,
-      memory: this.sessionMemoryOptions,
-      memoryManager: this.memoryManager,
-      tools: this.defaultTools,
-      maxToolRounds: this.defaultMaxToolRounds,
-      hooks: this.hooks,
-      logger: this.logger,
-      storage: this.storage,
-      provider: this.provider,
-      contextBuilder: this.contextBuilder,
+      userId: this.userId, sessionId: targetSessionId, system: data.systemContext,
+      knowledge: this.sessionKnowledgeOptions, knowledgeService: this.knowledgeService,
+      metadata: forkedData.metadata, pinnedTarget: this.explicitPinnedTarget,
+      pinSession: this.pinSessionOption, reasoning: this.defaultReasoning,
+      memory: this.sessionMemoryOptions, memoryManager: this.memoryManager,
+      tools: this.defaultTools, maxToolRounds: this.defaultMaxToolRounds,
+      optimisticLocking: this.optimisticLocking,
+      persistToolsOnError: this.defaultPersistToolsOnError,
+      hooks: this.hooks, logger: this.logger, storage: this.storage,
+      provider: this.provider, contextBuilder: this.contextBuilder, initialData: forkedData,
     });
   }
 
-  /**
-   * Export the complete conversation as formatted Markdown or JSON string.
-   */
+  /** Export the complete conversation as formatted Markdown or JSON string. */
   async export(format: "markdown" | "json" = "markdown"): Promise<string> {
-    const data = await this.ensureLoaded();
-    if (format === "json") {
-      return JSON.stringify(data, null, 2);
-    }
-    return formatSessionAsMarkdown(data);
+    return exportSessionData(await this.ensureLoaded(), format);
   }
 
   /**
