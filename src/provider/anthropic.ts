@@ -177,6 +177,35 @@ export class AnthropicProvider implements IProvider {
                 };
               }
             }
+            if (
+              item &&
+              typeof item === "object" &&
+              (item as { type?: unknown }).type === "document" &&
+              (item as { source?: unknown }).source &&
+              typeof (item as { source?: unknown }).source === "object"
+            ) {
+              const src = (item as { source: { url?: string; data?: string; mimeType?: string } })
+                .source;
+              if (src.data) {
+                return {
+                  type: "document",
+                  source: {
+                    type: "base64",
+                    media_type: src.mimeType || "application/pdf",
+                    data: src.data,
+                  },
+                };
+              }
+              if (src.url && /^https?:\/\//i.test(src.url)) {
+                return {
+                  type: "document",
+                  source: {
+                    type: "url",
+                    url: src.url,
+                  },
+                };
+              }
+            }
             return item;
           });
         }
@@ -270,8 +299,29 @@ export class AnthropicProvider implements IProvider {
       }
     }
 
+    const enableCache = request.cacheControl ?? this.config.cacheControl ?? false;
     if (system) {
-      payload.system = system;
+      payload.system = enableCache
+        ? [{ type: "text", text: system, cache_control: { type: "ephemeral" } }]
+        : system;
+    }
+    if (enableCache && Array.isArray(messages) && messages.length >= 2) {
+      // Cache conversation history prefix up to the penultimate turn (stays within 4-breakpoint limit)
+      const targetIdx = messages.length - 2;
+      const targetMsg = messages[targetIdx];
+      const nextContent =
+        typeof targetMsg.content === "string"
+          ? [{ type: "text", text: targetMsg.content, cache_control: { type: "ephemeral" } }]
+          : Array.isArray(targetMsg.content) && targetMsg.content.length > 0
+            ? targetMsg.content.map((b, i) =>
+                i === targetMsg.content.length - 1 && b && typeof b === "object"
+                  ? { ...b, cache_control: { type: "ephemeral" } }
+                  : b
+              )
+            : targetMsg.content;
+      payload.messages = messages.map((m, i) =>
+        i === targetIdx ? { ...m, content: nextContent } : m
+      );
     }
     // Anthropic rejects non-1 temperature when extended thinking is enabled
     if (request.temperature !== undefined && (!thinkingEnabled || request.temperature === 1)) {
@@ -279,11 +329,15 @@ export class AnthropicProvider implements IProvider {
     }
 
     if (request.tools && request.tools.length > 0 && payload.tools === undefined) {
-      payload.tools = request.tools.map((t) => ({
+      const mappedTools: Array<Record<string, unknown>> = request.tools.map((t) => ({
         name: t.name,
         description: t.description,
         input_schema: t.parameters ?? { type: "object", properties: {} },
       }));
+      if (enableCache) {
+        mappedTools[mappedTools.length - 1].cache_control = { type: "ephemeral" };
+      }
+      payload.tools = mappedTools;
     }
     if (request.toolChoice && payload.tool_choice === undefined && payload.tools !== undefined) {
       if (request.toolChoice === "auto") {
@@ -363,7 +417,13 @@ export class AnthropicProvider implements IProvider {
       const promptTokens = input + cacheRead + cacheCreation;
       const completionTokens = data.usage.output_tokens ?? 0;
       const totalTokens = promptTokens + completionTokens;
-      usage = { promptTokens, completionTokens, totalTokens };
+      usage = {
+        promptTokens,
+        completionTokens,
+        totalTokens,
+        ...(cacheRead > 0 ? { cachedTokens: cacheRead } : {}),
+        ...(cacheCreation > 0 ? { cacheCreationTokens: cacheCreation } : {}),
+      };
     }
 
     return {
@@ -436,19 +496,44 @@ export class AnthropicProvider implements IProvider {
       }
     }
 
+    const enableCache = request.cacheControl ?? this.config.cacheControl ?? false;
     if (system) {
-      payload.system = system;
+      payload.system = enableCache
+        ? [{ type: "text", text: system, cache_control: { type: "ephemeral" } }]
+        : system;
+    }
+    if (enableCache && Array.isArray(messages) && messages.length >= 2) {
+      // Cache conversation history prefix up to the penultimate turn (stays within 4-breakpoint limit)
+      const targetIdx = messages.length - 2;
+      const targetMsg = messages[targetIdx];
+      const nextContent =
+        typeof targetMsg.content === "string"
+          ? [{ type: "text", text: targetMsg.content, cache_control: { type: "ephemeral" } }]
+          : Array.isArray(targetMsg.content) && targetMsg.content.length > 0
+            ? targetMsg.content.map((b, i) =>
+                i === targetMsg.content.length - 1 && b && typeof b === "object"
+                  ? { ...b, cache_control: { type: "ephemeral" } }
+                  : b
+              )
+            : targetMsg.content;
+      payload.messages = messages.map((m, i) =>
+        i === targetIdx ? { ...m, content: nextContent } : m
+      );
     }
     if (request.temperature !== undefined && (!thinkingEnabled || request.temperature === 1)) {
       payload.temperature = request.temperature;
     }
 
     if (request.tools && request.tools.length > 0 && payload.tools === undefined) {
-      payload.tools = request.tools.map((t) => ({
+      const mappedTools: Array<Record<string, unknown>> = request.tools.map((t) => ({
         name: t.name,
         description: t.description,
         input_schema: t.parameters ?? { type: "object", properties: {} },
       }));
+      if (enableCache) {
+        mappedTools[mappedTools.length - 1].cache_control = { type: "ephemeral" };
+      }
+      payload.tools = mappedTools;
     }
     if (request.toolChoice && payload.tool_choice === undefined && payload.tools !== undefined) {
       if (request.toolChoice === "auto") {
@@ -493,6 +578,8 @@ export class AnthropicProvider implements IProvider {
     return (async function* () {
       let promptTokens = 0;
       let completionTokens = 0;
+      let cachedTokens = 0;
+      let cacheCreationTokens = 0;
       let stopReason: string | undefined;
       const toolBlocks = new Map<number, { id: string; name: string; inputJson: string }>();
 
@@ -557,10 +644,9 @@ export class AnthropicProvider implements IProvider {
 
         if (parsed.type === "message_start" && parsed.message?.usage) {
           const u = parsed.message.usage;
-          promptTokens =
-            (u.input_tokens ?? 0) +
-            (u.cache_read_input_tokens ?? 0) +
-            (u.cache_creation_input_tokens ?? 0);
+          cachedTokens = u.cache_read_input_tokens ?? 0;
+          cacheCreationTokens = u.cache_creation_input_tokens ?? 0;
+          promptTokens = (u.input_tokens ?? 0) + cachedTokens + cacheCreationTokens;
         }
 
         if (
@@ -630,6 +716,8 @@ export class AnthropicProvider implements IProvider {
               promptTokens,
               completionTokens,
               totalTokens: promptTokens + completionTokens,
+              ...(cachedTokens > 0 ? { cachedTokens } : {}),
+              ...(cacheCreationTokens > 0 ? { cacheCreationTokens } : {}),
             },
             raw: parsed,
           };
@@ -650,6 +738,8 @@ export class AnthropicProvider implements IProvider {
                 promptTokens,
                 completionTokens,
                 totalTokens: promptTokens + completionTokens,
+                ...(cachedTokens > 0 ? { cachedTokens } : {}),
+                ...(cacheCreationTokens > 0 ? { cacheCreationTokens } : {}),
               }
             : undefined,
       };

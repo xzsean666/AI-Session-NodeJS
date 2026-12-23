@@ -91,6 +91,8 @@ export class ContextManager implements SessionContextBuilder {
   private readonly keepRecentImageMessages?: number;
   private readonly omittedImagePlaceholder?: string;
   private readonly messageTokensCache = new WeakMap<object, number>();
+  private readonly calibrationFactors = new Map<string, number>();
+  private readonly maxCalibrationEntries = 1000;
 
   constructor(options: ContextManagerOptions = {}) {
     const rawMax = options.maxContextTokens ?? 4096;
@@ -125,7 +127,47 @@ export class ContextManager implements SessionContextBuilder {
     }
   }
 
-  private getMessageTokens(msg: { role: string; content: any }): number {
+  /**
+   * Records the provider-reported prompt token count against the heuristic estimate for a session,
+   * updating a clamped exponential moving average calibration factor (`[0.5, 2.5]`).
+   */
+  recordActualUsage(estimatedPromptTokens: number, actualPromptTokens: number, sessionKey?: string): void {
+    if (
+      !sessionKey ||
+      !Number.isFinite(estimatedPromptTokens) ||
+      !Number.isFinite(actualPromptTokens) ||
+      estimatedPromptTokens < 32 ||
+      actualPromptTokens < 32
+    ) {
+      return;
+    }
+    const sampleRatio = Math.max(0.5, Math.min(2.5, actualPromptTokens / estimatedPromptTokens));
+    const prev = this.calibrationFactors.get(sessionKey);
+    const next = prev === undefined ? sampleRatio : prev * 0.7 + sampleRatio * 0.3;
+    const clamped = Math.max(0.5, Math.min(2.5, next));
+
+    if (this.calibrationFactors.has(sessionKey)) {
+      this.calibrationFactors.delete(sessionKey);
+    } else if (this.calibrationFactors.size >= this.maxCalibrationEntries) {
+      const oldest = this.calibrationFactors.keys().next().value;
+      if (oldest !== undefined) this.calibrationFactors.delete(oldest);
+    }
+    this.calibrationFactors.set(sessionKey, clamped);
+  }
+
+  /**
+   * Returns the current heuristic token calibration multiplier for a session (defaults to `1`).
+   */
+  getCalibrationFactor(sessionKey?: string): number {
+    if (!sessionKey) return 1;
+    return this.calibrationFactors.get(sessionKey) ?? 1;
+  }
+
+  private getSessionCalibrationKey(session: SessionData): string {
+    return `${session.userId}\0${session.sessionId}`;
+  }
+
+  private getMessageTokens(msg: { role: string; content: unknown }): number {
     const cached = this.messageTokensCache.get(msg);
     if (cached !== undefined) {
       return cached;
@@ -168,25 +210,30 @@ export class ContextManager implements SessionContextBuilder {
     uncompactedMessagesTokens: number;
     totalTokens: number;
   } {
-    const systemTokens = session.systemContext
+    const calibration = this.getCalibrationFactor(this.getSessionCalibrationKey(session));
+    const rawSystemTokens = session.systemContext
       ? this.tokenEstimator(session.systemContext)
       : 0;
+    const systemTokens = Math.ceil(rawSystemTokens * calibration);
 
-    const summaryTokens = session.summary
+    const rawSummaryTokens = session.summary
       ? this.tokenEstimator(session.summary) + 10 // extra overhead for summary framing
       : 0;
+    const summaryTokens = Math.ceil(rawSummaryTokens * calibration);
 
     const compactedCount = this.getCompactedCount(session);
-    let messagesTokens = 0;
-    let uncompactedMessagesTokens = 0;
+    let rawMessagesTokens = 0;
+    let rawUncompactedMessagesTokens = 0;
     for (let i = 0; i < session.messages.length; i++) {
       const t = this.getMessageTokens(session.messages[i]);
-      messagesTokens += t;
+      rawMessagesTokens += t;
       if (i >= compactedCount) {
-        uncompactedMessagesTokens += t;
+        rawUncompactedMessagesTokens += t;
       }
     }
 
+    const messagesTokens = Math.ceil(rawMessagesTokens * calibration);
+    const uncompactedMessagesTokens = Math.ceil(rawUncompactedMessagesTokens * calibration);
     const totalTokens = systemTokens + summaryTokens + uncompactedMessagesTokens;
     return {
       systemTokens,
@@ -296,18 +343,20 @@ export class ContextManager implements SessionContextBuilder {
           })
         : rawCandidateMessages;
 
+    const calibration = this.getCalibrationFactor(this.getSessionCalibrationKey(session));
     const projectedMessages: ChatMessage[] = [];
-    const systemTokens = systemProjection ? this.tokenEstimator(systemProjection) : 0;
+    const systemTokens = systemProjection ? Math.ceil(this.tokenEstimator(systemProjection) * calibration) : 0;
+    const scaledReservedTokens = Math.ceil(reservedSystemTokens * calibration);
     let availableTokenBudget = Math.max(
       0,
-      this.maxContextTokens - systemTokens - reservedSystemTokens
+      this.maxContextTokens - systemTokens - scaledReservedTokens
     );
 
     // Fill candidate messages from newest backwards
     let startIdx = candidateMessages.length;
     for (let i = candidateMessages.length - 1; i >= 0; i--) {
       const msg = candidateMessages[i];
-      const msgTokens = this.getMessageTokens(msg);
+      const msgTokens = Math.ceil(this.getMessageTokens(msg) * calibration);
       if (availableTokenBudget - msgTokens >= 0 || projectedMessages.length === 0) {
         projectedMessages.unshift(toChatMessage(msg));
         availableTokenBudget -= msgTokens;
@@ -325,7 +374,7 @@ export class ContextManager implements SessionContextBuilder {
       let groupTokens = 0;
       while (groupStart > 0 && candidateMessages[groupStart - 1].role === "tool") {
         groupStart--;
-        groupTokens += this.getMessageTokens(candidateMessages[groupStart]);
+        groupTokens += Math.ceil(this.getMessageTokens(candidateMessages[groupStart]) * calibration);
       }
       const hasOwningAssistant =
         groupStart > 0 &&
@@ -333,7 +382,7 @@ export class ContextManager implements SessionContextBuilder {
         Boolean(candidateMessages[groupStart - 1].toolCalls?.length);
       if (hasOwningAssistant) {
         groupStart--;
-        groupTokens += this.getMessageTokens(candidateMessages[groupStart]);
+        groupTokens += Math.ceil(this.getMessageTokens(candidateMessages[groupStart]) * calibration);
       }
 
       if (hasOwningAssistant && groupTokens <= availableTokenBudget) {

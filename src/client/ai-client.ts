@@ -64,6 +64,11 @@ export interface AIClientOptions {
    */
   reasoning?: ReasoningSetting;
   /**
+   * Enable explicit provider prompt caching breakpoints by default across all sessions
+   * (e.g. Anthropic `cache_control: { type: "ephemeral" }` on system and tools).
+   */
+  cacheControl?: boolean;
+  /**
    * Enable or configure global persistent cross-session memory.
    * By default shares the same `node:sqlite` connection as `SQLiteStorage` (`./data/ai-session.db`).
    */
@@ -110,6 +115,7 @@ export class AIClient {
   private readonly memoryConfig?: MemoryConfig;
   private readonly knowledgeConfig?: KnowledgeConfig;
   private readonly defaultReasoning?: ReasoningSetting;
+  private readonly defaultCacheControl?: boolean;
   private readonly hooks?: AIClientHooks;
   private readonly logger?: Logger;
   private memoryManager?: MemoryManager;
@@ -203,12 +209,16 @@ export class AIClient {
     // Apply storage L1 caching if configured
     if (options.storageCache) {
       const storageOpts = typeof options.storageCache === "object" ? options.storageCache : undefined;
-      this.storage = new CachedStorage(baseStorage, storageOpts);
+      this.storage = new CachedStorage(baseStorage, {
+        ...storageOpts,
+        logger: storageOpts?.logger ?? this.logger,
+      });
     } else {
       this.storage = baseStorage;
     }
 
     this.defaultReasoning = options.reasoning;
+    this.defaultCacheControl = options.cacheControl;
     this.contextBuilder =
       options.contextBuilder ?? new ContextManager(options.contextOptions);
 
@@ -228,13 +238,14 @@ export class AIClient {
   }
 
   private resolveSQLiteStorage(): SQLiteStorage | undefined {
-    let cur: any = this.storage;
-    while (cur) {
+    let cur: unknown = this.storage;
+    while (cur && typeof cur === "object") {
       if (cur instanceof SQLiteStorage) {
         return cur;
       }
-      if (typeof cur.getUnderlyingStorage === "function") {
-        cur = cur.getUnderlyingStorage();
+      const wrapper = cur as { getUnderlyingStorage?: () => unknown };
+      if (typeof wrapper.getUnderlyingStorage === "function") {
+        cur = wrapper.getUnderlyingStorage();
       } else {
         break;
       }
@@ -465,10 +476,13 @@ export class AIClient {
       pinnedTarget: options.pinnedTarget,
       pinSession: options.pinSession,
       reasoning: options.reasoning ?? this.defaultReasoning,
+      cacheControl: options.cacheControl ?? this.defaultCacheControl,
       memory: options.memory,
       memoryManager: manager,
       tools: options.tools,
       maxToolRounds: options.maxToolRounds,
+      parallelToolCalls: options.parallelToolCalls,
+      toolTimeoutMs: options.toolTimeoutMs,
       optimisticLocking: options.optimisticLocking,
       persistToolsOnError: options.persistToolsOnError,
       hooks: composeHooks(this.hooks, options.hooks),
@@ -486,16 +500,17 @@ export class AIClient {
     let loadBalancerHealth;
     let cacheStats;
 
-    let curProvider: any = this.provider;
-    while (curProvider) {
+    let curProvider: unknown = this.provider;
+    while (curProvider && typeof curProvider === "object") {
       if (curProvider instanceof CachedProvider && typeof curProvider.getCache === "function") {
         cacheStats = curProvider.getCache().getStats();
       }
       if (curProvider instanceof LoadBalancedProvider && typeof curProvider.getHealth === "function") {
         loadBalancerHealth = curProvider.getHealth();
       }
-      if (typeof curProvider.getUnderlyingProvider === "function") {
-        curProvider = curProvider.getUnderlyingProvider();
+      const wrapper = curProvider as { getUnderlyingProvider?: () => unknown };
+      if (typeof wrapper.getUnderlyingProvider === "function") {
+        curProvider = wrapper.getUnderlyingProvider();
       } else {
         break;
       }
@@ -644,8 +659,9 @@ export class AIClient {
         });
       }
     }
-    if ("close" in this.storage && typeof (this.storage as any).close === "function") {
-      (this.storage as any).close();
+    const closable = this.storage as { close?: () => void };
+    if (typeof closable.close === "function") {
+      closable.close();
     }
   }
 
@@ -666,14 +682,15 @@ export class AIClient {
     return acquireSessionLock(this.storage, userId, sessionId, async () => {
       const deleted = await this.storage.deleteSession(userId, sessionId);
       Session.clearCachedVersion(this.storage, userId, sessionId);
-      let cur: any = this.provider;
-      while (cur) {
+      let cur: unknown = this.provider;
+      while (cur && typeof cur === "object") {
         if (cur instanceof LoadBalancedProvider) {
           cur.unpinSession(sessionId, userId);
           break;
         }
-        if (typeof cur.getUnderlyingProvider === "function") {
-          cur = cur.getUnderlyingProvider();
+        const wrapper = cur as { getUnderlyingProvider?: () => unknown };
+        if (typeof wrapper.getUnderlyingProvider === "function") {
+          cur = wrapper.getUnderlyingProvider();
         } else {
           break;
         }

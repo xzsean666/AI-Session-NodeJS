@@ -29,6 +29,103 @@ export function prepareTools(tools?: ToolSpec[]): PreparedTools {
   return { toolDefs, toolMap };
 }
 
+import { defaultTokenEstimator, estimateMessageTokens } from "../context/token-estimator.js";
+
+/**
+ * Estimates total prompt tokens for calibration against provider-reported `usage.promptTokens`.
+ */
+export function estimatePromptTokens(
+  systemPrompt: string | undefined,
+  messages: Array<{
+    role: string;
+    content: string | unknown;
+    toolCalls?: Array<{ name?: string; arguments?: unknown; rawArguments?: string }>;
+    toolCallId?: string;
+    name?: string;
+  }>
+): number {
+  let total = systemPrompt ? defaultTokenEstimator(systemPrompt) : 0;
+  for (let i = 0; i < messages.length; i++) {
+    total += estimateMessageTokens(messages[i], defaultTokenEstimator);
+  }
+  return total;
+}
+
+async function runWithOptionalTimeout<T>(
+  fn: (effectiveSignal?: AbortSignal) => Promise<T>,
+  timeoutMs: number | undefined,
+  toolName: string,
+  parentSignal?: AbortSignal
+): Promise<T> {
+  if (!timeoutMs || timeoutMs <= 0) {
+    return fn(parentSignal);
+  }
+
+  const toolAbort = new AbortController();
+  const onParentAbort = () => {
+    toolAbort.abort(parentSignal?.reason);
+  };
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      toolAbort.abort(parentSignal.reason);
+    } else {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let timedOut = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener("abort", onParentAbort);
+      toolAbort.signal.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(
+        timedOut
+          ? new Error(`Tool "${toolName}" timed out after ${timeoutMs}ms`)
+          : (toolAbort.signal.reason ??
+            Object.assign(new Error("The operation was aborted"), { name: "AbortError" }))
+      );
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      toolAbort.abort(new Error(`Tool "${toolName}" timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    toolAbort.signal.addEventListener("abort", onAbort, { once: true });
+
+    Promise.resolve()
+      .then(() => fn(toolAbort.signal))
+      .then(
+        (val) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(val);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(
+            timedOut ? new Error(`Tool "${toolName}" timed out after ${timeoutMs}ms`) : err
+          );
+        }
+      );
+  });
+}
+
+export interface ToolExecutionBatchResult<TCall> {
+  call: TCall;
+  serialized: string;
+  error?: string;
+  durationMs: number;
+}
+
 /**
  * Executes a single tool call requested by a model, emitting `onToolCall` telemetry
  * and serializing errors into JSON tool results so the model can self-recover.
@@ -45,10 +142,11 @@ export async function executeToolCall(params: {
   userId: string;
   sessionId: string;
   signal?: AbortSignal;
+  timeoutMs?: number;
   hooks?: AIClientHooks;
   logger?: Logger;
 }): Promise<string> {
-  const { call, toolMap, round, userId, sessionId, signal, hooks, logger } = params;
+  const { call, toolMap, round, userId, sessionId, signal, timeoutMs, hooks, logger } = params;
   if (signal?.aborted) {
     const reason = signal.reason;
     if (reason instanceof Error) {
@@ -80,13 +178,21 @@ export async function executeToolCall(params: {
     serializedResult = JSON.stringify({ error: (toolErr as Error).message });
   } else {
     try {
-      const rawResult = await spec.execute(call.arguments ?? {}, {
-        callId: call.id,
-        toolName: call.name,
-        userId,
-        sessionId,
-        signal,
-      });
+      const rawResult = await runWithOptionalTimeout(
+        (effectiveSignal) =>
+          Promise.resolve(
+            spec.execute!(call.arguments ?? {}, {
+              callId: call.id,
+              toolName: call.name,
+              userId,
+              sessionId,
+              signal: effectiveSignal,
+            })
+          ),
+        timeoutMs,
+        call.name,
+        signal
+      );
       serializedResult =
         typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult ?? null);
     } catch (err) {
@@ -119,6 +225,66 @@ export async function executeToolCall(params: {
   });
 
   return serializedResult;
+}
+
+/**
+ * Executes a batch of tool calls from a single assistant turn either in parallel (default)
+ * or sequentially, always returning results in the original `calls` order.
+ */
+export async function executeToolCallsBatch<
+  TCall extends {
+    id: string;
+    name: string;
+    arguments?: Record<string, unknown>;
+    argumentsParseError?: string;
+  },
+>(params: {
+  calls: TCall[];
+  toolMap: Map<string, ToolSpec>;
+  round: number;
+  userId: string;
+  sessionId: string;
+  parallel?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  hooks?: AIClientHooks;
+  logger?: Logger;
+}): Promise<Array<ToolExecutionBatchResult<TCall>>> {
+  const { calls, parallel = true, ...rest } = params;
+
+  const runOne = async (call: TCall): Promise<ToolExecutionBatchResult<TCall>> => {
+    const start = Date.now();
+    const serialized = await executeToolCall({ call, ...rest });
+    const durationMs = Date.now() - start;
+    let error: string | undefined;
+    try {
+      const parsed = JSON.parse(serialized);
+      if (parsed && typeof parsed === "object" && typeof parsed.error === "string") {
+        error = parsed.error;
+      }
+    } catch {
+      // non-JSON result
+    }
+    return { call, serialized, error, durationMs };
+  };
+
+  if (parallel && calls.length > 1) {
+    return Promise.all(calls.map(runOne));
+  }
+
+  const results: Array<ToolExecutionBatchResult<TCall>> = [];
+  for (const call of calls) {
+    if (params.signal?.aborted) {
+      const reason = params.signal.reason;
+      throw reason instanceof Error
+        ? reason
+        : Object.assign(new Error(typeof reason === "string" ? reason : "The operation was aborted"), {
+            name: "AbortError",
+          });
+    }
+    results.push(await runOne(call));
+  }
+  return results;
 }
 
 /**

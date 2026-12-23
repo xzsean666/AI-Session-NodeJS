@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SQLiteMemoryStorage } from "../../src/storage/sqlite-memory-store.js";
 import { MemoryManager } from "../../src/memory/memory-manager.js";
+import { nodeMemoryFsMirrorAdapter } from "../../src/memory/fs-mirror.js";
 import { parseScopedTag } from "../../src/memory/tag-utils.js";
 import { InvalidRequestError } from "../../src/types/errors.js";
 
@@ -136,6 +137,7 @@ describe("MemoryManager", () => {
   });
 
   it("exports Markdown mirror files when mirrorDir is configured", async () => {
+    MemoryManager.registerFsMirrorAdapter(nodeMemoryFsMirrorAdapter);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-mem-mirror-"));
     tempDirs.push(dir);
 

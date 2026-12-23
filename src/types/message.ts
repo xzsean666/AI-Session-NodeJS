@@ -23,9 +23,34 @@ export interface ImageUrlContentPart {
   };
 }
 
+export interface DocumentContentPart {
+  type: "document";
+  source: {
+    /** Remote URL or base64 `data:` URI (optional when `data` is provided). */
+    url?: string;
+    /** Raw base64 payload (without `data:...;base64,` prefix). */
+    data?: string;
+    mimeType: string;
+    filename?: string;
+  };
+}
+
+export interface AudioContentPart {
+  type: "audio";
+  source: {
+    /** Raw base64 audio bytes (or `data:` URI). */
+    data: string;
+    /** Audio container/codec format (e.g. `"wav"`, `"mp3"`). */
+    format?: string;
+    mimeType?: string;
+  };
+}
+
 export type MessageContentPart =
   | TextContentPart
   | ImageUrlContentPart
+  | DocumentContentPart
+  | AudioContentPart
   | { type: string; [key: string]: unknown };
 
 export type MessageContent = string | MessageContentPart[];
@@ -102,8 +127,8 @@ export function extractTextFromContent(content: unknown): string {
       .map((part) => {
         if (typeof part === "string") return part;
         if (part && typeof part === "object") {
-          if ("text" in part && typeof (part as any).text === "string") {
-            return (part as any).text;
+          if ("text" in part && typeof (part as { text?: unknown }).text === "string") {
+            return (part as { text: string }).text;
           }
         }
         return "";
@@ -111,8 +136,13 @@ export function extractTextFromContent(content: unknown): string {
       .filter((t) => t.length > 0)
       .join(" ");
   }
-  if (content && typeof content === "object" && "text" in content && typeof (content as any).text === "string") {
-    return (content as any).text;
+  if (
+    content &&
+    typeof content === "object" &&
+    "text" in content &&
+    typeof (content as { text?: unknown }).text === "string"
+  ) {
+    return (content as { text: string }).text;
   }
   return content ? String(content) : "";
 }

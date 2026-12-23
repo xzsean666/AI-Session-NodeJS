@@ -270,6 +270,8 @@ export class ResponseCache {
       temperature: request.temperature,
       maxTokens: request.maxTokens,
       reasoning: resolveReasoningSetting(request.reasoning),
+      cacheControl: request.cacheControl,
+      responseFormat: request.responseFormat,
       tools: request.tools,
       toolChoice: request.toolChoice,
       customOptions: customOpts,
@@ -432,11 +434,11 @@ export class CachedProvider implements IProvider {
 
     // Transparently proxy custom methods/properties of underlying provider (e.g. LoadBalancedProvider)
     return new Proxy(this, {
-      get(target: any, prop: string | symbol, receiver: any) {
+      get(target: CachedProvider, prop: string | symbol, receiver: unknown) {
         if (prop in target) {
           return Reflect.get(target, prop, receiver);
         }
-        const underlyingProp = (target.provider as any)?.[prop];
+        const underlyingProp = (target.provider as unknown as Record<string | symbol, unknown>)?.[prop];
         if (typeof underlyingProp === "function") {
           return underlyingProp.bind(target.provider);
         }

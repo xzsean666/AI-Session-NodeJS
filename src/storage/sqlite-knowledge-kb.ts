@@ -49,12 +49,7 @@ function mapKbDocumentRow(row: KbDocumentRow): KnowledgeDocumentRecord {
 }
 
 function deleteKbChunksInternal(ctx: KnowledgeStoreContext, kbId: string, docId: string): void {
-  if (ctx.hasKbFTS5) {
-    ctx.getStatement(`
-      DELETE FROM ai_kb_fts
-      WHERE rowid IN (SELECT id FROM ai_kb_chunks WHERE kb_id = ? AND doc_id = ?)
-    `).run(kbId, docId);
-  }
+  // External-content FTS5 trigger `ai_kb_chunks_ad` keeps `ai_kb_fts` synced automatically
   ctx.getStatement(`DELETE FROM ai_kb_chunks WHERE kb_id = ? AND doc_id = ?`).run(kbId, docId);
 }
 
@@ -123,11 +118,7 @@ export function listKbSources(ctx: KnowledgeStoreContext, kbIds?: string[]): KbS
 
 export function deleteKb(ctx: KnowledgeStoreContext, kbId: string): boolean {
   return ctx.runInTransaction(() => {
-    if (ctx.hasKbFTS5) {
-      ctx.getStatement(`DELETE FROM ai_kb_fts WHERE kb_id = ?`).run(kbId);
-    }
-    ctx.getStatement(`DELETE FROM ai_kb_chunks WHERE kb_id = ?`).run(kbId);
-    ctx.getStatement(`DELETE FROM ai_kb_docs WHERE kb_id = ?`).run(kbId);
+    // Foreign keys cascade docs -> chunks -> FTS5 delete trigger (no full-table FTS5 scan!)
     const res = ctx.getStatement(`DELETE FROM ai_kb_sources WHERE kb_id = ?`).run(kbId);
     return Number(res.changes ?? 0) > 0;
   });
@@ -171,24 +162,15 @@ export function upsertKbDocument(ctx: KnowledgeStoreContext, input: KbDocumentWr
       INSERT INTO ai_kb_chunks (kb_id, doc_id, heading, content, tokens)
       VALUES (?, ?, ?, ?, ?)
     `);
-    const insertFts = ctx.hasKbFTS5
-      ? ctx.getStatement(`
-          INSERT INTO ai_kb_fts (rowid, heading, content, kb_id, doc_id)
-          VALUES (?, ?, ?, ?, ?)
-        `)
-      : null;
 
     for (const chunk of input.chunks) {
-      const info = insertChunk.run(
+      insertChunk.run(
         input.kbId,
         input.docId,
         chunk.heading,
         chunk.content,
         chunk.tokens
       );
-      if (insertFts) {
-        insertFts.run(info.lastInsertRowid, chunk.heading, chunk.content, input.kbId, input.docId);
-      }
     }
 
     ctx.getStatement(`UPDATE ai_kb_sources SET updated_at = ? WHERE kb_id = ?`).run(
@@ -262,7 +244,7 @@ export function searchKbChunks(
 
   // 1. FTS5 BM25 ranked search (strictly scoped by kb_id IN (...))
   if (ctx.hasKbFTS5) {
-    const ftsQuery = buildFtsMatchQuery(trimmed);
+    const ftsQuery = buildFtsMatchQuery(trimmed, ctx.ftsTokenizer);
     if (ftsQuery) {
       try {
         const rows = ctx.db

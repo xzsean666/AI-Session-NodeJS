@@ -15,7 +15,7 @@ import type { SessionChatOptions, SessionData, ToolSpec } from "../types/session
 import type { AIClientHooks, Logger } from "../types/telemetry.js";
 import { safeInvokeHook } from "../types/telemetry.js";
 import { ConflictError } from "../types/errors.js";
-import { executeToolCall, prepareTools } from "./session-helpers.js";
+import { estimatePromptTokens, executeToolCallsBatch, prepareTools } from "./session-helpers.js";
 import { getCommittedSessionVersion } from "./session-locks.js";
 import { getEffectiveBoundaryTags, getEffectiveExtractMode } from "./session-memory.js";
 import { normalizeMessageInput } from "./session-turn.js";
@@ -31,8 +31,11 @@ export interface OpenChatStreamDeps {
   explicitPinnedTarget?: number | string | EndpointTarget;
   pinSessionOption?: boolean;
   defaultReasoning?: ReasoningSetting;
+  defaultCacheControl?: boolean;
   defaultTools?: ToolSpec[];
   defaultMaxToolRounds?: number;
+  defaultParallelToolCalls?: boolean;
+  defaultToolTimeoutMs?: number;
   defaultPersistToolsOnError?: boolean;
   memoryManager?: MemoryManager;
   sessionMemoryOptions?: SessionMemoryOptions;
@@ -61,6 +64,7 @@ export interface OpenChatStreamDeps {
     extractedJsonText?: string | null;
     truncated?: boolean;
   }) => Promise<void>;
+  recordActualUsage?: (estimatedPromptTokens: number, actualPromptTokens: number) => void;
 }
 
 /**
@@ -112,6 +116,9 @@ export async function openChatStream(
     const effectiveTools = options?.tools ?? deps.defaultTools;
     const { toolDefs, toolMap } = prepareTools(effectiveTools);
     const effectiveReasoning = options?.reasoning ?? deps.defaultReasoning;
+    const effectiveCacheControl = options?.cacheControl ?? deps.defaultCacheControl;
+    const parallelToolCalls = options?.parallelToolCalls ?? deps.defaultParallelToolCalls ?? true;
+    const toolTimeoutMs = options?.toolTimeoutMs ?? deps.defaultToolTimeoutMs;
     const maxToolRounds = options?.maxToolRounds ?? deps.defaultMaxToolRounds ?? 5;
     const hasExecutableTool = Array.from(toolMap.values()).some(
       (t) => typeof t.execute === "function"
@@ -160,6 +167,7 @@ export async function openChatStream(
         pinnedTarget: deps.explicitPinnedTarget,
         pinSession: deps.pinSessionOption,
         reasoning: effectiveReasoning,
+        cacheControl: effectiveCacheControl,
       });
     } catch (err) {
       cleanupAbortListener();
@@ -332,29 +340,22 @@ export async function openChatStream(
                 call,
               },
             };
+          }
 
-            const toolStart = Date.now();
-            const serialized = await executeToolCall({
-              call,
-              toolMap,
-              round: toolRounds,
-              userId: deps.userId,
-              sessionId: deps.sessionId,
-              signal: streamAbort.signal,
-              hooks: deps.hooks,
-              logger: deps.logger,
-            });
-            const durationMs = Date.now() - toolStart;
-            let toolError: string | undefined;
-            try {
-              const maybeErr = JSON.parse(serialized);
-              if (maybeErr && typeof maybeErr === "object" && typeof maybeErr.error === "string") {
-                toolError = maybeErr.error;
-              }
-            } catch {
-              // non-JSON result
-            }
+          const batchResults = await executeToolCallsBatch({
+            calls: roundToolCalls!,
+            toolMap,
+            round: toolRounds,
+            userId: deps.userId,
+            sessionId: deps.sessionId,
+            parallel: parallelToolCalls,
+            timeoutMs: toolTimeoutMs,
+            signal: streamAbort.signal,
+            hooks: deps.hooks,
+            logger: deps.logger,
+          });
 
+          for (const res of batchResults) {
             yield {
               delta: "",
               role: "assistant" as const,
@@ -363,27 +364,27 @@ export async function openChatStream(
               toolEvent: {
                 type: "result" as const,
                 round: toolRounds,
-                call,
-                result: toolError ? undefined : serialized,
-                error: toolError,
-                durationMs,
+                call: res.call,
+                result: res.error ? undefined : res.serialized,
+                error: res.error,
+                durationMs: res.durationMs,
               },
             };
 
             const toolMsg: Message = {
               id: deps.generateId(),
               role: "tool",
-              toolCallId: call.id,
-              name: call.name,
-              content: serialized,
+              toolCallId: res.call.id,
+              name: res.call.name,
+              content: res.serialized,
               createdAt: Date.now(),
             };
             sessionData.messages.push(toolMsg);
             loopMessages.push({
               role: "tool",
-              toolCallId: call.id,
-              name: call.name,
-              content: serialized,
+              toolCallId: res.call.id,
+              name: res.call.name,
+              content: res.serialized,
             });
           }
 
@@ -402,6 +403,7 @@ export async function openChatStream(
             pinnedTarget: deps.explicitPinnedTarget,
             pinSession: deps.pinSessionOption,
             reasoning: effectiveReasoning,
+            cacheControl: effectiveCacheControl,
           });
         }
 
@@ -470,6 +472,13 @@ export async function openChatStream(
         });
 
         completed = true;
+
+        if (finalUsage?.promptTokens && deps.recordActualUsage) {
+          deps.recordActualUsage(
+            estimatePromptTokens(turnSystemPrompt, loopMessages),
+            finalUsage.promptTokens
+          );
+        }
 
         safeInvokeHook(deps.hooks?.onRequestEnd, {
           requestId,

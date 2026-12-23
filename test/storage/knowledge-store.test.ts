@@ -199,8 +199,8 @@ describe("SQLiteKnowledgeStore specifics", () => {
       .all() as Array<{ component: string; version: number }>;
 
     expect(migrations).toEqual([
-      { component: "knowledge_storage", version: 1 },
-      { component: "session_storage", version: 2 },
+      { component: "knowledge_storage", version: 2 },
+      { component: "session_storage", version: 3 },
     ]);
 
     const stats = store.getStats();

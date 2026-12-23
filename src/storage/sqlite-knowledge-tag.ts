@@ -60,16 +60,7 @@ function hydrateTagChunks(
 }
 
 function deleteTagChunksInternal(ctx: KnowledgeStoreContext, scope: string, docId: string): void {
-  ctx.getStatement(`
-    DELETE FROM ai_tag_kb_chunk_tags
-    WHERE chunk_id IN (SELECT id FROM ai_tag_kb_chunks WHERE scope = ? AND doc_id = ?)
-  `).run(scope, docId);
-  if (ctx.hasTagFTS5) {
-    ctx.getStatement(`
-      DELETE FROM ai_tag_kb_fts
-      WHERE rowid IN (SELECT id FROM ai_tag_kb_chunks WHERE scope = ? AND doc_id = ?)
-    `).run(scope, docId);
-  }
+  // FK ON DELETE CASCADE cleans `ai_tag_kb_chunk_tags` and trigger cleans `ai_tag_kb_fts`
   ctx.getStatement(`DELETE FROM ai_tag_kb_chunks WHERE scope = ? AND doc_id = ?`).run(scope, docId);
 }
 
@@ -167,27 +158,7 @@ export function deleteTagSource(
         const orphanIds = slice.filter((id) => !stillTagged.has(id));
         if (orphanIds.length > 0) {
           const orphanPh = orphanIds.map(() => "?").join(", ");
-          ctx.db
-            .prepare(
-              `DELETE FROM ai_tag_kb_chunk_tags
-               WHERE chunk_id IN (
-                 SELECT id FROM ai_tag_kb_chunks WHERE scope = ? AND doc_id IN (${orphanPh})
-               )`
-            )
-            .run(scope, ...orphanIds);
-          if (ctx.hasTagFTS5) {
-            ctx.db
-              .prepare(
-                `DELETE FROM ai_tag_kb_fts
-                 WHERE rowid IN (
-                   SELECT id FROM ai_tag_kb_chunks WHERE scope = ? AND doc_id IN (${orphanPh})
-                 )`
-              )
-              .run(scope, ...orphanIds);
-          }
-          ctx.db
-            .prepare(`DELETE FROM ai_tag_kb_chunks WHERE scope = ? AND doc_id IN (${orphanPh})`)
-            .run(scope, ...orphanIds);
+          // Deleting docs cascades chunks -> chunk_tags and triggers FTS5 cleanup automatically
           ctx.db
             .prepare(`DELETE FROM ai_tag_kb_docs WHERE scope = ? AND doc_id IN (${orphanPh})`)
             .run(scope, ...orphanIds);
@@ -273,12 +244,6 @@ export function upsertTagDocument(ctx: KnowledgeStoreContext, input: TagDocument
     const insertChunkTag = ctx.getStatement(`
       INSERT INTO ai_tag_kb_chunk_tags (scope, tag, chunk_id) VALUES (?, ?, ?)
     `);
-    const insertFts = ctx.hasTagFTS5
-      ? ctx.getStatement(`
-          INSERT INTO ai_tag_kb_fts (rowid, heading, content, scope, doc_id)
-          VALUES (?, ?, ?, ?, ?)
-        `)
-      : null;
 
     for (const chunk of input.chunks) {
       const info = insertChunk.run(
@@ -291,9 +256,6 @@ export function upsertTagDocument(ctx: KnowledgeStoreContext, input: TagDocument
       const chunkId = info.lastInsertRowid;
       for (const tag of uniqueTags) {
         insertChunkTag.run(input.scope, tag, chunkId);
-      }
-      if (insertFts) {
-        insertFts.run(chunkId, chunk.heading, chunk.content, input.scope, input.docId);
       }
     }
   });
@@ -492,23 +454,26 @@ export function searchTagChunks(
 
   // 1. FTS5 BM25 ranked search strictly scoped to authorized (scope, tag) pairs
   if (ctx.hasTagFTS5) {
-    const ftsQuery = buildFtsMatchQuery(trimmed);
+    const ftsQuery = buildFtsMatchQuery(trimmed, ctx.ftsTokenizer);
     if (ftsQuery) {
       try {
         const rows = ctx.db
           .prepare(
             `SELECT c.id, c.scope, c.doc_id, c.heading, c.content, c.tokens,
-                    MIN(ct.tag) AS matched_tag,
+                    (SELECT MIN(ct.tag) FROM ai_tag_kb_chunk_tags ct
+                     WHERE ct.chunk_id = c.id AND ${tagPred}) AS matched_tag,
                     bm25(ai_tag_kb_fts) AS rank
              FROM ai_tag_kb_fts f
              JOIN ai_tag_kb_chunks c ON c.id = f.rowid
-             JOIN ai_tag_kb_chunk_tags ct ON ct.chunk_id = c.id
-             WHERE ai_tag_kb_fts MATCH ? AND ${tagPred}
-             GROUP BY c.id
+             WHERE ai_tag_kb_fts MATCH ?
+               AND EXISTS (
+                 SELECT 1 FROM ai_tag_kb_chunk_tags ct
+                 WHERE ct.chunk_id = c.id AND ${tagPred}
+               )
              ORDER BY rank ASC
              LIMIT ?`
           )
-          .all(ftsQuery, ...tagParams, limit) as TagChunkRow[];
+          .all(...tagParams, ftsQuery, ...tagParams, limit) as TagChunkRow[];
 
         if (rows.length > 0) {
           return hydrateTagChunks(rows, ["fts"]);

@@ -113,12 +113,29 @@ CREATE TABLE IF NOT EXISTS ai_sessions (
   user_id TEXT NOT NULL,
   session_id TEXT NOT NULL,
   data TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (user_id, session_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_ai_sessions_user_updated
 ON ai_sessions(user_id, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_ai_sessions_user_created
+ON ai_sessions(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ai_session_messages (
+  user_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, session_id, seq),
+  FOREIGN KEY (user_id, session_id) REFERENCES ai_sessions(user_id, session_id) ON DELETE CASCADE
+);
 ```
 
 通过 Wrangler 应用表结构：

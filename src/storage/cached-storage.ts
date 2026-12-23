@@ -1,6 +1,7 @@
 import type { IStorage, ListSessionsOptions } from "./storage.js";
 import type { SessionData } from "../types/session.js";
 import { ConflictError, InvalidRequestError } from "../types/errors.js";
+import type { Logger } from "../types/telemetry.js";
 
 export interface StorageCacheOptions {
   /**
@@ -13,6 +14,11 @@ export interface StorageCacheOptions {
    * Maximum number of session items kept in L1 memory cache. Defaults to 500.
    */
   maxSessions?: number;
+
+  /**
+   * Optional structured logger for diagnostic warnings (e.g. CAS fallback).
+   */
+  logger?: Logger;
 }
 
 interface CacheItem {
@@ -33,6 +39,7 @@ export class CachedStorage implements IStorage {
   private readonly maxEpochEntries: number;
   private readonly defaultTtlMs: number;
   private readonly maxSessions: number;
+  private readonly logger?: Logger;
   private warnedCasFallback = false;
 
   constructor(underlying: IStorage, options: StorageCacheOptions = {}) {
@@ -42,16 +49,17 @@ export class CachedStorage implements IStorage {
     this.underlying = underlying;
     this.defaultTtlMs = options.ttlMs ?? 10 * 60 * 1000;
     this.maxSessions = options.maxSessions ?? 500;
+    this.logger = options.logger;
     this.maxEpochEntries = Math.max(4096, this.maxSessions * 4);
 
     // Proxy any custom methods/properties on underlying storage (e.g., knowledge base methods on SQLiteStorage)
     // and intercept mutating helper methods (`appendMessages`, `clear`) to keep L1 cache coherent.
     return new Proxy(this, {
-      get(target: CachedStorage, prop: string | symbol, receiver: any) {
+      get(target: CachedStorage, prop: string | symbol, receiver: unknown) {
         if (prop in target) {
           return Reflect.get(target, prop, receiver);
         }
-        const underlyingProp = (target.underlying as any)?.[prop];
+        const underlyingProp = (target.underlying as unknown as Record<string | symbol, unknown>)?.[prop];
         if (typeof underlyingProp !== "function") {
           return underlyingProp;
         }
@@ -69,7 +77,7 @@ export class CachedStorage implements IStorage {
           };
         }
         if (prop === "clear") {
-          return async (...args: any[]) => {
+          return async (...args: unknown[]) => {
             target.clearCache();
             try {
               return await underlyingProp.apply(target.underlying, args);
@@ -184,8 +192,8 @@ export class CachedStorage implements IStorage {
     } else {
       if (!this.warnedCasFallback) {
         this.warnedCasFallback = true;
-        console.warn(
-          "[ai-session] CachedStorage: underlying storage does not implement compareAndSwapSession(); falling back to non-atomic saveSession()."
+        this.logger?.warn?.(
+          "CachedStorage: underlying storage does not implement compareAndSwapSession(); falling back to non-atomic saveSession()."
         );
       }
       await this.underlying.saveSession(session);
@@ -264,8 +272,9 @@ export class CachedStorage implements IStorage {
    */
   close(): void {
     this.clearCache();
-    if ("close" in this.underlying && typeof (this.underlying as any).close === "function") {
-      (this.underlying as any).close();
+    const closable = this.underlying as { close?: () => void };
+    if (typeof closable.close === "function") {
+      closable.close();
     }
   }
 }

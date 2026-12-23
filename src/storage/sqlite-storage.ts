@@ -1,9 +1,35 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import type { IStorage, ListSessionsOptions } from "./storage.js";
 import type { SessionData } from "../types/session.js";
 import { ConflictError, SessionNotFoundError, InvalidRequestError, StorageError } from "../types/errors.js";
-import { loadNodeSqlite } from "./sqlite-utils.js";
+import {
+  applySQLitePragmas,
+  checkpointSQLite,
+  computeFastPrefixFingerprint,
+  getSQLiteFileStats,
+  MAX_CACHED_STATEMENTS,
+  openSQLiteDatabase,
+  optimizeSQLite,
+  runInTransaction,
+  StatementCache,
+  vacuumSQLite,
+  type SQLiteCheckpointMode,
+} from "./sqlite-utils.js";
+
+const SESSION_SCHEMA_VERSION = 3;
+const MAX_PREFIX_CACHE_ENTRIES = 1024;
+
+interface PrefixCacheEntry {
+  count: number;
+  fingerprint: string;
+  lastId: string;
+}
+
+export interface SQLiteStorageStats {
+  sessionCount: number;
+  messageCount: number;
+  dbSizeBytes?: number;
+  walSizeBytes?: number;
+}
 
 export interface SQLiteStorageOptions {
   /**
@@ -15,43 +41,48 @@ export interface SQLiteStorageOptions {
 
 /**
  * SQLite storage implementation using Node.js built-in `node:sqlite` (Node >= 22.5.0).
- * Persists session envelopes and append-only message rows.
+ * Persists lightweight session envelopes (with indexed `version` column) and append-only message rows.
  * Knowledge base persistence lives in the dedicated `SQLiteKnowledgeStore`.
  */
 export class SQLiteStorage implements IStorage {
   public readonly dbPath: string;
   private db: any;
-  private readonly statements = new Map<string, any>();
+  private readonly stmtCache: StatementCache;
+  private readonly prefixCache = new Map<string, PrefixCacheEntry>();
 
   constructor(options: SQLiteStorageOptions = {}) {
     this.dbPath = options.dbPath ?? "./data/ai-session.db";
-
-    if (this.dbPath !== ":memory:") {
-      const dir = path.dirname(path.resolve(this.dbPath));
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-      }
-    }
-
-    try {
-      const DatabaseSync = loadNodeSqlite();
-      this.db = new DatabaseSync(this.dbPath);
-    } catch (err: unknown) {
-      throw new StorageError(`Failed to initialize SQLite database at ${this.dbPath}`, {
-        cause: err,
-      });
-    }
-
+    this.db = openSQLiteDatabase(
+      this.dbPath,
+      `Failed to initialize SQLite database at ${this.dbPath}`
+    );
+    this.stmtCache = new StatementCache(this.db, MAX_CACHED_STATEMENTS);
     this.initTables();
   }
 
   private getStatement(sql: string): any {
-    let stmt = this.statements.get(sql);
-    if (!stmt) {
-      stmt = this.db.prepare(sql);
-      this.statements.set(sql, stmt);
+    return this.stmtCache.get(sql);
+  }
+
+  private prefixCacheKey(userId: string, sessionId: string): string {
+    return `${userId}\0${sessionId}`;
+  }
+
+  private setPrefixCache(userId: string, sessionId: string, entry: PrefixCacheEntry): void {
+    const key = this.prefixCacheKey(userId, sessionId);
+    if (this.prefixCache.has(key)) {
+      this.prefixCache.delete(key);
+    } else if (this.prefixCache.size >= MAX_PREFIX_CACHE_ENTRIES) {
+      const oldest = this.prefixCache.keys().next().value;
+      if (oldest !== undefined) {
+        this.prefixCache.delete(oldest);
+      }
     }
-    return stmt;
+    this.prefixCache.set(key, entry);
+  }
+
+  private deletePrefixCache(userId: string, sessionId: string): void {
+    this.prefixCache.delete(this.prefixCacheKey(userId, sessionId));
   }
 
   /**
@@ -91,24 +122,15 @@ export class SQLiteStorage implements IStorage {
   }
 
   private initTables(): void {
-    // Enable WAL mode, foreign keys, and performance PRAGMAs for concurrent access
-    try {
-      this.db.exec("PRAGMA journal_mode = WAL;");
-      this.db.exec("PRAGMA busy_timeout = 5000;");
-      this.db.exec("PRAGMA synchronous = NORMAL;");
-      this.db.exec("PRAGMA cache_size = -64000;");
-      this.db.exec("PRAGMA temp_store = MEMORY;");
-      this.db.exec("PRAGMA foreign_keys = ON;");
-    } catch {
-      // ignore unsupported pragmas in restricted environments
-    }
+    applySQLitePragmas(this.db, true);
 
-    // 1. Session storage table (lightweight envelope; messages live in `ai_session_messages`)
+    // 1. Session storage table (lightweight envelope; `version` column avoids json_extract on CAS)
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS ai_sessions (
         user_id TEXT NOT NULL,
         session_id TEXT NOT NULL,
         data TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (user_id, session_id)
@@ -117,7 +139,8 @@ export class SQLiteStorage implements IStorage {
       CREATE INDEX IF NOT EXISTS idx_sessions_user_created ON ai_sessions(user_id, created_at DESC);
     `);
 
-    // 1b. Append-only normalized message rows table (O(delta) appends, backwards-compatible with legacy JSON)
+    // 1b. Append-only normalized message rows table (single source of truth for messages).
+    // PRIMARY KEY (user_id, session_id, seq) already covers (user_id, session_id, seq ASC) lookups.
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS ai_session_messages (
         user_id TEXT NOT NULL,
@@ -127,10 +150,9 @@ export class SQLiteStorage implements IStorage {
         role TEXT NOT NULL,
         payload TEXT NOT NULL,
         created_at INTEGER NOT NULL,
-        PRIMARY KEY (user_id, session_id, seq)
+        PRIMARY KEY (user_id, session_id, seq),
+        FOREIGN KEY (user_id, session_id) REFERENCES ai_sessions(user_id, session_id) ON DELETE CASCADE
       );
-      CREATE INDEX IF NOT EXISTS idx_ai_session_messages_lookup
-        ON ai_session_messages(user_id, session_id, seq ASC);
     `);
 
     // 2. Independent component schema migration tracking (single source of truth)
@@ -144,28 +166,16 @@ export class SQLiteStorage implements IStorage {
     this.db
       .prepare(
         `INSERT INTO ai_schema_migrations (component, version, applied_at)
-         VALUES ('session_storage', 2, ?)
+         VALUES ('session_storage', ?, ?)
          ON CONFLICT(component) DO UPDATE SET
            version = MAX(ai_schema_migrations.version, excluded.version),
            applied_at = excluded.applied_at`
       )
-      .run(Date.now());
+      .run(SESSION_SCHEMA_VERSION, Date.now());
   }
 
   private runInTransaction<T>(fn: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE;");
-    try {
-      const result = fn();
-      this.db.exec("COMMIT;");
-      return result;
-    } catch (err) {
-      try {
-        this.db.exec("ROLLBACK;");
-      } catch {
-        // ignore rollback error if transaction already closed
-      }
-      throw err;
-    }
+    return runInTransaction(this.db, fn);
   }
 
   private serializeEnvelope(session: SessionData): string {
@@ -175,24 +185,39 @@ export class SQLiteStorage implements IStorage {
     });
   }
 
-  private hydrateSession(rawData: string): SessionData {
+  private hydrateSession(rawData: string, version?: number): SessionData {
     const session = JSON.parse(rawData) as SessionData;
+    if (typeof version === "number" && (session.version === undefined || session.version !== version)) {
+      session.version = version;
+    }
     const rows = this.getStatement(`
-      SELECT payload FROM ai_session_messages
+      SELECT id, payload FROM ai_session_messages
       WHERE user_id = ? AND session_id = ?
       ORDER BY seq ASC
-    `).all(session.userId, session.sessionId) as Array<{ payload: string }>;
+    `).all(session.userId, session.sessionId) as Array<{ id: string; payload: string }>;
 
     if (rows.length > 0) {
-      session.messages = rows.map((r) => JSON.parse(r.payload));
+      const payloads = new Array<string>(rows.length);
+      session.messages = rows.map((r, i) => {
+        payloads[i] = r.payload;
+        return JSON.parse(r.payload);
+      });
+      this.setPrefixCache(session.userId, session.sessionId, {
+        count: rows.length,
+        fingerprint: computeFastPrefixFingerprint(payloads, rows.length),
+        lastId: rows[rows.length - 1].id ?? "",
+      });
+    } else {
+      session.messages = [];
+      this.deletePrefixCache(session.userId, session.sessionId);
     }
     return session;
   }
 
   /**
    * Synchronizes normalized `ai_session_messages` rows inside an active transaction.
-   * Performs O(delta) append-only inserts when the existing message prefix is unchanged;
-   * otherwise cleanly replaces rows (e.g. rollback, clearHistory, or legacy migration).
+   * Uses an in-process prefix fingerprint fast path + single boundary row check to avoid
+   * full table scans on steady-state appends, while still detecting in-place middle edits.
    */
   private syncSessionMessages(
     userId: string,
@@ -219,45 +244,59 @@ export class SQLiteStorage implements IStorage {
           DELETE FROM ai_session_messages WHERE user_id = ? AND session_id = ?
         `).run(userId, sessionId);
       }
+      this.deletePrefixCache(userId, sessionId);
       return;
     }
 
     let startSeq = 0;
     let canAppend = false;
-    const serialized = new Array<string | undefined>(messages.length);
+    const serialized = new Array<string>(messages.length);
+    for (let i = 0; i < messages.length; i++) {
+      serialized[i] = JSON.stringify(messages[i]);
+    }
 
     if (existingCount === 0) {
       canAppend = true;
       startSeq = 0;
     } else if (messages.length >= existingCount && maxSeq === existingCount - 1) {
-      const existingRows = this.getStatement(`
-        SELECT seq, id, payload FROM ai_session_messages
-        WHERE user_id = ? AND session_id = ?
-        ORDER BY seq ASC
-      `).all(userId, sessionId) as Array<{ seq: number; id: string; payload: string }>;
-
-      let prefixMatches = existingRows.length === existingCount;
-      if (prefixMatches) {
-        for (let i = 0; i < existingCount; i++) {
-          const row = existingRows[i];
-          const msg = messages[i];
-          const msgId = msg?.id ?? "";
-          if (row.seq !== i || row.id !== msgId) {
-            prefixMatches = false;
-            break;
-          }
-          const payload = JSON.stringify(msg);
-          serialized[i] = payload;
-          if (row.payload !== payload) {
-            prefixMatches = false;
-            break;
-          }
+      // Fast path: match bounded prefix fingerprint + single PK lookup on the last existing row
+      const cached = this.prefixCache.get(this.prefixCacheKey(userId, sessionId));
+      const prefixFp = computeFastPrefixFingerprint(serialized, existingCount);
+      if (cached && cached.count === existingCount && cached.fingerprint === prefixFp) {
+        const lastRow = this.getStatement(`
+          SELECT id FROM ai_session_messages
+          WHERE user_id = ? AND session_id = ? AND seq = ?
+        `).get(userId, sessionId, existingCount - 1) as { id: string } | undefined;
+        if (lastRow && (lastRow.id ?? "") === (messages[existingCount - 1]?.id ?? "")) {
+          canAppend = true;
+          startSeq = existingCount;
         }
       }
 
-      if (prefixMatches) {
-        canAppend = true;
-        startSeq = existingCount;
+      // Cold/mismatch fallback: verify existing rows verbatim to catch in-place middle mutations
+      if (!canAppend) {
+        const existingRows = this.getStatement(`
+          SELECT seq, id, payload FROM ai_session_messages
+          WHERE user_id = ? AND session_id = ?
+          ORDER BY seq ASC
+        `).all(userId, sessionId) as Array<{ seq: number; id: string; payload: string }>;
+
+        let prefixMatches = existingRows.length === existingCount;
+        if (prefixMatches) {
+          for (let i = 0; i < existingCount; i++) {
+            const row = existingRows[i];
+            const msgId = messages[i]?.id ?? "";
+            if (row.seq !== i || row.id !== msgId || row.payload !== serialized[i]) {
+              prefixMatches = false;
+              break;
+            }
+          }
+        }
+
+        if (prefixMatches) {
+          canAppend = true;
+          startSeq = existingCount;
+        }
       }
     }
 
@@ -270,17 +309,22 @@ export class SQLiteStorage implements IStorage {
 
     for (let seq = startSeq; seq < messages.length; seq++) {
       const msg = messages[seq];
-      const payload = serialized[seq] ?? JSON.stringify(msg);
       insertStmt.run(
         userId,
         sessionId,
         seq,
         msg.id ?? "",
         msg.role ?? "user",
-        payload,
+        serialized[seq],
         typeof msg.createdAt === "number" ? msg.createdAt : Date.now()
       );
     }
+
+    this.setPrefixCache(userId, sessionId, {
+      count: messages.length,
+      fingerprint: computeFastPrefixFingerprint(serialized, messages.length),
+      lastId: messages[messages.length - 1]?.id ?? "",
+    });
   }
 
   /**
@@ -301,10 +345,10 @@ export class SQLiteStorage implements IStorage {
 
     try {
       this.runInTransaction(() => {
-        const row = this.getStatement(`
-          SELECT data FROM ai_sessions WHERE user_id = ? AND session_id = ?
-        `).get(userId, sessionId) as { data?: string } | undefined;
-        if (!row) {
+        const exists = this.getStatement(`
+          SELECT 1 FROM ai_sessions WHERE user_id = ? AND session_id = ?
+        `).get(userId, sessionId);
+        if (!exists) {
           throw new SessionNotFoundError(userId, sessionId);
         }
 
@@ -319,30 +363,6 @@ export class SQLiteStorage implements IStorage {
           INSERT INTO ai_session_messages (user_id, session_id, seq, id, role, payload, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?)
         `);
-
-        let migratedLegacy = false;
-        if (seq === 0 && row.data) {
-          try {
-            const parsed = JSON.parse(row.data) as SessionData;
-            if (Array.isArray(parsed.messages) && parsed.messages.length > 0) {
-              for (const legacyMsg of parsed.messages) {
-                const ts = typeof legacyMsg.createdAt === "number" ? legacyMsg.createdAt : Date.now();
-                insertStmt.run(
-                  userId,
-                  sessionId,
-                  seq++,
-                  legacyMsg.id ?? "",
-                  legacyMsg.role ?? "user",
-                  JSON.stringify(legacyMsg),
-                  ts
-                );
-              }
-              migratedLegacy = true;
-            }
-          } catch {
-            // ignore malformed legacy envelope
-          }
-        }
 
         let lastCreatedAt = Date.now();
         for (const msg of messages) {
@@ -359,19 +379,12 @@ export class SQLiteStorage implements IStorage {
           lastCreatedAt = ts;
         }
         const nextUpdatedAt = Math.max(Date.now(), lastCreatedAt);
-        if (migratedLegacy) {
-          this.getStatement(`
-            UPDATE ai_sessions
-            SET data = json_set(data, '$.updatedAt', ?, '$.messages', json('[]')), updated_at = ?
-            WHERE user_id = ? AND session_id = ?
-          `).run(nextUpdatedAt, nextUpdatedAt, userId, sessionId);
-        } else {
-          this.getStatement(`
-            UPDATE ai_sessions
-            SET data = json_set(data, '$.updatedAt', ?), updated_at = ?
-            WHERE user_id = ? AND session_id = ?
-          `).run(nextUpdatedAt, nextUpdatedAt, userId, sessionId);
-        }
+        this.getStatement(`
+          UPDATE ai_sessions
+          SET data = json_set(data, '$.updatedAt', ?), updated_at = ?
+          WHERE user_id = ? AND session_id = ?
+        `).run(nextUpdatedAt, nextUpdatedAt, userId, sessionId);
+        this.deletePrefixCache(userId, sessionId);
       });
     } catch (err: unknown) {
       if (err instanceof SessionNotFoundError) {
@@ -402,11 +415,13 @@ export class SQLiteStorage implements IStorage {
     }
 
     const json = this.serializeEnvelope(session);
+    const ver = typeof session.version === "number" && Number.isFinite(session.version) ? Math.floor(session.version) : 0;
     const stmt = this.getStatement(`
-      INSERT INTO ai_sessions (user_id, session_id, data, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?)
+      INSERT INTO ai_sessions (user_id, session_id, data, version, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(user_id, session_id) DO UPDATE SET
         data = excluded.data,
+        version = excluded.version,
         updated_at = excluded.updated_at
     `);
 
@@ -416,6 +431,7 @@ export class SQLiteStorage implements IStorage {
           session.userId,
           session.sessionId,
           json,
+          ver,
           session.createdAt,
           session.updatedAt
         );
@@ -429,7 +445,7 @@ export class SQLiteStorage implements IStorage {
   }
 
   /**
-   * Atomically save `session` only if the stored JSON `$.version` matches `expectedVersion ?? 0`.
+   * Atomically save `session` only if the stored `version` column matches `expectedVersion ?? 0`.
    */
   async compareAndSwapSession(session: SessionData, expectedVersion?: number): Promise<void> {
     if (!session || !session.userId || !session.sessionId) {
@@ -437,6 +453,10 @@ export class SQLiteStorage implements IStorage {
     }
 
     const expected = expectedVersion ?? 0;
+    const nextVer =
+      typeof session.version === "number" && Number.isFinite(session.version)
+        ? Math.floor(session.version)
+        : 0;
     const json = this.serializeEnvelope(session);
 
     try {
@@ -444,29 +464,31 @@ export class SQLiteStorage implements IStorage {
         let info: { changes?: number };
         if (expected === 0) {
           const insertStmt = this.getStatement(`
-            INSERT INTO ai_sessions (user_id, session_id, data, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO ai_sessions (user_id, session_id, data, version, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id, session_id) DO UPDATE SET
               data = excluded.data,
+              version = excluded.version,
               updated_at = excluded.updated_at
-            WHERE COALESCE(json_extract(ai_sessions.data, '$.version'), 0) = 0
+            WHERE ai_sessions.version = 0
           `);
           info = insertStmt.run(
             session.userId,
             session.sessionId,
             json,
+            nextVer,
             session.createdAt,
             session.updatedAt
           ) as { changes?: number };
         } else {
           const updateStmt = this.getStatement(`
             UPDATE ai_sessions
-            SET data = ?, updated_at = ?
-            WHERE user_id = ? AND session_id = ?
-              AND COALESCE(json_extract(data, '$.version'), 0) = ?
+            SET data = ?, version = ?, updated_at = ?
+            WHERE user_id = ? AND session_id = ? AND version = ?
           `);
           info = updateStmt.run(
             json,
+            nextVer,
             session.updatedAt,
             session.userId,
             session.sessionId,
@@ -476,7 +498,7 @@ export class SQLiteStorage implements IStorage {
 
         if ((info?.changes ?? 0) === 0) {
           const cur = this.getStatement(
-            `SELECT COALESCE(json_extract(data, '$.version'), 0) AS ver FROM ai_sessions WHERE user_id = ? AND session_id = ?`
+            `SELECT version AS ver FROM ai_sessions WHERE user_id = ? AND session_id = ?`
           ).get(session.userId, session.sessionId) as { ver?: number } | undefined;
           throw new ConflictError(session.userId, session.sessionId, {
             expectedVersion: expected,
@@ -505,15 +527,15 @@ export class SQLiteStorage implements IStorage {
     }
 
     const stmt = this.getStatement(`
-      SELECT data FROM ai_sessions WHERE user_id = ? AND session_id = ?
+      SELECT data, version FROM ai_sessions WHERE user_id = ? AND session_id = ?
     `);
 
     try {
-      const row = stmt.get(userId, sessionId) as { data: string } | undefined;
+      const row = stmt.get(userId, sessionId) as { data: string; version: number } | undefined;
       if (!row || !row.data) {
         return null;
       }
-      return this.hydrateSession(row.data);
+      return this.hydrateSession(row.data, Number(row.version ?? 0));
     } catch (err: unknown) {
       throw new StorageError(`Failed to load session ${sessionId} from SQLite`, {
         cause: err,
@@ -530,12 +552,13 @@ export class SQLiteStorage implements IStorage {
     }
 
     const json = this.serializeEnvelope(session);
+    const ver = typeof session.version === "number" && Number.isFinite(session.version) ? Math.floor(session.version) : 0;
     const checkStmt = this.getStatement(`
       SELECT 1 FROM ai_sessions WHERE user_id = ? AND session_id = ?
     `);
     const updateStmt = this.getStatement(`
       UPDATE ai_sessions
-      SET data = ?, updated_at = ?
+      SET data = ?, version = ?, updated_at = ?
       WHERE user_id = ? AND session_id = ?
     `);
 
@@ -545,7 +568,7 @@ export class SQLiteStorage implements IStorage {
         if (!exists) {
           throw new SessionNotFoundError(session.userId, session.sessionId);
         }
-        updateStmt.run(json, session.updatedAt, session.userId, session.sessionId);
+        updateStmt.run(json, ver, session.updatedAt, session.userId, session.sessionId);
         this.syncSessionMessages(session.userId, session.sessionId, session.messages);
       });
     } catch (err: unknown) {
@@ -559,24 +582,21 @@ export class SQLiteStorage implements IStorage {
   }
 
   /**
-   * Delete a session by userId and sessionId.
+   * Delete a session by userId and sessionId (messages cascade automatically via FK).
    */
   async deleteSession(userId: string, sessionId: string): Promise<boolean> {
     if (!userId || !sessionId) {
       return false;
     }
 
-    const delMsgsStmt = this.getStatement(`
-      DELETE FROM ai_session_messages WHERE user_id = ? AND session_id = ?
-    `);
     const delSessionStmt = this.getStatement(`
       DELETE FROM ai_sessions WHERE user_id = ? AND session_id = ?
     `);
 
     try {
       return this.runInTransaction(() => {
-        delMsgsStmt.run(userId, sessionId);
         const info = delSessionStmt.run(userId, sessionId);
+        this.deletePrefixCache(userId, sessionId);
         return (info.changes ?? 0) > 0;
       });
     } catch (err: unknown) {
@@ -595,7 +615,7 @@ export class SQLiteStorage implements IStorage {
     }
 
     let sql = `SELECT data FROM ai_sessions WHERE user_id = ?`;
-    const params: any[] = [userId];
+    const params: unknown[] = [userId];
 
     if (options?.search) {
       const escaped = options.search.replace(/[%_\\]/g, "\\$&");
@@ -660,10 +680,7 @@ export class SQLiteStorage implements IStorage {
         }
       }
       for (const s of sessions) {
-        const msgs = messagesBySession.get(s.sessionId);
-        if (msgs && msgs.length > 0) {
-          s.messages = msgs;
-        }
+        s.messages = messagesBySession.get(s.sessionId) ?? [];
       }
       return sessions;
     } catch (err: unknown) {
@@ -674,20 +691,76 @@ export class SQLiteStorage implements IStorage {
   }
 
   /**
+   * Deletes sessions whose `updated_at` is older than `cutoffMs` (epoch ms).
+   * Associated message rows cascade automatically via foreign key constraint.
+   */
+  async pruneInactiveSessions(cutoffMs: number): Promise<number> {
+    return this.runInTransaction(() => {
+      const info = this.getStatement(
+        `DELETE FROM ai_sessions WHERE updated_at < ?`
+      ).run(cutoffMs) as { changes?: number };
+      const removed = Number(info.changes ?? 0);
+      if (removed > 0) {
+        this.prefixCache.clear();
+      }
+      return removed;
+    });
+  }
+
+  /**
+   * Returns basic session/message counts and on-disk database/WAL sizes.
+   */
+  getStorageStats(): SQLiteStorageStats {
+    const sessionCount = Number(
+      (this.getStatement(`SELECT COUNT(*) AS cnt FROM ai_sessions`).get() as { cnt: number })?.cnt ?? 0
+    );
+    const messageCount = Number(
+      (this.getStatement(`SELECT COUNT(*) AS cnt FROM ai_session_messages`).get() as { cnt: number })?.cnt ?? 0
+    );
+    return {
+      sessionCount,
+      messageCount,
+      ...getSQLiteFileStats(this.dbPath),
+    };
+  }
+
+  /**
+   * Runs a WAL checkpoint to flush committed frames into the main DB file.
+   */
+  checkpoint(mode: SQLiteCheckpointMode = "PASSIVE"): void {
+    checkpointSQLite(this.db, mode);
+  }
+
+  /**
+   * Runs `PRAGMA optimize;` to refresh query planner statistics.
+   */
+  optimize(): void {
+    optimizeSQLite(this.db);
+  }
+
+  /**
+   * Reclaims unused pages after bulk deletions.
+   */
+  vacuum(): void {
+    vacuumSQLite(this.db);
+  }
+
+  /**
    * Clear all sessions from SQLite storage.
    */
   async clear(): Promise<void> {
     this.runInTransaction(() => {
-      this.db.exec("DELETE FROM ai_session_messages;");
       this.db.exec("DELETE FROM ai_sessions;");
     });
+    this.prefixCache.clear();
   }
 
   /**
    * Close the database connection.
    */
   close(): void {
-    this.statements.clear();
+    this.prefixCache.clear();
+    this.stmtCache.clear();
     this.db.close();
   }
 }

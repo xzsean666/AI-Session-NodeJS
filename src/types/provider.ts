@@ -82,6 +82,16 @@ export interface LoadBalanceOptions {
   maxPinnedSessions?: number;
 }
 
+export interface ResponseFormat {
+  type: "json_object" | "json_schema";
+  /** Schema identifier used by providers supporting named JSON schemas (e.g. OpenAI). */
+  name?: string;
+  /** JSON Schema describing the expected response structure. */
+  schema?: Record<string, unknown>;
+  /** Enforce strict schema adherence when supported by the provider (defaults to false). */
+  strict?: boolean;
+}
+
 export interface ProviderConfig {
   protocol: ProviderProtocol;
   baseUrl?: string;
@@ -99,6 +109,16 @@ export interface ProviderConfig {
    */
   reasoning?: ReasoningSetting;
   /**
+   * OpenAI-compatible wire API mode:
+   * - `"chat-completions"` (default): `/chat/completions`
+   * - `"responses"`: OpenAI Responses API (`/responses`)
+   */
+  apiMode?: "chat-completions" | "responses";
+  /**
+   * Enable explicit provider prompt caching breakpoints by default (e.g. Anthropic `cache_control: { type: "ephemeral" }`).
+   */
+  cacheControl?: boolean;
+  /**
    * Optional structured logger for retries, failovers, and diagnostics.
    */
   logger?: Logger;
@@ -113,6 +133,12 @@ export interface Usage {
   promptTokens?: number;
   completionTokens?: number;
   totalTokens?: number;
+  /** Tokens served from provider prompt/prefix cache. */
+  cachedTokens?: number;
+  /** Tokens written into provider prompt cache (e.g. Anthropic `cache_creation_input_tokens`). */
+  cacheCreationTokens?: number;
+  /** Tokens consumed by reasoning/thinking (e.g. OpenAI `reasoning_tokens`, Gemini `thoughtsTokenCount`). */
+  reasoningTokens?: number;
 }
 
 export interface ChatMessage {
@@ -159,6 +185,14 @@ export interface ProviderChatRequest {
    * Per-request override for reasoning/thinking mode (`false` disables, `true` enables, or effort/options).
    */
   reasoning?: ReasoningSetting;
+  /**
+   * Enable explicit provider prompt caching breakpoints for this request (e.g. Anthropic `cache_control`).
+   */
+  cacheControl?: boolean;
+  /**
+   * Optional native structured output format (translated per provider where supported).
+   */
+  responseFormat?: ResponseFormat;
 }
 
 export interface ProviderChatResponse {

@@ -174,10 +174,10 @@ describe("OpenTelemetry Hooks Bridge (createOTelHooks)", () => {
 });
 
 describe("SQLiteStorage normalized ai_session_messages row table", () => {
-  it("stores messages in ai_session_messages, keeps envelope light, supports O(delta) appendMessages, search, and legacy migration", async () => {
+  it("stores messages in ai_session_messages, keeps envelope light, supports O(delta) appendMessages, and search", async () => {
     const storage = new SQLiteStorage({ dbPath: ":memory:" });
     try {
-      expect(storage.getSchemaVersion()).toBe(2);
+      expect(storage.getSchemaVersion()).toBe(3);
 
       const session: SessionData = {
         userId: "u1",
@@ -221,33 +221,7 @@ describe("SQLiteStorage normalized ai_session_messages row table", () => {
       await storage.saveSession(session);
       expect(storage.getMessageRowCount("u1", "row-s")).toBe(1);
 
-      // Legacy pre-v2 row fallback (messages only inside ai_sessions.data JSON)
-      storage
-        .getRawDatabase()
-        .prepare(
-          "INSERT INTO ai_sessions (user_id, session_id, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?)"
-        )
-        .run(
-          "u1",
-          "legacy-s",
-          JSON.stringify({
-            userId: "u1",
-            sessionId: "legacy-s",
-            messages: [{ id: "leg1", role: "user", content: "legacy msg", createdAt: 50 }],
-            createdAt: 50,
-            updatedAt: 50,
-          }),
-          50,
-          50
-        );
-      const legacy = await storage.loadSession("u1", "legacy-s");
-      expect(legacy?.messages[0]?.content).toBe("legacy msg");
-
-      // Saving legacy migrates messages into ai_session_messages
-      await storage.saveSession(legacy!);
-      expect(storage.getMessageRowCount("u1", "legacy-s")).toBe(1);
-
-      // Delete removes both session and message rows
+      // Delete removes both session and message rows (via FK cascade)
       expect(await storage.deleteSession("u1", "row-s")).toBe(true);
       expect(storage.getMessageRowCount("u1", "row-s")).toBe(0);
     } finally {

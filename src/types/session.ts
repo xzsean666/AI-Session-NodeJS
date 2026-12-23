@@ -110,6 +110,19 @@ export interface SessionOptions {
    */
   maxToolRounds?: number;
   /**
+   * Execute multiple tool calls requested within the same assistant turn in parallel (default: `true`).
+   * Results are always appended in the original tool-call order.
+   */
+  parallelToolCalls?: boolean;
+  /**
+   * Optional default timeout in milliseconds applied to each local tool execution.
+   */
+  toolTimeoutMs?: number;
+  /**
+   * Enable explicit provider prompt caching breakpoints for turns in this session (e.g. Anthropic `cache_control`).
+   */
+  cacheControl?: boolean;
+  /**
    * Enable optimistic concurrency control when the storage adapter implements `compareAndSwapSession`.
    * Defaults to `true`. Throws `ConflictError` if another process/worker modified this session concurrently.
    */
@@ -151,6 +164,18 @@ export interface SessionChatOptions {
    */
   maxToolRounds?: number;
   /**
+   * Override whether multiple tool calls in a single turn execute in parallel.
+   */
+  parallelToolCalls?: boolean;
+  /**
+   * Override per-tool execution timeout in milliseconds for this turn.
+   */
+  toolTimeoutMs?: number;
+  /**
+   * Override explicit provider prompt caching breakpoints for this turn.
+   */
+  cacheControl?: boolean;
+  /**
    * When `true`, `chatStream()` / `stream()` automatically execute tool calls with
    * `execute` handlers across bounded rounds, streaming text deltas and `chunk.toolEvent`
    * notifications in real time. Defaults to `false` for backward compatibility.
@@ -178,6 +203,9 @@ export interface SessionChatResult {
     promptTokens?: number;
     completionTokens?: number;
     totalTokens?: number;
+    cachedTokens?: number;
+    cacheCreationTokens?: number;
+    reasoningTokens?: number;
   };
   compacted?: boolean;
   cached?: boolean;
@@ -187,9 +215,23 @@ export interface SessionChatResult {
 
 export interface SessionJsonOptions<T = unknown> extends SessionChatOptions {
   /**
-   * Optional JSON Schema description injected as guidance (and `response_format` when supported).
+   * Optional JSON Schema description injected as guidance and forwarded via native structured output
+   * (`response_format` on OpenAI-compatible providers, `responseSchema` on Gemini).
    */
   schema?: Record<string, unknown>;
+  /**
+   * Optional schema name used by providers supporting named JSON schemas (default: `"response"`).
+   */
+  schemaName?: string;
+  /**
+   * Request strict schema enforcement on providers that support it (default: `false`).
+   */
+  strict?: boolean;
+  /**
+   * Native structured output mode (`"auto"` translates `schema`/JSON mode for supported providers;
+   * `"none"` relies purely on prompt instructions). Defaults to `"auto"`.
+   */
+  structuredOutput?: "auto" | "none";
   /**
    * Optional runtime validator/parser (e.g. `(d) => zodSchema.parse(d)`).
    */

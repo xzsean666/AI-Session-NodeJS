@@ -4,6 +4,7 @@ import type {
   ProviderChatRequest,
   ProviderChatResponse,
   ProviderChunkResponse,
+  Usage,
 } from "../types/provider.js";
 import type { ToolCall } from "../types/message.js";
 import { ProviderError, RateLimitError, InvalidRequestError } from "../types/errors.js";
@@ -17,6 +18,12 @@ import {
   mergeHeaders,
 } from "./utils.js";
 import { ProviderManager } from "./provider-manager.js";
+import { parseDataUrl } from "./multimodal.js";
+import {
+  buildResponsesPayload,
+  iterateResponsesStream,
+  parseResponsesResponse,
+} from "./openai-responses.js";
 
 function parseToolCallArguments(rawArgs: string): {
   args: Record<string, unknown>;
@@ -36,6 +43,46 @@ function parseToolCallArguments(rawArgs: string): {
       args: {},
       parseError: err instanceof Error ? err.message : String(err),
     };
+  }
+}
+
+function parseOpenAIUsage(raw: unknown): Usage | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const r = raw as Record<string, unknown>;
+  const usage: Usage = {
+    promptTokens: typeof r.prompt_tokens === "number" ? r.prompt_tokens : undefined,
+    completionTokens: typeof r.completion_tokens === "number" ? r.completion_tokens : undefined,
+    totalTokens: typeof r.total_tokens === "number" ? r.total_tokens : undefined,
+  };
+  const promptDetails = r.prompt_tokens_details as { cached_tokens?: unknown } | undefined;
+  if (typeof promptDetails?.cached_tokens === "number") {
+    usage.cachedTokens = promptDetails.cached_tokens;
+  }
+  const completionDetails = r.completion_tokens_details as { reasoning_tokens?: unknown } | undefined;
+  if (typeof completionDetails?.reasoning_tokens === "number") {
+    usage.reasoningTokens = completionDetails.reasoning_tokens;
+  }
+  return usage;
+}
+
+function applyResponseFormat(
+  payload: Record<string, unknown>,
+  request: ProviderChatRequest
+): void {
+  if (!request.responseFormat || payload.response_format !== undefined) {
+    return;
+  }
+  if (request.responseFormat.type === "json_schema" && request.responseFormat.schema) {
+    payload.response_format = {
+      type: "json_schema",
+      json_schema: {
+        name: request.responseFormat.name ?? "response",
+        strict: request.responseFormat.strict ?? false,
+        schema: request.responseFormat.schema,
+      },
+    };
+  } else {
+    payload.response_format = { type: "json_object" };
   }
 }
 
@@ -96,9 +143,27 @@ export class OpenAICompatibleProvider implements IProvider {
     return {
       model: this.config.model,
       baseUrl: this.baseUrl,
+      apiMode: this.config.apiMode ?? "chat-completions",
       reasoning: this.config.reasoning,
       customOptions: this.config.customOptions ? { ...this.config.customOptions } : undefined,
     };
+  }
+
+  private getResponsesEndpoint(): string {
+    try {
+      const parsed = new URL(this.baseUrl);
+      const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+      if (normalizedPath.endsWith("/responses")) {
+        parsed.pathname = normalizedPath;
+        return parsed.toString();
+      }
+    } catch {
+      const stripped = this.baseUrl.replace(/[?#].*$/, "").replace(/\/+$/, "");
+      if (stripped.endsWith("/responses")) {
+        return this.baseUrl;
+      }
+    }
+    return appendEndpointUrl(this.baseUrl, "/responses");
   }
 
   private getChatEndpoint(): string {
@@ -165,7 +230,46 @@ export class OpenAICompatibleProvider implements IProvider {
           })),
         });
       } else {
-        messages.push({ role: msg.role, content: msg.content });
+        const content = Array.isArray(msg.content)
+          ? msg.content.map((part) => {
+              if (!part || typeof part !== "object") return part;
+              const obj = part as Record<string, unknown>;
+              if (obj.type === "document" && obj.source && typeof obj.source === "object") {
+                const src = obj.source as {
+                  url?: string;
+                  data?: string;
+                  mimeType?: string;
+                  filename?: string;
+                };
+                const fileData =
+                  src.data && src.mimeType
+                    ? `data:${src.mimeType};base64,${src.data}`
+                    : src.url;
+                return {
+                  type: "file",
+                  file: {
+                    ...(src.filename ? { filename: src.filename } : {}),
+                    file_data: fileData,
+                  },
+                };
+              }
+              if (obj.type === "audio" && obj.source && typeof obj.source === "object") {
+                const src = obj.source as { data?: string; format?: string; mimeType?: string };
+                const parsed = src.data ? parseDataUrl(src.data) : null;
+                const format =
+                  src.format ?? (src.mimeType?.split("/")[1]?.replace("mpeg", "mp3") || "wav");
+                return {
+                  type: "input_audio",
+                  input_audio: {
+                    data: parsed ? parsed.data : src.data,
+                    format,
+                  },
+                };
+              }
+              return part;
+            })
+          : msg.content;
+        messages.push({ role: msg.role, content });
       }
     }
 
@@ -202,15 +306,19 @@ export class OpenAICompatibleProvider implements IProvider {
     if (!Array.isArray(rawToolCalls) || rawToolCalls.length === 0) {
       return undefined;
     }
-    return rawToolCalls.map((tc: any, idx: number) => {
+    return rawToolCalls.map((tc: unknown, idx: number) => {
+      const obj = (tc && typeof tc === "object" ? tc : {}) as {
+        id?: string;
+        function?: { name?: string; arguments?: unknown };
+      };
       const rawArgs =
-        typeof tc?.function?.arguments === "string"
-          ? tc.function.arguments
-          : JSON.stringify(tc?.function?.arguments ?? {});
+        typeof obj.function?.arguments === "string"
+          ? obj.function.arguments
+          : JSON.stringify(obj.function?.arguments ?? {});
       const { args, parseError } = parseToolCallArguments(rawArgs === "" ? "{}" : rawArgs);
       const toolCall: ToolCall = {
-        id: tc?.id || `call_${idx}`,
-        name: tc?.function?.name || "",
+        id: obj.id || `call_${idx}`,
+        name: obj.function?.name || "",
         arguments: args,
         rawArguments: rawArgs,
       };
@@ -236,6 +344,49 @@ export class OpenAICompatibleProvider implements IProvider {
       request
     );
 
+    if (this.config.apiMode === "responses") {
+      const respEndpoint = this.getResponsesEndpoint();
+      const respPayload = buildResponsesPayload({
+        model,
+        request,
+        defaultReasoning: this.config.reasoning,
+        customOptions,
+        stream: false,
+      });
+      const respHttp = await executeProviderFetch(
+        fetchFn,
+        this.protocol,
+        respEndpoint,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(respPayload),
+          signal: request.signal,
+        },
+        retries,
+        retryDelayMs,
+        timeoutMs,
+        { hooks: this.config.hooks, logger: this.config.logger }
+      );
+      if (!respHttp.ok) {
+        await handleProviderHttpError(respHttp, this.protocol);
+      }
+      let respData: Record<string, unknown>;
+      try {
+        respData = (await respHttp.json()) as Record<string, unknown>;
+      } catch (err: unknown) {
+        throw new ProviderError("Invalid JSON response from OpenAI Responses API", {
+          protocol: this.protocol,
+          statusCode: respHttp.status,
+          cause: err,
+        });
+      }
+      if (respData?.error) {
+        throwOpenAIPayloadError(respData.error, this.protocol);
+      }
+      return parseResponsesResponse(respData);
+    }
+
     const reasoningSetting = resolveReasoningSetting(request.reasoning ?? this.config.reasoning);
     const payload: Record<string, unknown> = {
       model,
@@ -256,6 +407,7 @@ export class OpenAICompatibleProvider implements IProvider {
     }
 
     this.applyToolsToPayload(payload, request);
+    applyResponseFormat(payload, request);
 
     const response = await executeProviderFetch(
       fetchFn,
@@ -303,13 +455,7 @@ export class OpenAICompatibleProvider implements IProvider {
     if (reasoning && typeof data === "object" && data !== null) {
       (data as any).reasoning = reasoning;
     }
-    const usage = data.usage
-      ? {
-          promptTokens: data.usage.prompt_tokens,
-          completionTokens: data.usage.completion_tokens,
-          totalTokens: data.usage.total_tokens,
-        }
-      : undefined;
+    const usage = parseOpenAIUsage(data.usage);
 
     const toolCalls = this.parseToolCalls(choice?.message?.tool_calls);
     const stopReason = choice?.finish_reason ?? undefined;
@@ -342,6 +488,45 @@ export class OpenAICompatibleProvider implements IProvider {
 
     const reasoningSetting = resolveReasoningSetting(request.reasoning ?? this.config.reasoning);
     const reasoningDisabled = reasoningSetting?.enabled === false;
+
+    if (this.config.apiMode === "responses") {
+      const respEndpoint = this.getResponsesEndpoint();
+      const respPayload = buildResponsesPayload({
+        model,
+        request,
+        defaultReasoning: this.config.reasoning,
+        customOptions,
+        stream: true,
+      });
+      const respHttp = await executeProviderFetch(
+        fetchFn,
+        this.protocol,
+        respEndpoint,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(respPayload),
+          signal: request.signal,
+        },
+        retries,
+        retryDelayMs,
+        timeoutMs,
+        { hooks: this.config.hooks, logger: this.config.logger }
+      );
+      if (!respHttp.ok) {
+        await handleProviderHttpError(respHttp, this.protocol);
+      }
+      if (!respHttp.body) {
+        throw new ProviderError("No response stream body returned by Responses API", {
+          protocol: this.protocol,
+        });
+      }
+      const protocol = this.protocol;
+      return iterateResponsesStream(respHttp.body, {
+        reasoningDisabled,
+        onPayloadError: (err) => throwOpenAIPayloadError(err, protocol),
+      });
+    }
     const includeUsage =
       customOptions.stream_options !== false && customOptions.stream_options !== null;
     if (customOptions.stream_options === false || customOptions.stream_options === null) {
@@ -368,6 +553,7 @@ export class OpenAICompatibleProvider implements IProvider {
     }
 
     this.applyToolsToPayload(payload, request);
+    applyResponseFormat(payload, request);
 
     const response = await executeProviderFetch(
       fetchFn,
@@ -398,7 +584,7 @@ export class OpenAICompatibleProvider implements IProvider {
     const protocol = this.protocol;
 
     return (async function* () {
-      let accumulatedUsage: any = undefined;
+      let accumulatedUsage: Usage | undefined = undefined;
       let lastStopReason: string | undefined;
       const toolCallBuffers = new Map<
         number,
@@ -452,11 +638,7 @@ export class OpenAICompatibleProvider implements IProvider {
         }
 
         if (parsed.usage) {
-          accumulatedUsage = {
-            promptTokens: parsed.usage.prompt_tokens,
-            completionTokens: parsed.usage.completion_tokens,
-            totalTokens: parsed.usage.total_tokens,
-          };
+          accumulatedUsage = parseOpenAIUsage(parsed.usage);
         }
 
         const choice = parsed.choices?.[0];

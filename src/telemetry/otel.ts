@@ -177,6 +177,12 @@ export function createOTelHooks(options: CreateOTelHooksOptions): AIClientHooks 
         if (e.usage?.completionTokens) {
           tokensCounter?.add(e.usage.completionTokens, { ...attrs, token_type: "output" });
         }
+        if (e.usage?.cachedTokens) {
+          tokensCounter?.add(e.usage.cachedTokens, { ...attrs, token_type: "cache_read" });
+        }
+        if (e.usage?.reasoningTokens) {
+          tokensCounter?.add(e.usage.reasoningTokens, { ...attrs, token_type: "reasoning" });
+        }
 
         const span = popSpan(e.requestId, e.userId, e.sessionId, e.streaming);
         if (span) {
@@ -185,6 +191,15 @@ export function createOTelHooks(options: CreateOTelHooksOptions): AIClientHooks 
           }
           if (e.usage?.completionTokens !== undefined) {
             span.setAttribute("gen_ai.usage.output_tokens", e.usage.completionTokens);
+          }
+          if (e.usage?.cachedTokens !== undefined) {
+            span.setAttribute("gen_ai.usage.cache_read_input_tokens", e.usage.cachedTokens);
+          }
+          if (e.usage?.cacheCreationTokens !== undefined) {
+            span.setAttribute("gen_ai.usage.cache_creation_input_tokens", e.usage.cacheCreationTokens);
+          }
+          if (e.usage?.reasoningTokens !== undefined) {
+            span.setAttribute("gen_ai.usage.reasoning_tokens", e.usage.reasoningTokens);
           }
           if (e.target?.baseUrl) {
             span.setAttribute(`${prefix}.target_url`, e.target.baseUrl);

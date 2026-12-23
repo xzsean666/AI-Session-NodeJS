@@ -13,7 +13,9 @@ export const MAX_CACHED_STATEMENTS = 128;
 export function loadNodeSqlite(): any {
   try {
     const entryPath =
-      typeof __filename !== "undefined" ? __filename : path.join(process.cwd(), "package.json");
+      typeof __filename !== "undefined" && path.isAbsolute(__filename)
+        ? __filename
+        : path.join(process.cwd(), "package.json");
     const req = createRequire(entryPath);
     const mod = req("node:sqlite");
     return mod.DatabaseSync;
@@ -107,4 +109,103 @@ export function runInTransaction<T>(
     }
     throw err;
   }
+}
+
+export type SQLiteCheckpointMode = "PASSIVE" | "FULL" | "RESTART" | "TRUNCATE";
+
+/**
+ * Applies production SQLite PRAGMAs safely (ignoring unsupported ones in restricted runtimes).
+ * Always enforces `foreign_keys = ON`, including on shared connections.
+ */
+export function applySQLitePragmas(db: any, ownsConnection: boolean): void {
+  try {
+    if (ownsConnection) {
+      db.exec("PRAGMA journal_mode = WAL;");
+      db.exec("PRAGMA busy_timeout = 5000;");
+      db.exec("PRAGMA synchronous = NORMAL;");
+      db.exec("PRAGMA cache_size = -64000;");
+      db.exec("PRAGMA temp_store = MEMORY;");
+      db.exec("PRAGMA mmap_size = 268435456;");
+    }
+    db.exec("PRAGMA foreign_keys = ON;");
+  } catch {
+    // ignore unsupported pragmas in restricted environments
+  }
+}
+
+/**
+ * Runs a WAL checkpoint to flush committed frames back into the main database file.
+ */
+export function checkpointSQLite(db: any, mode: SQLiteCheckpointMode = "PASSIVE"): void {
+  db.exec(`PRAGMA wal_checkpoint(${mode});`);
+}
+
+/**
+ * Runs `PRAGMA optimize;` so SQLite refreshes query planner statistics.
+ */
+export function optimizeSQLite(db: any): void {
+  db.exec("PRAGMA optimize;");
+}
+
+/**
+ * Rebuilds the SQLite database file to reclaim free pages after large deletions.
+ */
+export function vacuumSQLite(db: any): void {
+  db.exec("VACUUM;");
+}
+
+/**
+ * Returns on-disk byte sizes for the SQLite database and its WAL sidecar file (if present).
+ */
+export function getSQLiteFileStats(dbPath?: string): {
+  dbSizeBytes?: number;
+  walSizeBytes?: number;
+} {
+  if (!dbPath || dbPath === ":memory:") {
+    return {};
+  }
+  const safeSize = (p: string): number | undefined => {
+    try {
+      return fs.statSync(p).size;
+    } catch {
+      return undefined;
+    }
+  };
+  return {
+    dbSizeBytes: safeSize(dbPath),
+    walSizeBytes: safeSize(`${dbPath}-wal`),
+  };
+}
+
+/**
+ * Validates and normalizes an optional FTS5 tokenizer choice (`"unicode61"` | `"trigram"`).
+ */
+export type SQLiteFtsTokenizer = "unicode61" | "trigram";
+
+export function normalizeFtsTokenizer(tokenizer?: SQLiteFtsTokenizer): SQLiteFtsTokenizer {
+  return tokenizer === "trigram" ? "trigram" : "unicode61";
+}
+
+/**
+ * Fast non-cryptographic dual-lane fingerprint for O(1) prefix-change detection.
+ * Used as an in-memory cache key before skipping SQLite row scans (never for security).
+ */
+export function computeFastPrefixFingerprint(payloads: string[], count: number): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < count; i++) {
+    const s = payloads[i];
+    h1 ^= s.length;
+    h1 = Math.imul(h1, 0x01000193);
+    for (let j = 0; j < s.length; j++) {
+      const c = s.charCodeAt(j);
+      h1 ^= c;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= c + j;
+      h2 = Math.imul(h2, 0x85ebca6b);
+    }
+    h2 ^= 0xff;
+    h2 = Math.imul(h2, 0xc2b2ae35);
+  }
+  return `${count}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
 }

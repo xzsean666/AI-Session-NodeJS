@@ -26,8 +26,12 @@ export * from "./storage/postgres-storage.js";
 export * from "./storage/memory-storage-interface.js";
 export * from "./storage/sqlite-memory-store.js";
 export * from "./storage/memory-store-inmemory.js";
+export * from "./storage/d1-memory-store.js";
+export * from "./storage/postgres-memory-store.js";
 export * from "./storage/knowledge-store-interface.js";
 export * from "./storage/knowledge-store-inmemory.js";
+export * from "./storage/d1-knowledge-store.js";
+export * from "./storage/postgres-knowledge-store.js";
 export * from "./storage/sqlite-knowledge-store.js";
 
 // Persistent Memory
@@ -35,6 +39,7 @@ export * from "./memory/tag-utils.js";
 export * from "./memory/memory-stream-filter.js";
 export * from "./memory/memory-extractor.js";
 export * from "./memory/memory-retriever.js";
+export * from "./memory/fs-mirror.js";
 export * from "./memory/memory-manager.js";
 
 // Knowledge Base (dual-pool `kb` + scoped `tag`)
@@ -49,6 +54,7 @@ export * from "./provider/provider.js";
 export * from "./provider/provider-manager.js";
 export * from "./provider/utils.js";
 export * from "./provider/openai-compatible.js";
+export * from "./provider/openai-responses.js";
 export * from "./provider/anthropic.js";
 export * from "./provider/gemini.js";
 export * from "./provider/load-balanced-provider.js";
@@ -69,9 +75,12 @@ export * from "./compact/compact-strategy.js";
 // Session & Client
 import { nodeKnowledgeFsAdapter } from "./knowledge/fs-sync.js";
 import { KnowledgeService } from "./knowledge/knowledge-service.js";
+import { nodeMemoryFsMirrorAdapter } from "./memory/fs-mirror.js";
+import { MemoryManager } from "./memory/memory-manager.js";
 
-// Auto-register Node.js filesystem adapter so `ai-session/core` stays free of `node:fs`
+// Auto-register Node.js filesystem adapters so `ai-session/core` stays free of `node:*` imports
 KnowledgeService.registerFsAdapter(nodeKnowledgeFsAdapter);
+MemoryManager.registerFsMirrorAdapter(nodeMemoryFsMirrorAdapter);
 
 export * from "./session/session.js";
 export * from "./session/session-stream.js";

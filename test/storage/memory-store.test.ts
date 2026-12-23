@@ -364,8 +364,8 @@ describe("SQLiteMemoryStorage connection modes", () => {
     const base = new SQLiteStorage({ dbPath: ":memory:" });
     const mem = new SQLiteMemoryStorage({ db: base.getRawDatabase() });
     expect(mem.supportsFTS5()).toBe(true);
-    expect(base.getSchemaVersion("session_storage")).toBe(2);
-    expect(base.getSchemaVersion("persistent_memory")).toBe(2);
+    expect(base.getSchemaVersion("session_storage")).toBe(3);
+    expect(base.getSchemaVersion("persistent_memory")).toBe(3);
 
     mem.save({
       scope: "user:u1",

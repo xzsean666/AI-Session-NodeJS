@@ -21,19 +21,97 @@ import {
 import { parseDataUrl } from "./multimodal.js";
 import { ProviderManager } from "./provider-manager.js";
 
-function parseGeminiUsage(usageMetadata: any): Usage | undefined {
-  if (!usageMetadata) return undefined;
-  const candidatesTokens = usageMetadata.candidatesTokenCount;
-  const thoughtsTokens = usageMetadata.thoughtsTokenCount;
+function resolveLocalRef(
+  ref: string,
+  root: Record<string, unknown>
+): unknown {
+  if (!ref.startsWith("#/")) return undefined;
+  const segments = ref
+    .slice(2)
+    .split("/")
+    .map((s) => s.replace(/~1/g, "/").replace(/~0/g, "~"));
+  let cur: unknown = root;
+  for (const seg of segments) {
+    if (!cur || typeof cur !== "object" || !(seg in (cur as Record<string, unknown>))) {
+      return undefined;
+    }
+    cur = (cur as Record<string, unknown>)[seg];
+  }
+  return cur;
+}
+
+function sanitizeGeminiSchema(
+  schema: unknown,
+  root?: Record<string, unknown>,
+  activeRefs: Set<string> = new Set()
+): unknown {
+  if (Array.isArray(schema)) {
+    return schema.map((item) => sanitizeGeminiSchema(item, root, activeRefs));
+  }
+  if (!schema || typeof schema !== "object") {
+    return schema;
+  }
+  const src = schema as Record<string, unknown>;
+  const effectiveRoot = root ?? src;
+
+  if (typeof src.$ref === "string") {
+    const ref = src.$ref;
+    if (!activeRefs.has(ref)) {
+      const target = resolveLocalRef(ref, effectiveRoot);
+      if (target !== undefined) {
+        const nextRefs = new Set(activeRefs);
+        nextRefs.add(ref);
+        return sanitizeGeminiSchema(target, effectiveRoot, nextRefs);
+      }
+    }
+    return {};
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (
+      k === "$schema" ||
+      k === "additionalProperties" ||
+      k === "$id" ||
+      k === "$defs" ||
+      k === "definitions" ||
+      k === "$ref"
+    ) {
+      continue;
+    }
+    out[k] = sanitizeGeminiSchema(v, effectiveRoot, activeRefs);
+  }
+  return out;
+}
+
+function parseGeminiUsage(usageMetadata: unknown): Usage | undefined {
+  if (!usageMetadata || typeof usageMetadata !== "object") return undefined;
+  const u = usageMetadata as {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    thoughtsTokenCount?: number;
+    cachedContentTokenCount?: number;
+    totalTokenCount?: number;
+  };
+  const candidatesTokens = u.candidatesTokenCount;
+  const thoughtsTokens = u.thoughtsTokenCount;
+  const cachedTokens = u.cachedContentTokenCount;
   const completionTokens =
     candidatesTokens !== undefined || thoughtsTokens !== undefined
       ? (candidatesTokens ?? 0) + (thoughtsTokens ?? 0)
       : undefined;
-  return {
-    promptTokens: usageMetadata.promptTokenCount,
+  const usage: Usage = {
+    promptTokens: u.promptTokenCount,
     completionTokens,
-    totalTokens: usageMetadata.totalTokenCount,
+    totalTokens: u.totalTokenCount,
   };
+  if (typeof cachedTokens === "number") {
+    usage.cachedTokens = cachedTokens;
+  }
+  if (typeof thoughtsTokens === "number") {
+    usage.reasoningTokens = thoughtsTokens;
+  }
+  return usage;
 }
 
 function throwGeminiPayloadError(errorPayload: unknown, protocol: string): never {
@@ -212,6 +290,47 @@ export class GeminiProvider implements IProvider {
                     { url }
                   );
                 }
+              } else if (
+                item.type === "document" &&
+                (item as { source?: unknown }).source &&
+                typeof (item as { source?: unknown }).source === "object"
+              ) {
+                const src = (item as { source: { url?: string; data?: string; mimeType?: string } })
+                  .source;
+                if (src.data) {
+                  parts.push({
+                    inlineData: {
+                      mimeType: src.mimeType || "application/pdf",
+                      data: src.data,
+                    },
+                  });
+                } else if (src.url && /^https?:\/\//i.test(src.url)) {
+                  parts.push({
+                    fileData: {
+                      fileUri: src.url,
+                      mimeType: src.mimeType || "application/pdf",
+                    },
+                  });
+                }
+              } else if (
+                item.type === "audio" &&
+                (item as { source?: unknown }).source &&
+                typeof (item as { source?: unknown }).source === "object"
+              ) {
+                const src = (item as { source: { data?: string; format?: string; mimeType?: string } })
+                  .source;
+                if (src.data) {
+                  const parsed = parseDataUrl(src.data);
+                  parts.push({
+                    inlineData: {
+                      mimeType:
+                        parsed?.mimeType ||
+                        src.mimeType ||
+                        (src.format === "mp3" ? "audio/mpeg" : "audio/wav"),
+                      data: parsed ? parsed.data : src.data,
+                    },
+                  });
+                }
               } else if ("inlineData" in item) {
                 parts.push(item);
               }
@@ -282,6 +401,16 @@ export class GeminiProvider implements IProvider {
     }
     if (request.maxTokens !== undefined) {
       generationConfig.maxOutputTokens = request.maxTokens;
+    }
+    if (request.responseFormat && generationConfig.responseMimeType === undefined) {
+      generationConfig.responseMimeType = "application/json";
+      if (
+        request.responseFormat.type === "json_schema" &&
+        request.responseFormat.schema &&
+        generationConfig.responseSchema === undefined
+      ) {
+        generationConfig.responseSchema = sanitizeGeminiSchema(request.responseFormat.schema);
+      }
     }
 
     const reasoningSetting = resolveReasoningSetting(request.reasoning ?? this.config.reasoning);
@@ -442,6 +571,16 @@ export class GeminiProvider implements IProvider {
     }
     if (request.maxTokens !== undefined) {
       generationConfig.maxOutputTokens = request.maxTokens;
+    }
+    if (request.responseFormat && generationConfig.responseMimeType === undefined) {
+      generationConfig.responseMimeType = "application/json";
+      if (
+        request.responseFormat.type === "json_schema" &&
+        request.responseFormat.schema &&
+        generationConfig.responseSchema === undefined
+      ) {
+        generationConfig.responseSchema = sanitizeGeminiSchema(request.responseFormat.schema);
+      }
     }
 
     const reasoningSetting = resolveReasoningSetting(request.reasoning ?? this.config.reasoning);

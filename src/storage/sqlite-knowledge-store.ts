@@ -42,7 +42,14 @@ import {
   upsertTagDocument,
   upsertTagSource,
 } from "./sqlite-knowledge-tag.js";
-import { openSQLiteDatabase, runInTransaction, StatementCache } from "./sqlite-utils.js";
+import {
+  MAX_CACHED_STATEMENTS,
+  openSQLiteDatabase,
+  optimizeSQLite,
+  runInTransaction,
+  StatementCache,
+  type SQLiteFtsTokenizer,
+} from "./sqlite-utils.js";
 
 export interface SQLiteKnowledgeStoreOptions {
   /** Shared `DatabaseSync` instance (e.g. from `SQLiteStorage.getRawDatabase()`). */
@@ -51,6 +58,11 @@ export interface SQLiteKnowledgeStoreOptions {
   dbPath?: string;
   /** Whether `close()` should close the underlying database handle. */
   ownsConnection?: boolean;
+  /**
+   * Optional FTS5 tokenizer (`"unicode61"` default, or `"trigram"` for CJK/code substring matching).
+   * Applied when initializing new FTS5 virtual tables.
+   */
+  tokenizer?: SQLiteFtsTokenizer;
 }
 
 /**
@@ -68,12 +80,15 @@ export class SQLiteKnowledgeStore implements IKnowledgeStore {
   private readonly db: any;
   private readonly ownsConnection: boolean;
   private readonly stmtCache: StatementCache;
+  private readonly tokenizerOption?: SQLiteFtsTokenizer;
+  private ftsTokenizer: SQLiteFtsTokenizer = "unicode61";
   private hasKbFTS5 = false;
   private hasTagFTS5 = false;
   private initialized = false;
   private closed = false;
 
   constructor(options: SQLiteKnowledgeStoreOptions = {}) {
+    this.tokenizerOption = options.tokenizer;
     if (options.db) {
       this.db = options.db;
       this.ownsConnection = options.ownsConnection ?? false;
@@ -86,7 +101,7 @@ export class SQLiteKnowledgeStore implements IKnowledgeStore {
       );
     }
 
-    this.stmtCache = new StatementCache(this.db);
+    this.stmtCache = new StatementCache(this.db, MAX_CACHED_STATEMENTS);
     this.init();
   }
 
@@ -97,15 +112,42 @@ export class SQLiteKnowledgeStore implements IKnowledgeStore {
       runInTransaction: <T>(fn: () => T) => runInTransaction(this.db, fn),
       hasKbFTS5: this.hasKbFTS5,
       hasTagFTS5: this.hasTagFTS5,
+      ftsTokenizer: this.ftsTokenizer,
     };
   }
 
   init(): void {
     if (this.initialized) return;
-    const { hasKbFTS5, hasTagFTS5 } = initKnowledgeSchema(this.db, this.ownsConnection);
+    const { hasKbFTS5, hasTagFTS5, ftsTokenizer } = initKnowledgeSchema(
+      this.db,
+      this.ownsConnection,
+      this.tokenizerOption
+    );
     this.hasKbFTS5 = hasKbFTS5;
     this.hasTagFTS5 = hasTagFTS5;
+    this.ftsTokenizer = ftsTokenizer;
     this.initialized = true;
+  }
+
+  /**
+   * Rebuilds external-content FTS5 indices from base chunk tables.
+   */
+  rebuildFTS(): void {
+    runInTransaction(this.db, () => {
+      if (this.hasKbFTS5) {
+        this.db.exec("INSERT INTO ai_kb_fts(ai_kb_fts) VALUES('rebuild');");
+      }
+      if (this.hasTagFTS5) {
+        this.db.exec("INSERT INTO ai_tag_kb_fts(ai_tag_kb_fts) VALUES('rebuild');");
+      }
+    });
+  }
+
+  /**
+   * Runs `PRAGMA optimize;` to refresh query planner statistics.
+   */
+  optimize(): void {
+    optimizeSQLite(this.db);
   }
 
   close(): void {

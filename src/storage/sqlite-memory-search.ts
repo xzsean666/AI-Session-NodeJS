@@ -163,7 +163,7 @@ export function queryByKeywords(
       cutoff !== undefined
         ? `SELECT * FROM ai_memories WHERE id IN (${idPlaceholders}) AND status = 'active' AND (expires_at IS NULL OR expires_at > ?) AND created_at >= ? ORDER BY created_at DESC LIMIT ?`
         : `SELECT * FROM ai_memories WHERE id IN (${idPlaceholders}) AND status = 'active' AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at DESC LIMIT ?`;
-    const rowParams: any[] = [...candidateIds, now];
+    const rowParams: unknown[] = [...candidateIds, now];
     if (cutoff !== undefined) rowParams.push(cutoff);
     rowParams.push(limit);
     loadedRows.push(...(ctx.db.prepare(rowSql).all(...rowParams) as RawMemoryRow[]));
@@ -176,7 +176,7 @@ export function queryByKeywords(
         cutoff !== undefined
           ? `SELECT * FROM ai_memories WHERE id IN (${idPlaceholders}) AND status = 'active' AND (expires_at IS NULL OR expires_at > ?) AND created_at >= ?`
           : `SELECT * FROM ai_memories WHERE id IN (${idPlaceholders}) AND status = 'active' AND (expires_at IS NULL OR expires_at > ?)`;
-      const rowParams: any[] = [...slice, now];
+      const rowParams: unknown[] = [...slice, now];
       if (cutoff !== undefined) rowParams.push(cutoff);
       loadedRows.push(...(ctx.db.prepare(rowSql).all(...rowParams) as RawMemoryRow[]));
     }
@@ -209,10 +209,16 @@ export function queryByFTS(
   const { scope, tags, query } = options;
   if (!tags.length || !query.trim()) return [];
 
-  const words = sanitizeFtsQueryTokens(query);
+  const words =
+    ctx.ftsTokenizer === "trigram"
+      ? sanitizeFtsQueryTokens(query).filter((w) => w.length >= 3)
+      : sanitizeFtsQueryTokens(query);
   if (words.length === 0) return [];
 
-  const ftsMatch = words.map((w) => `"${w.replace(/"/g, '""')}"*`).join(" OR ");
+  const ftsMatch =
+    ctx.ftsTokenizer === "trigram"
+      ? words.map((w) => `"${w.replace(/"/g, '""')}"`).join(" OR ")
+      : words.map((w) => `"${w.replace(/"/g, '""')}"*`).join(" OR ");
   const limit = options.limit ?? 80;
   const now = options.now ?? Date.now();
   const cutoff =
@@ -229,13 +235,13 @@ export function queryByFTS(
     const firstPassSql = `
       SELECT m.*, f.rank_score
       FROM (
-        SELECT memory_id, bm25(ai_memories_fts) AS rank_score
+        SELECT rowid AS rid, bm25(ai_memories_fts) AS rank_score
         FROM ai_memories_fts
         WHERE ai_memories_fts MATCH ?
         ORDER BY rank_score ASC
         LIMIT ?
       ) f
-      CROSS JOIN ai_memories m ON m.id = f.memory_id
+      CROSS JOIN ai_memories m ON m.rowid = f.rid
       WHERE m.scope = ?
         AND m.status = 'active'
         AND (m.expires_at IS NULL OR m.expires_at > ?)
@@ -247,7 +253,7 @@ export function queryByFTS(
       ORDER BY f.rank_score ASC, m.created_at DESC
       LIMIT ?
     `;
-    const firstParams: any[] = [ftsMatch, batchSize, scope, now, ...tags];
+    const firstParams: unknown[] = [ftsMatch, batchSize, scope, now, ...tags];
     if (cutoff !== undefined) firstParams.push(cutoff);
     firstParams.push(limit);
 
@@ -259,7 +265,7 @@ export function queryByFTS(
     // in-scope matches (e.g. cross-tenant saturation starving this tenant's recall).
     const starvationThreshold = Math.min(limit, 8);
     if (collected.length < starvationThreshold && FTS_MAX_SCANNED_ROWS > batchSize) {
-      const widenedParams: any[] = [ftsMatch, FTS_MAX_SCANNED_ROWS, scope, now, ...tags];
+      const widenedParams: unknown[] = [ftsMatch, FTS_MAX_SCANNED_ROWS, scope, now, ...tags];
       if (cutoff !== undefined) widenedParams.push(cutoff);
       widenedParams.push(limit);
 
@@ -385,7 +391,7 @@ export function listMemories(
   filter: MemoryListFilter = {}
 ): MemoryRecord[] {
   const clauses: string[] = [];
-  const params: any[] = [];
+  const params: unknown[] = [];
   let joinTags = false;
 
   if (filter.scope) {
@@ -510,7 +516,7 @@ export function getMemoryStats(
   tag?: string
 ): MemoryStats {
   const clauses: string[] = [];
-  const params: any[] = [];
+  const params: unknown[] = [];
   let joinTags = false;
 
   if (scope) {

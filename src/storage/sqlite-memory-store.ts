@@ -22,6 +22,7 @@ import type {
   MemoryPruneResult,
 } from "./memory-storage-interface.js";
 import {
+  deleteMemoryFtsById,
   hydrateMemoryRow,
   IdfLruCache,
   initMemorySchema,
@@ -43,8 +44,10 @@ import {
 import {
   MAX_CACHED_STATEMENTS,
   openSQLiteDatabase,
+  optimizeSQLite,
   runInTransaction,
   StatementCache,
+  type SQLiteFtsTokenizer,
 } from "./sqlite-utils.js";
 
 export interface SQLiteMemoryStorageOptions {
@@ -54,6 +57,10 @@ export interface SQLiteMemoryStorageOptions {
   dbPath?: string;
   /** Whether this store owns and should close the DB connection on `close()`. */
   ownsConnection?: boolean;
+  /**
+   * Optional FTS5 tokenizer (`"unicode61"` default, or `"trigram"` for CJK/code substring matching).
+   */
+  tokenizer?: SQLiteFtsTokenizer;
 }
 
 /**
@@ -67,11 +74,14 @@ export class SQLiteMemoryStorage implements IMemoryStorage {
   private readonly ownsConnection: boolean;
   private readonly stmtCache: StatementCache;
   private readonly idfCache = new IdfLruCache(MAX_IDF_CACHE_ENTRIES, MAX_IDF_KEYWORDS_PER_ENTRY);
+  private readonly tokenizerOption?: SQLiteFtsTokenizer;
+  private ftsTokenizer: SQLiteFtsTokenizer = "unicode61";
   private hasFTS5 = false;
   private initialized = false;
   private closed = false;
 
   constructor(options: SQLiteMemoryStorageOptions = {}) {
+    this.tokenizerOption = options.tokenizer;
     if (options.db) {
       this.db = options.db;
       this.dbPath = options.dbPath;
@@ -105,6 +115,7 @@ export class SQLiteMemoryStorage implements IMemoryStorage {
       db: this.db,
       getStatement: (sql: string) => this.stmtCache.get(sql),
       hasFTS5: this.hasFTS5,
+      ftsTokenizer: this.ftsTokenizer,
       idfCache: this.idfCache,
     };
   }
@@ -115,8 +126,13 @@ export class SQLiteMemoryStorage implements IMemoryStorage {
 
   init(): void {
     if (this.initialized) return;
-    const { hasFTS5 } = initMemorySchema(this.db, this.ownsConnection);
+    const { hasFTS5, ftsTokenizer } = initMemorySchema(
+      this.db,
+      this.ownsConnection,
+      this.tokenizerOption
+    );
     this.hasFTS5 = hasFTS5;
+    this.ftsTokenizer = ftsTokenizer;
     this.initialized = true;
   }
 
@@ -288,13 +304,7 @@ export class SQLiteMemoryStorage implements IMemoryStorage {
 
     if (hardDelete) {
       this.runInTransaction(() => {
-        if (this.hasFTS5) {
-          try {
-            this.getStatement("DELETE FROM ai_memories_fts WHERE memory_id = ?").run(id);
-          } catch {
-            // ignore
-          }
-        }
+        deleteMemoryFtsById(this.getContext(), id);
         this.getStatement("DELETE FROM ai_memories WHERE id = ?").run(id);
       });
       this.idfCache.clear();
@@ -449,26 +459,14 @@ export class SQLiteMemoryStorage implements IMemoryStorage {
           delTagLink.run(id, scope, tag);
           affected++;
         } else if (hardDelete) {
-          if (this.hasFTS5) {
-            try {
-              this.getStatement("DELETE FROM ai_memories_fts WHERE memory_id = ?").run(id);
-            } catch {
-              // ignore
-            }
-          }
+          deleteMemoryFtsById(this.getContext(), id);
           this.getStatement("DELETE FROM ai_memories WHERE id = ?").run(id);
           affected++;
         } else {
           this.getStatement(
             "UPDATE ai_memories SET status = 'deleted', updated_at = ? WHERE id = ?"
           ).run(Date.now(), id);
-          if (this.hasFTS5) {
-            try {
-              this.getStatement("DELETE FROM ai_memories_fts WHERE memory_id = ?").run(id);
-            } catch {
-              // ignore
-            }
-          }
+          deleteMemoryFtsById(this.getContext(), id);
           affected++;
         }
       }
@@ -509,22 +507,13 @@ export class SQLiteMemoryStorage implements IMemoryStorage {
       const updateStmt = this.getStatement(
         "UPDATE ai_memories SET status = 'archived', updated_at = ? WHERE id = ?"
       );
-      const delFts = this.hasFTS5
-        ? this.getStatement("DELETE FROM ai_memories_fts WHERE memory_id = ?")
-        : null;
       const eventStmt = this.getStatement(
         "INSERT INTO ai_memory_events (memory_id, scope, action, detail, created_at) VALUES (?, ?, 'prune', ?, ?)"
       );
 
       for (const { id } of candidates) {
         updateStmt.run(now, id);
-        if (delFts) {
-          try {
-            delFts.run(id);
-          } catch {
-            // ignore
-          }
-        }
+        deleteMemoryFtsById(this.getContext(), id);
         eventStmt.run(id, scope, `Auto-pruned tag "${tag}" exceeding maxEntries=${safeMax}`, now);
         archivedIds.push(id);
       }
@@ -563,6 +552,42 @@ export class SQLiteMemoryStorage implements IMemoryStorage {
       detail: r.detail ?? undefined,
       createdAt: r.created_at,
     }));
+  }
+
+  /**
+   * Prunes old `ai_memory_events` audit rows by age and/or total retention cap
+   * so the events table cannot grow unbounded over time.
+   */
+  pruneEvents(options: { olderThanMs?: number; maxEvents?: number } = {}): number {
+    return this.runInTransaction(() => {
+      let deleted = 0;
+      if (options.olderThanMs !== undefined) {
+        const info = this.getStatement(
+          "DELETE FROM ai_memory_events WHERE created_at < ?"
+        ).run(options.olderThanMs) as { changes?: number };
+        deleted += Number(info.changes ?? 0);
+      }
+      if (options.maxEvents !== undefined && Number.isFinite(options.maxEvents)) {
+        const keep = Math.max(0, Math.floor(options.maxEvents));
+        const info = this.getStatement(`
+          DELETE FROM ai_memory_events
+          WHERE id NOT IN (
+            SELECT id FROM ai_memory_events
+            ORDER BY id DESC
+            LIMIT ?
+          )
+        `).run(keep) as { changes?: number };
+        deleted += Number(info.changes ?? 0);
+      }
+      return deleted;
+    });
+  }
+
+  /**
+   * Runs `PRAGMA optimize;` to refresh query planner statistics.
+   */
+  optimize(): void {
+    optimizeSQLite(this.db);
   }
 
   rebuildFTS(): void {

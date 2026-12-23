@@ -39,8 +39,8 @@ AIClient（配置 Provider、存储、缓存、全局记忆、hooks）
 
 | 运行环境 | 导入入口 | 特点 |
 | --- | --- | --- |
-| Node.js 后端（推荐） | `import { ... } from "ai-session"` | 含 `AIClient`、`SQLiteStorage`、`SQLiteKnowledgeStore`、`SQLiteMemoryStorage`、`nodeKnowledgeFsAdapter`、`MemoryManager` |
-| Cloudflare Workers / Deno / Edge / 纯自定义存储 | `import { ... } from "ai-session/core"` | **零 Node 内置依赖**（无 `node:fs` / `node:sqlite` / `node:crypto`），直接导出 `Session`、`MemoryStorage`、`D1Storage`、`RedisStorage`、`PostgresStorage`、`LoadBalancedProvider` 等 |
+| Node.js 后端（推荐） | `import { ... } from "ai-session"` | 含 `AIClient`、`SQLiteStorage`、`SQLiteKnowledgeStore`、`SQLiteMemoryStorage`、`nodeKnowledgeFsAdapter`、`nodeMemoryFsMirrorAdapter` |
+| Cloudflare Workers / Deno / Edge / 纯自定义存储 | `import { ... } from "ai-session/core"` | **零 Node 内置依赖**（无 `node:fs` / `node:sqlite` / `node:crypto`），直接导出 `Session`、`MemoryManager`、`MemoryStorage`、`D1Storage`、`RedisStorage`、`PostgresStorage`、`LoadBalancedProvider` 等 |
 
 ### 安装与环境要求
 
@@ -89,8 +89,8 @@ pnpm add git+https://github.com/xzsean666/AI-Session-NodeJS.git
 5. **启用持久记忆时，退出前优先 `await ai.closeAsync()`**：异步记忆提取在后台串行队列写入；同步 `ai.close()` 会取消待处理的镜像导出定时器，不会等待队列排空。单次测试/断言前可 `await session.flushMemory()` 或 `await ai.flushMemory()`。
 6. **共享记忆默认禁止写入**：`shared:*` / `org:*` / `project:*` / `team:*` 标签默认可按需读，但 `allowSharedWrite` 默认 `false`。需要写入共享记忆时必须显式设置 `allowSharedWrite: true`。
 7. **`inline` 记忆模式下不要依赖响应缓存**：SDK 会在 `inline` 记忆请求上自动强制 `noCache: true` 以避免缓存旧的隐藏提取块。
-8. **`chatJson()` 不要把 Schema 拼接到 user 消息文本里**：把 Schema 传给 `options.schema`，SDK 会将其作为临时指令注入并在失败时自动回滚，保证持久化历史干净。
-9. **在 `ai-session/core` 中使用知识库**：`core` 已直接导出 `KnowledgeService`、`InMemoryKnowledgeStore`、`IKnowledgeStore`（纯内存/无 `node:fs`）；如需本地目录扫描请在 Node 入口 `"ai-session"` 使用或显式注入 `fsAdapter`。
+8. **`chatJson()` 不要把 Schema 拼接到 user 消息文本里**：把 Schema 传给 `options.schema`，SDK 会自动转换为原生 `responseFormat`（OpenAI 兼容 `json_schema` / Gemini `responseSchema`）并作为临时指令注入，失败时自动回滚，保证持久化历史干净。支持 `schemaName`、`strict`（默认 `false`）与 `structuredOutput: "auto" | "none"`。
+9. **在 `ai-session/core` 中使用知识库与记忆编排**：`core` 已直接导出 `KnowledgeService`、`InMemoryKnowledgeStore`、`IKnowledgeStore` 以及零 `node:*` 依赖的 `MemoryManager`；如需本地目录同步或 `mirrorDir` 落盘，请在 Node 入口 `"ai-session"` 使用或显式调用 `KnowledgeService.registerFsAdapter()` / `MemoryManager.registerFsMirrorAdapter()`。
 10. **排查 `reasoning` 内容**：`OpenAICompatibleProvider.chat()` 不会在 `content` 为空时把 `reasoning_content` 拷贝进 `content`；请单独读取 `result.reasoning`。
 11. **多实例并发写冲突**：同进程多个 `Session` 实例共享同一 `storage` 时会自动通过 WeakMap 键控锁串行化并按版本刷新；跨进程/多副本并发修改同一会话时，内置存储适配器通过 `compareAndSwapSession` 抛出 `ConflictError`（并自动丢弃本地过期缓存，下次调用重新加载最新状态）。
 12. **长会话注意调大 `maxContextTokens`**：默认 `4096` 偏小，使用 128k–200k 上下文模型时建议在 `contextOptions.maxContextTokens` 中显式调大。

@@ -5,8 +5,9 @@ import type {
   MemoryRecord,
   MemoryStatus,
 } from "../types/memory.js";
+import { applySQLitePragmas, normalizeFtsTokenizer, type SQLiteFtsTokenizer } from "./sqlite-utils.js";
 
-export const MEMORY_SCHEMA_VERSION = 2;
+export const MEMORY_SCHEMA_VERSION = 3;
 export const MAX_IDF_CACHE_ENTRIES = 2048;
 export const MAX_IDF_KEYWORDS_PER_ENTRY = 1024;
 
@@ -37,6 +38,7 @@ export interface MemoryStoreContext {
   readonly db: any;
   readonly getStatement: (sql: string) => any;
   readonly hasFTS5: boolean;
+  readonly ftsTokenizer: SQLiteFtsTokenizer;
   readonly idfCache: IdfLruCache;
 }
 
@@ -118,6 +120,20 @@ export function buildFtsKeywordsText(summary: string, keywords: string[]): strin
   return Array.from(set).join(" ");
 }
 
+export function deleteMemoryFtsById(
+  ctx: Pick<MemoryStoreContext, "getStatement" | "hasFTS5">,
+  id: string
+): void {
+  if (!ctx.hasFTS5) return;
+  try {
+    ctx.getStatement(
+      "DELETE FROM ai_memories_fts WHERE rowid = (SELECT rowid FROM ai_memories WHERE id = ?)"
+    ).run(id);
+  } catch {
+    // gracefully ignore FTS delete failures
+  }
+}
+
 export function syncMemoryFtsRow(
   ctx: Pick<MemoryStoreContext, "getStatement" | "hasFTS5">,
   id: string,
@@ -128,12 +144,16 @@ export function syncMemoryFtsRow(
 ): void {
   if (!ctx.hasFTS5) return;
   try {
-    ctx.getStatement("DELETE FROM ai_memories_fts WHERE memory_id = ?").run(id);
+    const row = ctx.getStatement("SELECT rowid AS rid FROM ai_memories WHERE id = ?").get(id) as
+      | { rid: number }
+      | undefined;
+    if (!row) return;
+    ctx.getStatement("DELETE FROM ai_memories_fts WHERE rowid = ?").run(row.rid);
     if (status === "active") {
       const keywordsText = buildFtsKeywordsText(summary, keywords);
       ctx.getStatement(
-        "INSERT INTO ai_memories_fts (summary, keywords_text, memory_id, scope) VALUES (?, ?, ?, ?)"
-      ).run(summary, keywordsText, id, scope);
+        "INSERT INTO ai_memories_fts (rowid, summary, keywords_text, memory_id, scope) VALUES (?, ?, ?, ?, ?)"
+      ).run(row.rid, summary, keywordsText, id, scope);
     }
   } catch {
     // gracefully ignore FTS sync failures
@@ -149,11 +169,11 @@ export function rebuildMemoryFts(
   runInTransaction(() => {
     ctx.db.exec("DELETE FROM ai_memories_fts;");
     const rows = ctx.db
-      .prepare("SELECT id, scope, summary, keywords_json FROM ai_memories WHERE status = 'active'")
-      .all() as Array<{ id: string; scope: string; summary: string; keywords_json: string }>;
+      .prepare("SELECT rowid AS rid, id, scope, summary, keywords_json FROM ai_memories WHERE status = 'active'")
+      .all() as Array<{ rid: number; id: string; scope: string; summary: string; keywords_json: string }>;
 
     const insertFts = ctx.getStatement(
-      "INSERT INTO ai_memories_fts (summary, keywords_text, memory_id, scope) VALUES (?, ?, ?, ?)"
+      "INSERT INTO ai_memories_fts (rowid, summary, keywords_text, memory_id, scope) VALUES (?, ?, ?, ?, ?)"
     );
 
     for (const r of rows) {
@@ -164,7 +184,7 @@ export function rebuildMemoryFts(
       } catch {
         keywords = [];
       }
-      insertFts.run(r.summary, buildFtsKeywordsText(r.summary, keywords), r.id, r.scope);
+      insertFts.run(r.rid, r.summary, buildFtsKeywordsText(r.summary, keywords), r.id, r.scope);
     }
   });
 }
@@ -229,19 +249,13 @@ export function hydrateMemoryRow(
   };
 }
 
-export function initMemorySchema(db: any, ownsConnection: boolean): { hasFTS5: boolean } {
-  try {
-    if (ownsConnection) {
-      db.exec("PRAGMA journal_mode = WAL;");
-      db.exec("PRAGMA busy_timeout = 5000;");
-      db.exec("PRAGMA synchronous = NORMAL;");
-      db.exec("PRAGMA cache_size = -64000;");
-      db.exec("PRAGMA temp_store = MEMORY;");
-    }
-    db.exec("PRAGMA foreign_keys = ON;");
-  } catch {
-    // ignore unsupported pragmas
-  }
+export function initMemorySchema(
+  db: any,
+  ownsConnection: boolean,
+  tokenizer?: SQLiteFtsTokenizer
+): { hasFTS5: boolean; ftsTokenizer: SQLiteFtsTokenizer } {
+  const ftsTokenizer = normalizeFtsTokenizer(tokenizer);
+  applySQLitePragmas(db, ownsConnection);
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS ai_memories (
@@ -317,7 +331,8 @@ export function initMemorySchema(db: any, ownsConnection: boolean): { hasFTS5: b
         summary,
         keywords_text,
         memory_id UNINDEXED,
-        scope UNINDEXED
+        scope UNINDEXED,
+        tokenize='${ftsTokenizer}'
       );
     `);
     hasFTS5 = true;
@@ -344,5 +359,5 @@ export function initMemorySchema(db: any, ownsConnection: boolean): { hasFTS5: b
     // ignore if restricted
   }
 
-  return { hasFTS5 };
+  return { hasFTS5, ftsTokenizer };
 }

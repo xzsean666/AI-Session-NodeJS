@@ -11,8 +11,8 @@
 
 | Entrypoint | Source | Node Built-ins | Key Exports |
 | --- | --- | --- | --- |
-| `ai-session` | `src/index.ts` | `node:sqlite`, `node:fs`, `node:path`, `node:module`, `node:crypto` | Everything below + `AIClient`, `SQLiteStorage`, `SQLiteKnowledgeStore`, `SQLiteMemoryStorage`, `nodeKnowledgeFsAdapter`, `MemoryManager` (auto-registers `nodeKnowledgeFsAdapter` on `KnowledgeService`) |
-| `ai-session/core` | `src/core.ts` | **NONE** | `VERSION`, all types/errors (incl. `types/knowledge`), `MemoryStorage`, `CachedStorage`, `RedisStorage`, `D1Storage`, `PostgresStorage`, `InMemoryMemoryStorage`, `InMemoryKnowledgeStore`, `IKnowledgeStore`, `KnowledgeService`, pure memory modules (`tag-utils`, `memory-stream-filter`, `memory-extractor`, `memory-retriever`), pure knowledge helpers (`chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`, `query-utils`), all providers + `LoadBalancedProvider` + `normalizeEndpointTargets` + multimodal helpers (`parseDataUrl`, `bytesToBase64`, `createImagePart`), zero-dependency MCP adapter (`fromMcpClient`), `ResponseCache` + `CachedProvider`, `ContextManager` + `pruneHistoricalImages` + `defaultTokenEstimator` + `summarizeConversation`, `Session`, `session-helpers`, `SessionStream` |
+| `ai-session` | `src/index.ts` | `node:sqlite`, `node:fs`, `node:path`, `node:module`, `node:crypto` | Everything below + `AIClient`, `SQLiteStorage`, `SQLiteKnowledgeStore`, `SQLiteMemoryStorage`, `nodeKnowledgeFsAdapter`, `nodeMemoryFsMirrorAdapter` (auto-registers both Node FS adapters) |
+| `ai-session/core` | `src/core.ts` | **NONE** | `VERSION`, all types/errors (incl. `types/knowledge`), `MemoryStorage`, `CachedStorage`, `RedisStorage`, `D1Storage`, `D1MemoryStorage`, `D1KnowledgeStore`, `PostgresStorage`, `PostgresMemoryStorage`, `PostgresKnowledgeStore`, `IAsyncKnowledgeStore`, `InMemoryMemoryStorage`, `InMemoryKnowledgeStore`, `IKnowledgeStore`, `KnowledgeService`, `MemoryManager` + `computeMemoryContentHash` + `MemoryFsMirrorAdapter` type + pure memory modules (`tag-utils`, `memory-stream-filter`, `memory-extractor`, `memory-retriever`), pure knowledge helpers (`chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`, `query-utils`), all providers (`OpenAICompatibleProvider` incl. `apiMode: "responses"`, `AnthropicProvider`, `GeminiProvider`, `LoadBalancedProvider`, `normalizeEndpointTargets`) + multimodal helpers (`parseDataUrl`, `bytesToBase64`, `createImagePart`, `createDocumentPart`, `createAudioPart`), zero-dependency MCP adapter (`fromMcpClient`), `ResponseCache` + `CachedProvider`, `ContextManager` + `pruneHistoricalImages` + `defaultTokenEstimator` + `summarizeConversation`, `Session`, `session-helpers`, `SessionStream` |
 
 Constraints:
 - `engines.node`: `>=20.0.0`
@@ -20,7 +20,7 @@ Constraints:
 - Zero runtime dependencies.
 - `AIClient` logs a warning (`logger.warn`) and falls back to `MemoryStorage` / `InMemoryKnowledgeStore` / `InMemoryMemoryStorage` if `SQLiteStorage` initialization fails (e.g. Edge runtimes).
 - npm package excludes `dist/**/*.map` (`"files": ["dist", "!dist/**/*.map"]`) to keep install size minimal.
-- `ai-session/core` does **not** export `AIClient`, `SQLiteStorage`, `SQLiteKnowledgeStore`, `SQLiteMemoryStorage`, `nodeKnowledgeFsAdapter`, or `MemoryManager`.
+- `ai-session/core` does **not** export `AIClient`, `SQLiteStorage`, `SQLiteKnowledgeStore`, `SQLiteMemoryStorage`, `nodeKnowledgeFsAdapter`, or `nodeMemoryFsMirrorAdapter`.
 
 ---
 
@@ -56,6 +56,7 @@ interface AIClientOptions {
   sessionAffinity?: boolean;               // enables LoadBalancedProvider + session pinning
   maxPinnedSessions?: number;              // default: 10000
   reasoning?: ReasoningSetting;            // client default reasoning mode
+  cacheControl?: boolean;                  // default explicit prompt caching breakpoints (system + tools)
   memory?: boolean | MemoryConfig;         // default: disabled until enabled or ai.memory accessed
   knowledge?: boolean | KnowledgeConfig;   // default: lazy dual-pool KnowledgeService sharing SQLite DB
   hooks?: AIClientHooks;                   // fail-open
@@ -95,7 +96,10 @@ interface SessionOptions {
   reasoning?: ReasoningSetting;
   memory?: boolean | string[] | SessionMemoryOptions;
   tools?: ToolSpec[];                      // ToolDefinition & { execute?: ToolHandler }
-  maxToolRounds?: number;                  // default: 5 (applies to chat() only)
+  maxToolRounds?: number;                  // default: 5
+  parallelToolCalls?: boolean;             // default: true (results always appended in call order)
+  toolTimeoutMs?: number;                  // optional per-tool execution timeout
+  cacheControl?: boolean;                  // optional explicit prompt caching breakpoint (e.g. Anthropic)
   optimisticLocking?: boolean;             // default: true (uses compareAndSwapSession when supported)
   persistToolsOnError?: boolean;           // default: true (keeps executed tool history if later round fails)
   hooks?: AIClientHooks;
@@ -107,16 +111,22 @@ interface SessionChatOptions {
   maxTokens?: number;
   signal?: AbortSignal;
   reasoning?: ReasoningSetting;
+  cacheControl?: boolean;                  // per-turn override for prompt caching breakpoints
   tools?: ToolSpec[];                      // overrides session default tools
   toolChoice?: ToolChoice;                 // "auto" | "none" | "required" | { name: string }
   maxToolRounds?: number;                  // overrides session default (5)
+  parallelToolCalls?: boolean;             // per-turn override (default: true)
+  toolTimeoutMs?: number;                  // per-turn override
   autoExecuteTools?: boolean;              // default: false (opt-in multi-round tool loop in chatStream()/stream())
   persistToolsOnError?: boolean;           // per-turn override
   customOptions?: Record<string, unknown>;
 }
 
 interface SessionJsonOptions<T = unknown> extends SessionChatOptions {
-  schema?: Record<string, unknown>;        // ephemeral guidance (never persisted)
+  schema?: Record<string, unknown>;        // ephemeral guidance + native responseFormat when supported
+  schemaName?: string;                     // default: "response"
+  strict?: boolean;                        // default: false (OpenAI json_schema strict mode)
+  structuredOutput?: "auto" | "none";      // default: "auto"
   validate?: (data: unknown) => T;         // Zod/Valibot compatible
   maxParseRetries?: number;                // default: 1
 }
@@ -127,7 +137,10 @@ Return types:
   - `SessionChatResult`: `{ message, content, reasoning?, toolCalls?, toolRounds?, stopReason?, usage?, compacted?, cached?, target?, raw? }`
   - Auto-executes tool loops when tools define `execute` (bounded by `maxToolRounds`).
 - `chatJson<T>(input: MessageInput, options?: SessionJsonOptions<T>): Promise<SessionJsonResult<T>>`
-  - Adds `data: T`. Uses `response_format: { type: "json_object" }` on `openai` when unset. Supports objects, arrays, and primitive JSON values via `parseTolerantJson()`, enforces `noCache: true`, skips inline memory prompt injection, and does not implicitly inherit `defaultTools`. Rolls back all messages/state added during the call if all attempts fail.
+  - Adds `data: T`. Passes native `responseFormat` (`json_schema` / `json_object`) to providers when `structuredOutput !== "none"` — OpenAI-compatible (regardless of custom protocol name) emits `response_format`, Gemini emits `responseMimeType: "application/json"` + sanitized `responseSchema`. Supports objects, arrays, and primitive JSON values via `parseTolerantJson()`, enforces `noCache: true`, skips inline memory prompt injection, and does not implicitly inherit `defaultTools`. Rolls back all messages/state added during the call if all attempts fail.
+- `Usage`: `{ promptTokens?, completionTokens?, totalTokens?, cachedTokens?, cacheCreationTokens?, reasoningTokens? }` — preserved across OpenAI (chat/stream), Anthropic (chat/stream), and Gemini, and forwarded to `createOTelHooks()`.
+- `ContextManager`: includes dynamic EMA token usage calibration (`recordActualUsage(estimated, actual, sessionKey?)`, `getCalibrationFactor(sessionKey?)`, clamped `[0.5, 2.5]`), automatically updated by `Session.chat()`, `Session.chatJson()`, and `Session.stream()`.
+- `CachedStorage`: accepts optional `logger?: Logger` in `StorageCacheOptions` (replaces direct `console.warn` on CAS fallback).
 - `chatStream(input: MessageInput, options?: SessionChatOptions): Promise<AsyncIterable<ProviderChunkResponse>>`
   - Assembles streaming tool-call deltas into `chunk.toolCalls` on completion; does **NOT** auto-execute tools unless `autoExecuteTools: true` is passed (which runs bounded rounds and emits `chunk.toolEvent` for `call`/`result` while streaming text deltas).
   - Handles early `break`/`return` cleanly via `finally` and session `opLock`.
@@ -290,14 +303,19 @@ Custom persistence: implement `IMemoryStorage` (`src/storage/memory-storage-inte
 
 | Class | Constructor Options | Notes |
 | --- | --- | --- |
-| `SQLiteStorage` | `{ dbPath?: string }` (default `"./data/ai-session.db"`, or `":memory:"`) | Node >= 22.5, WAL; tables: `ai_sessions`, `ai_session_messages`, `ai_schema_migrations` |
-| `SQLiteKnowledgeStore` | `{ db?, dbPath?, ownsConnection? }` | Dual-pool isolated tables: `ai_kb_*` (+ `ai_kb_fts`) and `ai_tag_kb_*` (+ `ai_tag_kb_fts`), `ai_schema_migrations` (`knowledge_storage` v1) |
+| `SQLiteStorage` | `{ dbPath?: string }` (default `"./data/ai-session.db"`, or `":memory:"`) | Node >= 22.5, WAL + `mmap_size=256MB`; `session_storage` v3: dedicated `version` column, cascading FK on `ai_session_messages` (single source of truth, no legacy fallback), prefix-fingerprint fast-path sync; helpers: `pruneInactiveSessions()`, `getStorageStats()`, `checkpoint()`, `optimize()`, `vacuum()` |
+| `SQLiteKnowledgeStore` | `{ db?, dbPath?, ownsConnection?, tokenizer?: "unicode61" \| "trigram" }` | Dual-pool isolated tables with cascading FKs & **external-content FTS5 + triggers**: `ai_kb_*` (+ `ai_kb_fts`) and `ai_tag_kb_*` (+ `ai_tag_kb_fts`), `ai_schema_migrations` (`knowledge_storage` v2); helpers: `rebuildFTS()`, `optimize()` |
+| `SQLiteMemoryStorage` | `{ db?, dbPath?, ownsConnection?, tokenizer?: "unicode61" \| "trigram" }` | Dual-index (`ai_memory_keywords` + `rowid`-aligned `ai_memories_fts`), `ai_schema_migrations` (`persistent_memory` v3); helpers: `pruneEvents({ olderThanMs?, maxEvents? })`, `optimize()`, `rebuildFTS()` |
 | `InMemoryKnowledgeStore` | none | Runtime-agnostic dual-pool in-memory store (`ai-session/core`) |
 | `MemoryStorage` | none | In-memory Map |
-| `CachedStorage` | `(underlying: IStorage, { ttlMs?: 600000, maxSessions?: 500 })` | L1 LRU with write-through ordering; `AIClient` unwraps it automatically for SQLite companion stores |
+| `CachedStorage` | `(underlying: IStorage, { ttlMs?: 600000, maxSessions?: 500, logger?: Logger })` | L1 LRU with write-through ordering; `AIClient` unwraps it automatically for SQLite companion stores |
 | `RedisStorage` | `(client: RedisLikeClient, { prefix?: "ai-session", ttlSeconds?: 0, flavor?: "auto" \| "ioredis" \| "node-redis", clusterSafeHashTag?: false })` | Uses per-user Set index (no `KEYS` scan), batched `MGET` (500/batch), Lua `EVAL` atomic CAS & update, and optional `{userId}` hash tags for Redis Cluster |
-| `D1Storage` | `(db: D1LikeDatabase, { tableName?: "ai_sessions" })` | Call `await d1Storage.init()` before use |
-| `PostgresStorage` | `(pool: PgLikePool, { tableName?: "ai_sessions" })` | `JSONB` + parameterized queries; call `await pgStorage.init()` before use |
+| `D1Storage` | `(db: D1LikeDatabase, { tableName?: "ai_sessions", messagesTableName? })` | Call `await d1Storage.init()` before use; dedicated `version` column, normalized `*_messages` table (single source of truth, FK cascade), `batch()` atomicity, `appendMessages()`, `getMessageRowCount()`, `pruneInactiveSessions()` |
+| `D1MemoryStorage` | `(db: D1LikeDatabase)` | Pure runtime-agnostic (`ai-session/core`) Cloudflare D1 `IMemoryStorage` mirroring `SQLiteMemoryStorage` v3 (`ai_memories*`, optional `ai_memories_fts` + `LIKE` fallback, `pruneEvents()`, `rebuildFTS()`) |
+| `D1KnowledgeStore` | `(db: D1LikeDatabase)` | Pure runtime-agnostic (`ai-session/core`) dual-pool D1 `IAsyncKnowledgeStore` (`ai_kb_*` + `ai_tag_kb_*`, cascading FKs, external-content FTS5 triggers + `LIKE` fallback) |
+| `PostgresStorage` | `(pool: PgLikePool, { tableName?: "ai_sessions", messagesTableName? })` | Call `await pgStorage.init()` before use; dedicated `version BIGINT` column, normalized `JSONB` `*_messages` table (single source of truth, FK cascade), optional `pool.connect()` transactions, `appendMessages()`, `getMessageRowCount()`, `pruneInactiveSessions()`, `ANY($2)` batch load |
+| `PostgresMemoryStorage` | `(pool: PgLikePool)` | Pure runtime-agnostic (`ai-session/core`) PostgreSQL `IMemoryStorage` (`JSONB`, generated `tsvector` + `GIN`, `pruneEvents()`) |
+| `PostgresKnowledgeStore` | `(pool: PgLikePool)` | Pure runtime-agnostic (`ai-session/core`) dual-pool PostgreSQL `IAsyncKnowledgeStore` (`ai_kb_*` + `ai_tag_kb_*`, generated `tsvector` + `GIN`, `ILIKE` fallback) |
 
 ### 7.3 `ContextManagerOptions` (`src/context/context-manager.ts`)
 - `maxContextTokens`: `4096`

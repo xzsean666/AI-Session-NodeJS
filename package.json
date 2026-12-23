@@ -15,7 +15,8 @@
       "types": "./dist/core.d.ts",
       "import": "./dist/core.mjs",
       "require": "./dist/core.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "sideEffects": [
     "./dist/index.js",

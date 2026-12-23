@@ -14,6 +14,45 @@ DONE
 
 ## Completed
 
+### 四项非阻塞边界全量升级（2026-12-23）
+- **外部存储全生态对齐**：新增零依赖纯 runtime-agnostic `PostgresMemoryStorage`（`JSONB` + 生成式 `tsvector` + `GIN`）、`IAsyncKnowledgeStore` 接口、`D1KnowledgeStore`（真 `node:sqlite` 引擎实测通过）与 `PostgresKnowledgeStore`，全部导出于 `ai-session` 与 `ai-session/core`。
+- **协议与多模态扩展**：新增 OpenAI **Responses API**（[src/provider/openai-responses.ts](../../src/provider/openai-responses.ts)，`apiMode: "responses"` 支持 `chat` 与流式 SSE）；`MessageContentPart` 新增 `DocumentContentPart`（PDF/文档）与 `AudioContentPart`（`createDocumentPart` / `createAudioPart` 跨三大 Provider 翻译）；`AnthropicProvider` 新增历史倒数第二轮 `cache_control: { type: "ephemeral" }` 断点。
+- **测试与静态检查**：新增 [test/storage/d1-knowledge-real-sqlite.test.ts](../../test/storage/d1-knowledge-real-sqlite.test.ts) 与 [test/integration/protocol-and-stores-upgrade.test.ts](../../test/integration/protocol-and-stores-upgrade.test.ts)（已移除 `.github/workflows/ci.yml` 中未实际连接的空转 PG/Redis 容器以保持 CI 高效）。
+- **代码严格度与模块化**：清理 30+ 处 `any` 并将 `eslint.config.mjs` 的 `@typescript-eslint/no-explicit-any` 升至 `"warn"`；抽离 [src/provider/load-balancer-targets.ts](../../src/provider/load-balancer-targets.ts)（`load-balanced-provider.ts` 908 → 789 行）与 [src/memory/memory-export.ts](../../src/memory/memory-export.ts)（`memory-manager.ts` 1012 → 980 行）。
+
+### 高性价比收尾优化（无内置 Embedding，2026-12-23）
+- **工具超时真取消**：`runWithOptionalTimeout()`（[src/session/session-helpers.ts](../../src/session/session-helpers.ts)）为每个工具创建独立 `AbortController` 并与父 `signal` 联动，超时时主动 `abort()` 传递给 `execute()` 的 `context.signal`。
+- **全链路 Token 校准复用**：抽取 `estimatePromptTokens()`，`chat()`、`chatJson()` 与 `stream()`/`chatStream()` 全部在收到 `usage.promptTokens` 后回写 `ContextManager.recordActualUsage()`。
+- **Prompt Caching 对称性与强化**：`AIClientOptions` 新增顶层 `cacheControl?: boolean`；`AnthropicProvider` 在 `cacheControl: true` 时同步为最后一个 tool 定义注入 `cache_control: { type: "ephemeral" }`。
+- **Gemini `$ref` 内联展开**：`sanitizeGeminiSchema()` 支持安全展开本地 `#/$defs/...` 与 `#/definitions/...` 引用（含环检测）。
+- **`node -e` 兼容修复**：`loadNodeSqlite()` 检查 `path.isAbsolute(__filename)`，修复 `node -e` 中 `__filename === "[eval]"` 导致的 `createRequire` 报错。
+- **文档全面同步**：更新 `README.md`、`README.zh-CN.md`（修正过期 `system: { path }` 描述）、`docs/AI/ARCHITECTURE.md`、`docs/AI/AI_REFERENCE.md` 与 `test/integration/comprehensive-upgrade.test.ts`。
+
+### 移除存储历史包袱（2026-12-23）
+- 移除 `SQLiteStorage`、`D1Storage`、`PostgresStorage` 中的旧版 `ALTER TABLE` / `PRAGMA table_info` / `json_extract` 迁移垫片、`DROP INDEX IF EXISTS idx_ai_session_messages_lookup` 与 `appendMessages()` 的 `migratedLegacy` 分支；统一以规范化 `*_messages` 表作为唯一消息真相来源。
+- 更新 [test/integration/otel-and-message-rows.test.ts](../../test/integration/otel-and-message-rows.test.ts) 与 [docs/AI/AI_REFERENCE.md](AI_REFERENCE.md)。
+
+### D1 / Postgres 分布式与边缘存储对等升级（2026-12-23）
+- **`D1Storage`（[src/storage/d1-storage.ts](../../src/storage/d1-storage.ts)）**：与 `SQLiteStorage` v3 完全对齐——独立 `version` 列（含自动迁移）、规范化追加式 `ai_session_messages`（级联 FK）、`db.batch()` 原子批提交、`appendMessages()`、`getMessageRowCount()`、`pruneInactiveSessions()`、`listSessions()` 批量加载消除 N+1。
+- **`PostgresStorage`（[src/storage/postgres-storage.ts](../../src/storage/postgres-storage.ts)）**：独立 `version BIGINT` 列、规范化 `JSONB` `ai_session_messages`（级联 FK）、可选 `pool.connect()` 事务封装、`appendMessages()`、`getMessageRowCount()`、`pruneInactiveSessions()`、`ANY($2)` 批量加载。
+- **`D1MemoryStorage`（[src/storage/d1-memory-store.ts](../../src/storage/d1-memory-store.ts)）**：零依赖、纯 runtime-agnostic（导出于 `ai-session` 与 `ai-session/core`），完整实现 `IMemoryStorage`（`ai_memories*` 表族、可选 `ai_memories_fts` + `LIKE` 降级、`batch()`、`pruneEvents()`、`rebuildFTS()`）。
+- **测试**：新增 [test/storage/d1-real-sqlite.test.ts](../../test/storage/d1-real-sqlite.test.ts)，用真实 `node:sqlite` 包装 `D1LikeDatabase` 端到端实测 `D1Storage` 与 `D1MemoryStorage` + `MemoryManager`（零 fake SQL mock）。同步更新 [test/storage/adapters.test.ts](../../test/storage/adapters.test.ts)、[docs/AI/AI_REFERENCE.md](../../docs/AI/AI_REFERENCE.md)、[docs/cloudflare-workers.md](../../docs/cloudflare-workers.md)。
+
+### SQLite 全栈深度优化（2026-12-23）
+- **`sqlite-utils.ts` 统一收口**：新增 `applySQLitePragmas()`（WAL、`busy_timeout=5000`、`synchronous=NORMAL`、`cache_size=-64000`、`temp_store=MEMORY`、`mmap_size=268435456`、`foreign_keys=ON`）、`checkpointSQLite()`、`optimizeSQLite()`、`vacuumSQLite()`、`getSQLiteFileStats()`、`normalizeFtsTokenizer()`、`computeFastPrefixFingerprint()`。
+- **`SQLiteStorage`（`session_storage` v3）**：复用 `StatementCache(128)` 与 `runInTransaction()`；`ai_sessions` 新增独立 `version` 列（含旧库自动迁移与回填，告别 `json_extract` CAS）；`ai_session_messages` 补充级联外键并移除重复索引 `idx_ai_session_messages_lookup`；`syncSessionMessages()` 新增前缀双哈希快速路径 + 单行边界校验（仍检出中间消息原地修改）；新增 `pruneInactiveSessions()`、`getStorageStats()`、`checkpoint()`、`optimize()`、`vacuum()`。
+- **`SQLiteKnowledgeStore`（`knowledge_storage` v2）**：`StatementCache` 限容 128；全表补齐级联外键；`ai_kb_fts` / `ai_tag_kb_fts` 升级为 **External Content FTS5 + `AFTER INSERT/DELETE/UPDATE` 触发器**（消除原文双写与全表扫描删除），并支持可选 `tokenizer: "unicode61" | "trigram"`、`rebuildFTS()`、`optimize()`。
+- **`SQLiteMemoryStorage`（`persistent_memory` v3）**：`ai_memories_fts` 改为 `rowid` 对齐整数 Join/删除，支持可选 `tokenizer: "unicode61" | "trigram"`；新增 `pruneEvents({ olderThanMs, maxEvents })` 与 `optimize()`。
+- **测试**：新增 [test/storage/sqlite-overhaul.test.ts](../../test/storage/sqlite-overhaul.test.ts)，同步更新既有 schema 版本断言。
+
+### 全面架构与能力升级（2026-12-23）
+- **Token 明细与主动 Prompt Caching**：`Usage` 新增 `cachedTokens`、`cacheCreationTokens`、`reasoningTokens`，覆盖 `OpenAICompatibleProvider`（chat/stream）、`AnthropicProvider`（chat/stream）、`GeminiProvider` 与 `createOTelHooks()`；新增 `cacheControl?: boolean` 支持 Anthropic `cache_control: { type: "ephemeral" }` 显式断点，并纳入 `ResponseCache.generateKey()`。
+- **跨 Provider 原生 `chatJson`**：`ProviderChatRequest` 新增 `responseFormat`，`SessionJsonOptions` 新增 `schemaName`/`strict`/`structuredOutput`；移除 `protocol === "openai"` 硬编码，OpenAI 兼容（含自定义协议名）自动发 `json_schema`/`json_object`，Gemini 自动发 `responseMimeType` + 清理后 `responseSchema`。
+- **并行工具执行与超时**：新增 `executeToolCallsBatch()`、`parallelToolCalls`（默认 `true`，保持原始结果顺序）与 `toolTimeoutMs`，覆盖 `Session.chat()` 与 `Session.stream({ autoExecuteTools: true })`。
+- **动态 Token 估算校准**：`ContextManager` 新增 `recordActualUsage()` / `getCalibrationFactor()`（限幅 `[0.5, 2.5]` EMA），由 `Session.chat()` 自动回写。
+- **纯运行时无关 `MemoryManager`**：抽离 [src/memory/fs-mirror.ts](../../src/memory/fs-mirror.ts)（`nodeMemoryFsMirrorAdapter`），哈希改用纯 JS `sha256Hex`，`MemoryManager` 零 `node:*` 依赖并正式导出至 `ai-session/core`。
+- **工程与文档修复**：`CachedStorage` 支持 `logger` 替代硬编码 `console.warn`；`package.json` `exports` 补齐 `"./package.json"`；修复 `docs/cloudflare-workers.md` D1 建表 SQL 缺失 `created_at` 列；新增 [test/integration/comprehensive-upgrade.test.ts](../../test/integration/comprehensive-upgrade.test.ts)。
+
 ### 高性价比零依赖 DX 能力增强（2026-12-23）
 - **MCP 鸭子类型适配器**（[src/tools/mcp-adapter.ts](../../src/tools/mcp-adapter.ts)）：零依赖 `fromMcpClient(client, { include, exclude, prefix, timeoutMs, transformResult })`，同时导出于 `ai-session` 与 `ai-session/core`。
 - **多模态图片对齐**（[src/provider/multimodal.ts](../../src/provider/multimodal.ts)）：纯 runtime-agnostic `parseDataUrl()`、`bytesToBase64()`、`createImagePart()`，`AnthropicProvider` 与 `GeminiProvider` 复用统一解析。

@@ -1,8 +1,8 @@
-import { createHash } from "node:crypto";
-import * as fs from "node:fs";
-import * as path from "node:path";
+import { sha256Hex } from "../cache/response-cache.js";
+import { formatMemoryRecordsExport } from "./memory-export.js";
 import { defaultTokenEstimator } from "../context/token-estimator.js";
 import type { IMemoryStorage } from "../storage/memory-storage-interface.js";
+import type { MemoryFsMirrorAdapter } from "./fs-mirror.js";
 import { InvalidRequestError } from "../types/errors.js";
 import {
   DEFAULT_MEMORY_DEFAULTS,
@@ -37,22 +37,12 @@ import {
 } from "./tag-utils.js";
 
 /**
- * Computes a deterministic SHA-256 hash of normalized memory summary text.
+ * Computes a deterministic SHA-256 hex hash of normalized memory summary text.
+ * Uses pure JS SHA-256 so `MemoryManager` stays 100% runtime-agnostic (`ai-session/core`).
  */
 export function computeMemoryContentHash(summary: string): string {
   const normalized = summary.trim().toLowerCase().replace(/\s+/g, " ");
-  return createHash("sha256").update(normalized).digest("hex");
-}
-
-function sanitizeFsSegment(name: string): string {
-  const sanitized = name.replace(/[^a-zA-Z0-9._\u4e00-\u9fa5-]/g, "_");
-  const isDotPath = !sanitized || sanitized === "." || sanitized === ".." || name === "." || name === "..";
-  if (isDotPath || sanitized !== name) {
-    const hash = createHash("sha256").update(name).digest("hex").slice(0, 8);
-    const base = isDotPath ? "seg" : sanitized;
-    return `${base}_${hash}`;
-  }
-  return sanitized;
+  return sha256Hex(normalized);
 }
 
 /**
@@ -61,6 +51,16 @@ function sanitizeFsSegment(name: string): string {
  * bounded retrieval, pruning, partitioned consolidation, and optional Markdown mirroring.
  */
 export class MemoryManager {
+  private static fsMirrorAdapter?: MemoryFsMirrorAdapter;
+
+  /**
+   * Registers the filesystem adapter used for optional one-way `mirrorDir` Markdown exports.
+   * Auto-registered by the Node.js `ai-session` entrypoint so `ai-session/core` stays free of `node:*` imports.
+   */
+  static registerFsMirrorAdapter(adapter: MemoryFsMirrorAdapter): void {
+    MemoryManager.fsMirrorAdapter = adapter;
+  }
+
   public readonly storage: IMemoryStorage;
   public readonly retriever: MemoryRetriever;
   public readonly config: MemoryConfig;
@@ -196,39 +196,24 @@ export class MemoryManager {
   private async writeMirrorFile(scope: string, tag: string): Promise<void> {
     const mirrorDir = this.config.retention?.mirrorDir;
     if (!mirrorDir) return;
+    const adapter = MemoryManager.fsMirrorAdapter;
+    if (!adapter) {
+      this.safeReportError(
+        "mirror",
+        new InvalidRequestError(
+          "No filesystem mirror adapter registered. Import from 'ai-session' or call MemoryManager.registerFsMirrorAdapter()."
+        ),
+        `${scope}:${tag}`
+      );
+      return;
+    }
     try {
-      const resolvedRoot = path.resolve(mirrorDir);
-      const dir = path.resolve(resolvedRoot, sanitizeFsSegment(scope));
-      const filePath = path.resolve(dir, `${sanitizeFsSegment(tag)}.md`);
-      if (!dir.startsWith(resolvedRoot + path.sep) || !filePath.startsWith(dir + path.sep)) {
-        this.safeReportError("mirror", new InvalidRequestError("Mirror path escapes mirrorDir"), `${scope}:${tag}`);
-        return;
-      }
-
       const content = await this.export({
         scope,
         tags: [tag],
         format: "markdown",
       });
-      await fs.promises.mkdir(dir, { recursive: true });
-
-      try {
-        const stat = await fs.promises.lstat(filePath);
-        if (stat.isSymbolicLink()) {
-          this.safeReportError(
-            "mirror",
-            new InvalidRequestError(`Refusing to overwrite symbolic link: ${filePath}`),
-            `${scope}:${tag}`
-          );
-          return;
-        }
-      } catch (err: any) {
-        if (err?.code !== "ENOENT") {
-          throw err;
-        }
-      }
-
-      await fs.promises.writeFile(filePath, content, "utf8");
+      await adapter.writeMirror(mirrorDir, scope, tag, content);
     } catch (err) {
       this.safeReportError("mirror", err, `Failed mirroring ${scope}:${tag}`);
     }
@@ -868,30 +853,7 @@ export class MemoryManager {
       tags: options.tags,
       status: options.includeInactive ? undefined : "active",
     });
-
-    if (options.format === "json") {
-      return JSON.stringify(records, null, 2);
-    }
-
-    const lines: string[] = [
-      `# Persistent Memories`,
-      options.scope ? `*Scope: ${options.scope}*` : "*All Scopes*",
-      "",
-    ];
-
-    for (const r of records) {
-      const date = new Date(r.updatedAt || r.createdAt).toISOString().slice(0, 10);
-      const pin = r.pinned ? " [PINNED]" : "";
-      lines.push(`## [${r.kind}]${pin} (${date}) — ${r.scope}:${r.tags.join(",")}`);
-      lines.push(r.summary);
-      if (r.keywords.length > 0) {
-        lines.push(`- Keywords: ${r.keywords.join(", ")}`);
-      }
-      lines.push(`- Importance: ${r.importance.toFixed(2)} | Hits: ${r.hitCount} | Status: ${r.status}`);
-      lines.push("");
-    }
-
-    return lines.join("\n").trim();
+    return formatMemoryRecordsExport(records, options);
   }
 
   /**

@@ -1,7 +1,8 @@
 import { extractKnowledgeQueryTerms } from "../knowledge/query-utils.js";
 import type { KnowledgeStats, ScopedTagRef } from "../types/knowledge.js";
+import { applySQLitePragmas, normalizeFtsTokenizer, type SQLiteFtsTokenizer } from "./sqlite-utils.js";
 
-export const KNOWLEDGE_SCHEMA_VERSION = 1;
+export const KNOWLEDGE_SCHEMA_VERSION = 2;
 
 export interface KnowledgeStoreContext {
   readonly db: any;
@@ -9,6 +10,7 @@ export interface KnowledgeStoreContext {
   readonly runInTransaction: <T>(fn: () => T) => T;
   readonly hasKbFTS5: boolean;
   readonly hasTagFTS5: boolean;
+  readonly ftsTokenizer: SQLiteFtsTokenizer;
 }
 
 export interface KbSourceRow {
@@ -95,9 +97,27 @@ export interface TagOutlineRow {
   matched_tag: string;
 }
 
-export function buildFtsMatchQuery(rawQuery: string): string | null {
+export function buildFtsMatchQuery(
+  rawQuery: string,
+  tokenizer: SQLiteFtsTokenizer = "unicode61"
+): string | null {
   const cleaned = rawQuery.replace(/["'^*()\-:+{}[\]]/g, " ").trim();
   if (!cleaned) return null;
+
+  if (tokenizer === "trigram") {
+    const rawParts = cleaned
+      .split(/[\s,，.。!！?？;；:：、/\\]+/)
+      .map((w) => w.trim().toLowerCase())
+      .filter((w) => w.length >= 3);
+    const termSet = new Set<string>(rawParts);
+    for (const t of extractKnowledgeQueryTerms(cleaned)) {
+      if (t.length >= 3) termSet.add(t);
+      if (termSet.size >= 20) break;
+    }
+    const words = Array.from(termSet).slice(0, 20);
+    if (words.length === 0) return null;
+    return words.map((w) => `"${w.replace(/"/g, '""')}"`).join(" OR ");
+  }
 
   const rawWords = cleaned
     .split(/[\s,，.。!！?？;；:：、/\\]+/)
@@ -150,18 +170,11 @@ export function buildTagPredicate(
 
 export function initKnowledgeSchema(
   db: any,
-  ownsConnection: boolean
-): { hasKbFTS5: boolean; hasTagFTS5: boolean } {
-  if (ownsConnection) {
-    try {
-      db.exec("PRAGMA journal_mode = WAL;");
-      db.exec("PRAGMA busy_timeout = 5000;");
-      db.exec("PRAGMA synchronous = NORMAL;");
-      db.exec("PRAGMA foreign_keys = ON;");
-    } catch {
-      // ignore unsupported pragmas
-    }
-  }
+  ownsConnection: boolean,
+  tokenizer?: SQLiteFtsTokenizer
+): { hasKbFTS5: boolean; hasTagFTS5: boolean; ftsTokenizer: SQLiteFtsTokenizer } {
+  const ftsTokenizer = normalizeFtsTokenizer(tokenizer);
+  applySQLitePragmas(db, ownsConnection);
 
   // -----------------------------------------------------------------------
   // Pool 1: Application-level named knowledge bases (`ai_kb_*`)
@@ -187,7 +200,8 @@ export function initKnowledgeSchema(
       tokens INTEGER NOT NULL DEFAULT 0,
       metadata_json TEXT,
       updated_at INTEGER NOT NULL,
-      PRIMARY KEY (kb_id, doc_id)
+      PRIMARY KEY (kb_id, doc_id),
+      FOREIGN KEY (kb_id) REFERENCES ai_kb_sources(kb_id) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS idx_ai_kb_docs_kb ON ai_kb_docs(kb_id);
 
@@ -197,20 +211,34 @@ export function initKnowledgeSchema(
       doc_id TEXT NOT NULL,
       heading TEXT NOT NULL,
       content TEXT NOT NULL,
-      tokens INTEGER NOT NULL DEFAULT 0
+      tokens INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (kb_id, doc_id) REFERENCES ai_kb_docs(kb_id, doc_id) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS idx_ai_kb_chunks_kb_doc ON ai_kb_chunks(kb_id, doc_id);
   `);
 
   let hasKbFTS5 = false;
   try {
+    // External content FTS5 avoids duplicating heading/content text on disk;
+    // triggers keep it automatically consistent including ON DELETE CASCADE.
     db.exec(`
       CREATE VIRTUAL TABLE IF NOT EXISTS ai_kb_fts USING fts5(
         heading,
         content,
-        kb_id UNINDEXED,
-        doc_id UNINDEXED
+        content='ai_kb_chunks',
+        content_rowid='id',
+        tokenize='${ftsTokenizer}'
       );
+      CREATE TRIGGER IF NOT EXISTS ai_kb_chunks_ai AFTER INSERT ON ai_kb_chunks BEGIN
+        INSERT INTO ai_kb_fts(rowid, heading, content) VALUES (new.id, new.heading, new.content);
+      END;
+      CREATE TRIGGER IF NOT EXISTS ai_kb_chunks_ad AFTER DELETE ON ai_kb_chunks BEGIN
+        INSERT INTO ai_kb_fts(ai_kb_fts, rowid, heading, content) VALUES('delete', old.id, old.heading, old.content);
+      END;
+      CREATE TRIGGER IF NOT EXISTS ai_kb_chunks_au AFTER UPDATE ON ai_kb_chunks BEGIN
+        INSERT INTO ai_kb_fts(ai_kb_fts, rowid, heading, content) VALUES('delete', old.id, old.heading, old.content);
+        INSERT INTO ai_kb_fts(rowid, heading, content) VALUES (new.id, new.heading, new.content);
+      END;
     `);
     hasKbFTS5 = true;
   } catch {
@@ -252,7 +280,9 @@ export function initKnowledgeSchema(
       scope TEXT NOT NULL,
       tag TEXT NOT NULL,
       doc_id TEXT NOT NULL,
-      PRIMARY KEY (scope, tag, doc_id)
+      PRIMARY KEY (scope, tag, doc_id),
+      FOREIGN KEY (scope, tag) REFERENCES ai_tag_kb_sources(scope, tag) ON DELETE CASCADE,
+      FOREIGN KEY (scope, doc_id) REFERENCES ai_tag_kb_docs(scope, doc_id) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS idx_ai_tag_kb_doc_tags_doc ON ai_tag_kb_doc_tags(scope, doc_id);
 
@@ -262,7 +292,8 @@ export function initKnowledgeSchema(
       doc_id TEXT NOT NULL,
       heading TEXT NOT NULL,
       content TEXT NOT NULL,
-      tokens INTEGER NOT NULL DEFAULT 0
+      tokens INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (scope, doc_id) REFERENCES ai_tag_kb_docs(scope, doc_id) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS idx_ai_tag_kb_chunks_scope_doc ON ai_tag_kb_chunks(scope, doc_id);
 
@@ -270,7 +301,9 @@ export function initKnowledgeSchema(
       scope TEXT NOT NULL,
       tag TEXT NOT NULL,
       chunk_id INTEGER NOT NULL,
-      PRIMARY KEY (scope, tag, chunk_id)
+      PRIMARY KEY (scope, tag, chunk_id),
+      FOREIGN KEY (scope, tag) REFERENCES ai_tag_kb_sources(scope, tag) ON DELETE CASCADE,
+      FOREIGN KEY (chunk_id) REFERENCES ai_tag_kb_chunks(id) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS idx_ai_tag_kb_chunk_tags_chunk ON ai_tag_kb_chunk_tags(chunk_id);
   `);
@@ -281,9 +314,20 @@ export function initKnowledgeSchema(
       CREATE VIRTUAL TABLE IF NOT EXISTS ai_tag_kb_fts USING fts5(
         heading,
         content,
-        scope UNINDEXED,
-        doc_id UNINDEXED
+        content='ai_tag_kb_chunks',
+        content_rowid='id',
+        tokenize='${ftsTokenizer}'
       );
+      CREATE TRIGGER IF NOT EXISTS ai_tag_kb_chunks_ai AFTER INSERT ON ai_tag_kb_chunks BEGIN
+        INSERT INTO ai_tag_kb_fts(rowid, heading, content) VALUES (new.id, new.heading, new.content);
+      END;
+      CREATE TRIGGER IF NOT EXISTS ai_tag_kb_chunks_ad AFTER DELETE ON ai_tag_kb_chunks BEGIN
+        INSERT INTO ai_tag_kb_fts(ai_tag_kb_fts, rowid, heading, content) VALUES('delete', old.id, old.heading, old.content);
+      END;
+      CREATE TRIGGER IF NOT EXISTS ai_tag_kb_chunks_au AFTER UPDATE ON ai_tag_kb_chunks BEGIN
+        INSERT INTO ai_tag_kb_fts(ai_tag_kb_fts, rowid, heading, content) VALUES('delete', old.id, old.heading, old.content);
+        INSERT INTO ai_tag_kb_fts(rowid, heading, content) VALUES (new.id, new.heading, new.content);
+      END;
     `);
     hasTagFTS5 = true;
   } catch {
@@ -305,7 +349,7 @@ export function initKnowledgeSchema(
        applied_at = excluded.applied_at`
   ).run(KNOWLEDGE_SCHEMA_VERSION, Date.now());
 
-  return { hasKbFTS5, hasTagFTS5 };
+  return { hasKbFTS5, hasTagFTS5, ftsTokenizer };
 }
 
 export function getKnowledgeStats(ctx: KnowledgeStoreContext): KnowledgeStats {

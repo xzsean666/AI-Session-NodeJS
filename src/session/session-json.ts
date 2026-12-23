@@ -3,7 +3,7 @@ import type { MemoryManager } from "../memory/memory-manager.js";
 import { stripMemoryBlock } from "../memory/memory-stream-filter.js";
 import type { ResolvedSessionTags, SessionMemoryOptions } from "../types/memory.js";
 import { type Message, type MessageInput, toChatMessage } from "../types/message.js";
-import type { ChatMessage, EndpointTarget, ReasoningSetting } from "../types/provider.js";
+import type { ChatMessage, EndpointTarget, ReasoningSetting, ResponseFormat } from "../types/provider.js";
 import type {
   PinnedTargetInfo,
   SessionChatOptions,
@@ -14,7 +14,7 @@ import type {
 import type { AIClientHooks } from "../types/telemetry.js";
 import { safeInvokeHook } from "../types/telemetry.js";
 import { ConflictError, InvalidRequestError } from "../types/errors.js";
-import { prepareTools } from "./session-helpers.js";
+import { estimatePromptTokens, prepareTools } from "./session-helpers.js";
 import { getEffectiveBoundaryTags, getEffectiveExtractMode } from "./session-memory.js";
 import { normalizeMessageInput } from "./session-turn.js";
 
@@ -35,6 +35,7 @@ export interface ChatJsonDeps {
   explicitPinnedTarget?: number | string | EndpointTarget;
   pinSessionOption?: boolean;
   defaultReasoning?: ReasoningSetting;
+  defaultCacheControl?: boolean;
   memoryManager?: MemoryManager;
   sessionMemoryOptions?: SessionMemoryOptions;
   resolvedMemoryTags?: ResolvedSessionTags;
@@ -44,6 +45,7 @@ export interface ChatJsonDeps {
   snapshotState: (data: SessionData) => SessionStateSnapshot;
   restoreState: (data: SessionData, snap: SessionStateSnapshot) => void;
   persistSession: (data: SessionData) => Promise<void>;
+  recordActualUsage?: (estimatedPromptTokens: number, actualPromptTokens: number) => void;
   buildTurnRequest: (
     sessionData: SessionData,
     userMessage: Message,
@@ -167,10 +169,17 @@ export async function runChatJson<T = Record<string, unknown>>(
       sessionData.messages.push(userMessage);
       sessionData.updatedAt = Date.now();
 
-      const baseCustomOptions =
-        deps.provider.protocol === "openai" && options?.customOptions?.response_format === undefined
-          ? { ...options?.customOptions, response_format: { type: "json_object" }, noCache: true }
-          : { ...options?.customOptions, noCache: true };
+      const responseFormat: ResponseFormat | undefined =
+        options?.structuredOutput === "none"
+          ? undefined
+          : options?.schema
+            ? {
+                type: "json_schema",
+                name: options.schemaName ?? "response",
+                schema: options.schema,
+                strict: options.strict ?? false,
+              }
+            : { type: "json_object" };
 
       const {
         requestMessages,
@@ -180,7 +189,7 @@ export async function runChatJson<T = Record<string, unknown>>(
       } = await deps.buildTurnRequest(
         sessionData,
         userMessage,
-        { ...options, customOptions: baseCustomOptions },
+        { ...options, customOptions: { ...options?.customOptions, noCache: true } },
         { skipInlineMemoryPrompt: true }
       );
       const effectiveCustomOptions = { ...turnCustomOptions, noCache: true };
@@ -210,6 +219,7 @@ export async function runChatJson<T = Record<string, unknown>>(
       // Do not pass session defaultTools (which may carry `execute` handlers) unless explicitly provided
       const { toolDefs } = prepareTools(options?.tools);
       const effectiveReasoning = options?.reasoning ?? deps.defaultReasoning;
+      const effectiveCacheControl = options?.cacheControl ?? deps.defaultCacheControl;
 
       requestStarted = true;
       safeInvokeHook(deps.hooks?.onRequestStart, {
@@ -237,6 +247,8 @@ export async function runChatJson<T = Record<string, unknown>>(
           pinnedTarget: deps.explicitPinnedTarget,
           pinSession: deps.pinSessionOption,
           reasoning: effectiveReasoning,
+          cacheControl: effectiveCacheControl,
+          responseFormat,
         });
 
         let cleanContent = response.content;
@@ -277,6 +289,13 @@ export async function runChatJson<T = Record<string, unknown>>(
             }
 
             await deps.persistSession(sessionData);
+
+            if (response.usage?.promptTokens && deps.recordActualUsage) {
+              deps.recordActualUsage(
+                estimatePromptTokens(systemPrompt, loopMessages),
+                response.usage.promptTokens
+              );
+            }
 
             const cached = Boolean(
               response.cached ?? (response.raw as Record<string, unknown> | undefined)?.cached

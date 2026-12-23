@@ -51,9 +51,16 @@ export function estimateMessageTokens(
       if (typeof part === "string") {
         contentTokens += estimator(part);
       } else if (part && typeof part === "object") {
-        if ("text" in part && typeof (part as any).text === "string") {
-          contentTokens += estimator((part as any).text);
-        } else if ("image_url" in part || (part as any).type === "image" || (part as any).inlineData) {
+        const obj = part as Record<string, unknown>;
+        if (typeof obj.text === "string") {
+          contentTokens += estimator(obj.text);
+        } else if (
+          "image_url" in obj ||
+          obj.type === "image" ||
+          obj.type === "document" ||
+          obj.type === "audio" ||
+          "inlineData" in obj
+        ) {
           contentTokens += 500;
         }
       }

@@ -209,8 +209,8 @@ describe("Production Upgrade Regressions", () => {
         .all() as Array<{ component: string; version: number }>;
 
       expect(rows).toEqual([
-        { component: "persistent_memory", version: 2 },
-        { component: "session_storage", version: 2 },
+        { component: "persistent_memory", version: 3 },
+        { component: "session_storage", version: 3 },
       ]);
 
       memStorage.close();
@@ -309,7 +309,13 @@ describe("Production Upgrade Regressions", () => {
       }
       const last = chunks[chunks.length - 1];
       expect(last.done).toBe(true);
-      expect(last.usage).toEqual({ promptTokens: 17, completionTokens: 7, totalTokens: 24 });
+      expect(last.usage).toEqual({
+        promptTokens: 17,
+        completionTokens: 7,
+        totalTokens: 24,
+        cachedTokens: 5,
+        cacheCreationTokens: 2,
+      });
     });
 
     it("Gemini emits final done chunk when stream closes without finishReason", async () => {

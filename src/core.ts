@@ -25,14 +25,20 @@ export * from "./storage/d1-storage.js";
 export * from "./storage/postgres-storage.js";
 export * from "./storage/memory-storage-interface.js";
 export * from "./storage/memory-store-inmemory.js";
+export * from "./storage/d1-memory-store.js";
+export * from "./storage/postgres-memory-store.js";
 export * from "./storage/knowledge-store-interface.js";
 export * from "./storage/knowledge-store-inmemory.js";
+export * from "./storage/d1-knowledge-store.js";
+export * from "./storage/postgres-knowledge-store.js";
 
 // Persistent Memory (pure modules)
 export * from "./memory/tag-utils.js";
 export * from "./memory/memory-stream-filter.js";
 export * from "./memory/memory-extractor.js";
 export * from "./memory/memory-retriever.js";
+export type { MemoryFsMirrorAdapter } from "./memory/fs-mirror.js";
+export * from "./memory/memory-manager.js";
 
 // Knowledge Base (pure runtime-agnostic service & parsers)
 export * from "./knowledge/markdown-chunker.js";
@@ -45,6 +51,7 @@ export * from "./provider/provider.js";
 export * from "./provider/provider-manager.js";
 export * from "./provider/utils.js";
 export * from "./provider/openai-compatible.js";
+export * from "./provider/openai-responses.js";
 export * from "./provider/anthropic.js";
 export * from "./provider/gemini.js";
 export * from "./provider/load-balanced-provider.js";

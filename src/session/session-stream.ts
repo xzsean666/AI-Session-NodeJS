@@ -234,7 +234,21 @@ export class SessionStream implements AsyncIterable<ProviderChunkResponse> {
   /**
    * Pipe this stream directly to an Express, Fastify, or standard Node.js HTTP ServerResponse.
    */
-  async pipeToResponse(res: any, options: { format?: "text" | "sse" } = {}): Promise<void> {
+  async pipeToResponse(
+    res: {
+      headersSent?: boolean;
+      setHeader?: (name: string, value: string) => void;
+      write: (chunk: string) => unknown;
+      end: () => unknown;
+      on?: (event: string, listener: () => void) => void;
+      off?: (event: string, listener: () => void) => void;
+      once?: (event: string, listener: () => void) => void;
+      removeListener?: (event: string, listener: () => void) => void;
+      destroyed?: boolean;
+      writableEnded?: boolean;
+    },
+    options: { format?: "text" | "sse" } = {}
+  ): Promise<void> {
     const format = options.format ?? "text";
     if (typeof res.setHeader === "function" && !res.headersSent) {
       if (format === "sse") {
@@ -276,9 +290,9 @@ export class SessionStream implements AsyncIterable<ProviderChunkResponse> {
             res.removeListener?.("error", done);
             resolve();
           };
-          res.once("drain", done);
-          res.once("close", done);
-          res.once("error", done);
+          res.once?.("drain", done);
+          res.once?.("close", done);
+          res.once?.("error", done);
         });
       }
       return !clientClosed && !res.writableEnded && !res.destroyed;

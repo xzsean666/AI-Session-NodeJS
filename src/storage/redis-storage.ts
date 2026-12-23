@@ -66,7 +66,7 @@ export interface RedisLikeClient {
   isOpen?: boolean;
   isReady?: boolean;
   get(key: string): Promise<string | null>;
-  set(key: string, value: string, ...args: any[]): Promise<unknown>;
+  set(key: string, value: string, ...args: unknown[]): Promise<unknown>;
   del(...keys: string[]): Promise<number>;
   exists?(...keys: string[]): Promise<number>;
   expire?(key: string, seconds: number): Promise<number | boolean>;
@@ -79,7 +79,7 @@ export interface RedisLikeClient {
   mGet?(keys: string[]): Promise<Array<string | null>>;
   mget?(...keys: string[]): Promise<Array<string | null>>;
   /** Optional Lua script executor for atomic `compareAndSwapSession`. */
-  eval?(script: string, ...args: any[]): Promise<unknown>;
+  eval?(script: string, ...args: unknown[]): Promise<unknown>;
 }
 
 export type RedisClientFlavor = "auto" | "ioredis" | "node-redis";

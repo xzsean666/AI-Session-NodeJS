@@ -136,7 +136,8 @@ describe("Built-in Distributed Storage Adapters", () => {
   it("D1Storage executes parameterized CRUD, init DDL, and validates tableName", async () => {
     expect(() => new D1Storage({} as any, { tableName: "bad; DROP TABLE" })).toThrow(InvalidRequestError);
 
-    const rows = new Map<string, { data: string; created_at: number; updated_at: number }>();
+    const rows = new Map<string, { data: string; version: number; created_at: number; updated_at: number }>();
+    const msgRows = new Map<string, Array<{ seq: number; id: string; payload: string }>>();
     const executedSql: string[] = [];
 
     const mockD1: D1LikeDatabase = {
@@ -153,37 +154,59 @@ describe("Built-in Distributed Storage Adapters", () => {
           first: async <T = any>() => {
             if (sql.includes("SELECT data")) {
               const row = rows.get(`${bound[0]}\0${bound[1]}`);
-              return (row ? { data: row.data } : null) as T | null;
+              return (row ? { data: row.data, version: row.version } : null) as T | null;
             }
             return null;
           },
           run: async () => {
-            if (sql.includes("INSERT INTO")) {
+            if (sql.includes("INSERT INTO custom_sessions_messages")) {
+              const key = `${bound[0]}\0${bound[1]}`;
+              const list = msgRows.get(key) ?? [];
+              list.push({ seq: Number(bound[2]), id: String(bound[3]), payload: String(bound[5]) });
+              msgRows.set(key, list);
+              return { success: true, meta: { changes: 1 } };
+            }
+            if (sql.includes("INSERT INTO custom_sessions")) {
               rows.set(`${bound[0]}\0${bound[1]}`, {
                 data: String(bound[2]),
-                created_at: Number(bound[3]),
-                updated_at: Number(bound[4]),
+                version: Number(bound[3]),
+                created_at: Number(bound[4]),
+                updated_at: Number(bound[5]),
               });
               return { success: true, meta: { changes: 1 } };
             }
-            if (sql.includes("UPDATE")) {
-              const key = `${bound[2]}\0${bound[3]}`;
+            if (sql.includes("UPDATE custom_sessions")) {
+              const key = `${bound[3]}\0${bound[4]}`;
               const existing = rows.get(key);
               if (!existing) return { success: true, meta: { changes: 0 } };
-              rows.set(key, { ...existing, data: String(bound[0]), updated_at: Number(bound[1]) });
+              rows.set(key, {
+                ...existing,
+                data: String(bound[0]),
+                version: Number(bound[1]),
+                updated_at: Number(bound[2]),
+              });
               return { success: true, meta: { changes: 1 } };
             }
-            if (sql.includes("DELETE FROM")) {
+            if (sql.includes("DELETE FROM custom_sessions_messages")) {
+              msgRows.delete(`${bound[0]}\0${bound[1]}`);
+              return { success: true, meta: { changes: 1 } };
+            }
+            if (sql.includes("DELETE FROM custom_sessions")) {
               const ok = rows.delete(`${bound[0]}\0${bound[1]}`);
               return { success: true, meta: { changes: ok ? 1 : 0 } };
             }
             return { success: true, meta: { changes: 0 } };
           },
           all: async <T = any>() => {
+            if (sql.includes("PRAGMA table_info")) return { results: [] as T[] };
+            if (sql.includes("FROM custom_sessions_messages")) {
+              const key = `${bound[0]}\0${bound[1]}`;
+              return { results: (msgRows.get(key) ?? []) as T[] };
+            }
             const userId = String(bound[0]);
             const matches = Array.from(rows.entries())
               .filter(([k]) => k.startsWith(`${userId}\0`))
-              .map(([, v]) => ({ data: v.data })) as T[];
+              .map(([, v]) => ({ data: v.data, version: v.version })) as T[];
             return { results: matches };
           },
         };
@@ -194,6 +217,7 @@ describe("Built-in Distributed Storage Adapters", () => {
     const store = new D1Storage(mockD1, { tableName: "custom_sessions" });
     await store.init();
     expect(executedSql[0]).toContain("CREATE TABLE IF NOT EXISTS custom_sessions");
+    expect(executedSql[0]).toContain("CREATE TABLE IF NOT EXISTS custom_sessions_messages");
 
     const s1 = makeSession("u1", "s1", "hello d1", 100);
     await expect(store.updateSession(s1)).rejects.toBeInstanceOf(SessionNotFoundError);
@@ -207,43 +231,85 @@ describe("Built-in Distributed Storage Adapters", () => {
     expect(await store.loadSession("u1", "s1")).toBeNull();
   });
 
-  it("PostgresStorage executes parameterized JSONB CRUD, init DDL, and validates tableName", async () => {
+  it("PostgresStorage executes parameterized JSONB CRUD with normalized messages, init DDL, and validates tableName", async () => {
     expect(() => new PostgresStorage({} as any, { tableName: "invalid-name!" })).toThrow(
       InvalidRequestError
     );
 
-    const rows = new Map<string, SessionData>();
+    const rows = new Map<string, { data: SessionData; version: number }>();
+    const msgRows = new Map<string, Array<{ seq: number; id: string; payload: string }>>();
     const queries: Array<{ sql: string; values?: unknown[] }> = [];
 
     const mockPool: PgLikePool = {
       query: async (sql, values) => {
         queries.push({ sql, values });
-        if (sql.includes("CREATE TABLE") || sql.includes("CREATE INDEX")) {
+        if (sql.includes("CREATE TABLE") || sql.includes("CREATE INDEX") || sql.includes("ALTER TABLE")) {
           return { rows: [], rowCount: 0 };
         }
-        if (sql.includes("INSERT INTO")) {
+        if (sql.includes("INSERT INTO ai_session_messages")) {
+          const key = `${values?.[0]}\0${values?.[1]}`;
+          const list = msgRows.get(key) ?? [];
+          for (let i = 0; i < (values?.length ?? 0); i += 7) {
+            list.push({
+              seq: Number(values?.[i + 2]),
+              id: String(values?.[i + 3]),
+              payload: String(values?.[i + 5]),
+            });
+          }
+          msgRows.set(key, list);
+          return { rows: [], rowCount: 1 };
+        }
+        if (sql.includes("INSERT INTO ai_sessions")) {
           const parsed = JSON.parse(String(values?.[2])) as SessionData;
-          rows.set(`${values?.[0]}\0${values?.[1]}`, parsed);
+          rows.set(`${values?.[0]}\0${values?.[1]}`, { data: parsed, version: Number(values?.[3] ?? 0) });
           return { rows: [], rowCount: 1 };
         }
-        if (sql.includes("SELECT data") && values?.length === 2 && !sql.includes("ORDER BY")) {
-          const found = rows.get(`${values[0]}\0${values[1]}`);
-          return { rows: found ? [{ data: found } as any] : [], rowCount: found ? 1 : 0 };
+        if (sql.includes("SELECT seq, id, payload")) {
+          const list = msgRows.get(`${values?.[0]}\0${values?.[1]}`) ?? [];
+          return { rows: list as any, rowCount: list.length };
         }
-        if (sql.includes("UPDATE")) {
-          const key = `${values?.[2]}\0${values?.[3]}`;
+        if (sql.includes("SELECT payload FROM ai_session_messages")) {
+          const list = msgRows.get(`${values?.[0]}\0${values?.[1]}`) ?? [];
+          return { rows: list.map((r) => ({ payload: r.payload })) as any, rowCount: list.length };
+        }
+        if (sql.includes("ANY($2::text[])")) {
+          const userId = String(values?.[0]);
+          const ids = (values?.[1] as string[]) ?? [];
+          const out: any[] = [];
+          for (const sid of ids) {
+            for (const r of msgRows.get(`${userId}\0${sid}`) ?? []) {
+              out.push({ session_id: sid, payload: r.payload });
+            }
+          }
+          return { rows: out, rowCount: out.length };
+        }
+        if (sql.includes("SELECT data, version") && !sql.includes("ORDER BY")) {
+          const found = rows.get(`${values?.[0]}\0${values?.[1]}`);
+          return { rows: found ? [found as any] : [], rowCount: found ? 1 : 0 };
+        }
+        if (sql.includes("UPDATE ai_sessions")) {
+          const key = `${values?.[3]}\0${values?.[4]}`;
           if (!rows.has(key)) return { rows: [], rowCount: 0 };
-          rows.set(key, JSON.parse(String(values?.[0])) as SessionData);
+          rows.set(key, {
+            data: JSON.parse(String(values?.[0])) as SessionData,
+            version: Number(values?.[1] ?? 0),
+          });
           return { rows: [], rowCount: 1 };
         }
-        if (sql.includes("DELETE FROM")) {
-          const ok = rows.delete(`${values?.[0]}\0${values?.[1]}`);
+        if (sql.includes("DELETE FROM ai_session_messages")) {
+          msgRows.delete(`${values?.[0]}\0${values?.[1]}`);
+          return { rows: [], rowCount: 1 };
+        }
+        if (sql.includes("DELETE FROM ai_sessions")) {
+          const key = `${values?.[0]}\0${values?.[1]}`;
+          const ok = rows.delete(key);
+          msgRows.delete(key);
           return { rows: [], rowCount: ok ? 1 : 0 };
         }
         if (sql.includes("ORDER BY")) {
           const userId = String(values?.[0]);
-          const matched = Array.from(rows.values()).filter((s) => s.userId === userId);
-          return { rows: matched.map((data) => ({ data } as any)), rowCount: matched.length };
+          const matched = Array.from(rows.values()).filter((r) => r.data.userId === userId);
+          return { rows: matched as any, rowCount: matched.length };
         }
         return { rows: [], rowCount: 0 };
       },
@@ -252,6 +318,7 @@ describe("Built-in Distributed Storage Adapters", () => {
     const store = new PostgresStorage(mockPool);
     await store.init();
     expect(queries[0].sql).toContain("JSONB NOT NULL");
+    expect(queries.some((q) => q.sql.includes("ai_session_messages"))).toBe(true);
 
     const s1 = makeSession("u1", "pg1", "hello pg", 500);
     await expect(store.updateSession(s1)).rejects.toBeInstanceOf(SessionNotFoundError);
@@ -260,6 +327,7 @@ describe("Built-in Distributed Storage Adapters", () => {
 
     s1.messages.push({ id: "m2", role: "assistant", content: "ok", createdAt: 600 });
     await store.updateSession(s1);
+    expect((await store.loadSession("u1", "pg1"))?.messages).toHaveLength(2);
     expect((await store.listSessions("u1", { search: "hello", limit: 5, offset: 0 })).length).toBe(1);
     expect(await store.deleteSession("u1", "pg1")).toBe(true);
   });

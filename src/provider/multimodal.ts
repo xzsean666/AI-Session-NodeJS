@@ -1,4 +1,8 @@
-import type { ImageUrlContentPart } from "../types/message.js";
+import type {
+  AudioContentPart,
+  DocumentContentPart,
+  ImageUrlContentPart,
+} from "../types/message.js";
 
 export interface ParsedDataUrl {
   mimeType: string;
@@ -67,5 +71,88 @@ export function createImagePart(
   return {
     type: "image_url",
     image_url: options?.detail ? { url, detail: options.detail } : { url },
+  };
+}
+
+/**
+ * Builds a unified `DocumentContentPart` (e.g. PDF) from a remote URL, base64 `data:` URI,
+ * or raw `Uint8Array` bytes. Translated cleanly across OpenAI (chat/responses), Anthropic, and Gemini.
+ */
+export function createDocumentPart(
+  input: string | Uint8Array,
+  options?: { mimeType?: string; filename?: string }
+): DocumentContentPart {
+  const mimeType = options?.mimeType ?? "application/pdf";
+  if (typeof input !== "string") {
+    return {
+      type: "document",
+      source: {
+        data: bytesToBase64(input),
+        mimeType,
+        ...(options?.filename ? { filename: options.filename } : {}),
+      },
+    };
+  }
+  const parsed = parseDataUrl(input);
+  if (parsed) {
+    return {
+      type: "document",
+      source: {
+        data: parsed.data,
+        mimeType: parsed.mimeType || mimeType,
+        ...(options?.filename ? { filename: options.filename } : {}),
+      },
+    };
+  }
+  return {
+    type: "document",
+    source: {
+      url: input,
+      mimeType,
+      ...(options?.filename ? { filename: options.filename } : {}),
+    },
+  };
+}
+
+/**
+ * Builds a unified `AudioContentPart` from a base64 string, `data:` URI, or raw `Uint8Array` bytes.
+ */
+export function createAudioPart(
+  input: string | Uint8Array,
+  options?: { mimeType?: string; format?: string }
+): AudioContentPart {
+  if (typeof input !== "string") {
+    const mimeType = options?.mimeType ?? (options?.format === "mp3" ? "audio/mpeg" : "audio/wav");
+    const format = options?.format ?? (mimeType.includes("mpeg") || mimeType.includes("mp3") ? "mp3" : "wav");
+    return {
+      type: "audio",
+      source: {
+        data: bytesToBase64(input),
+        format,
+        mimeType,
+      },
+    };
+  }
+  const parsed = parseDataUrl(input);
+  if (parsed) {
+    const format =
+      options?.format ?? (parsed.mimeType.split("/")[1]?.replace("mpeg", "mp3") || "wav");
+    return {
+      type: "audio",
+      source: {
+        data: parsed.data,
+        format,
+        mimeType: parsed.mimeType,
+      },
+    };
+  }
+  const format = options?.format ?? (options?.mimeType?.split("/")[1]?.replace("mpeg", "mp3") || "wav");
+  return {
+    type: "audio",
+    source: {
+      data: input,
+      format,
+      ...(options?.mimeType ? { mimeType: options.mimeType } : {}),
+    },
   };
 }

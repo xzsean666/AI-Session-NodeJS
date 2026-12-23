@@ -166,14 +166,14 @@ History 记录完整事实，Context 是发给模型的临时视图。在多轮�
 
 公共入口 `ai-session`（`src/index.ts`）统一导出：
 - 客户端与核心：`AIClient`, `Session`, `SessionStream`
-- 存储与缓存：`SQLiteStorage` (默认), `MemoryStorage`, `CachedStorage`, `RedisStorage`, `D1Storage`, `PostgresStorage`, `SQLiteMemoryStorage`, `InMemoryMemoryStorage`, `IStorage`, `IMemoryStorage`
-- 持久记忆：`MemoryManager`, `MemoryRetriever`, `MemoryStreamFilter`, `InlineMemoryExtractor`, `AsyncMemoryExtractor`, `tag-utils`
+- 存储与缓存：`SQLiteStorage` (默认), `MemoryStorage`, `CachedStorage`, `RedisStorage`, `D1Storage`, `D1MemoryStorage`, `PostgresStorage`, `SQLiteMemoryStorage`, `InMemoryMemoryStorage`, `IStorage`, `IMemoryStorage`
+- 持久记忆：`MemoryManager`, `MemoryRetriever`, `MemoryStreamFilter`, `InlineMemoryExtractor`, `AsyncMemoryExtractor`, `nodeMemoryFsMirrorAdapter`, `tag-utils`
 - 响应缓存：`ResponseCache`, `CachedProvider`
 - 知识库：`KnowledgeService`, `InMemoryKnowledgeStore`, `SQLiteKnowledgeStore`, `IKnowledgeStore`, `nodeKnowledgeFsAdapter`, `query-utils`, `chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`
 - 提供商与负载均衡：`OpenAICompatibleProvider`, `AnthropicProvider`, `GeminiProvider`, `LoadBalancedProvider`, `normalizeEndpointTargets`
 - 错误类型：`AISessionError`, `StorageError`, `ConflictError`, `SessionNotFoundError`, `ProviderError`, `RateLimitError`, `AuthenticationError`, `InvalidRequestError`, `CompactError`
 
-运行时无关纯核心入口 `ai-session/core`（`src/core.ts`）零 Node 内置依赖，直接导出 `Session`、`SessionStream`、`MemoryStorage`、`CachedStorage`、`RedisStorage`、`D1Storage`、`PostgresStorage`、`LoadBalancedProvider`、`ContextManager`、`ResponseCache` 等模块。完整清单见 [AI_REFERENCE.md](AI_REFERENCE.md)。
+运行时无关纯核心入口 `ai-session/core`（`src/core.ts`）零 Node 内置依赖，直接导出 `Session`、`SessionStream`、`MemoryManager`、`KnowledgeService`、`InMemoryKnowledgeStore`、`MemoryStorage`、`CachedStorage`、`RedisStorage`、`D1Storage`、`D1MemoryStorage`、`PostgresStorage`、`LoadBalancedProvider`、`ContextManager`、`ResponseCache`、`fromMcpClient` 等模块。完整清单见 [AI_REFERENCE.md](AI_REFERENCE.md)。
 
 ## 11. 全链路性能与高并发优化架构
 

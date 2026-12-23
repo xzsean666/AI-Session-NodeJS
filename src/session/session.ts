@@ -19,7 +19,7 @@ import {
 import type { MemoryManager } from "../memory/memory-manager.js";
 import { stripMemoryBlock } from "../memory/memory-stream-filter.js";
 import { resolveSessionTags } from "../memory/tag-utils.js";
-import { executeToolCall, prepareTools, rollbackLastTurn } from "./session-helpers.js";
+import { estimatePromptTokens, executeToolCallsBatch, prepareTools, rollbackLastTurn } from "./session-helpers.js";
 import { SessionStream } from "./session-stream.js";
 import {
   acquireSessionLock, clearCommittedSessionVersion,
@@ -55,6 +55,11 @@ export interface SessionContextBuilder {
     provider: IProvider,
     options?: { signal?: AbortSignal; reservedSystemTokens?: number }
   ): Promise<{ system?: string; messages: ChatMessage[]; compacted: boolean }>;
+  recordActualUsage?(
+    estimatedPromptTokens: number,
+    actualPromptTokens: number,
+    sessionKey?: string
+  ): void;
 }
 
 /**
@@ -79,8 +84,11 @@ export class Session {
   private explicitPinnedTarget?: number | string | EndpointTarget;
   private pinSessionOption?: boolean;
   private defaultReasoning?: ReasoningSetting;
+  private defaultCacheControl?: boolean;
   private defaultTools?: ToolSpec[];
   private defaultMaxToolRounds: number;
+  private defaultParallelToolCalls: boolean;
+  private defaultToolTimeoutMs?: number;
   private optimisticLocking: boolean;
   private defaultPersistToolsOnError: boolean;
   private loadedVersion?: number;
@@ -158,10 +166,13 @@ export class Session {
     pinnedTarget?: number | string | EndpointTarget;
     pinSession?: boolean;
     reasoning?: ReasoningSetting;
+    cacheControl?: boolean;
     memory?: boolean | string[] | SessionMemoryOptions;
     memoryManager?: MemoryManager;
     tools?: ToolSpec[];
     maxToolRounds?: number;
+    parallelToolCalls?: boolean;
+    toolTimeoutMs?: number;
     optimisticLocking?: boolean;
     persistToolsOnError?: boolean;
     hooks?: AIClientHooks;
@@ -180,8 +191,11 @@ export class Session {
     this.explicitPinnedTarget = options.pinnedTarget;
     this.pinSessionOption = options.pinSession;
     this.defaultReasoning = options.reasoning;
+    this.defaultCacheControl = options.cacheControl;
     this.defaultTools = options.tools;
     this.defaultMaxToolRounds = options.maxToolRounds ?? 5;
+    this.defaultParallelToolCalls = options.parallelToolCalls ?? true;
+    this.defaultToolTimeoutMs = options.toolTimeoutMs;
     this.optimisticLocking = options.optimisticLocking ?? true;
     this.defaultPersistToolsOnError = options.persistToolsOnError ?? true;
     this.hooks = options.hooks;
@@ -251,10 +265,11 @@ export class Session {
 
   /** Helper to unwrap underlying LoadBalancedProvider across proxy wrappers (like CachedProvider). */
   private getUnderlyingLoadBalancedProvider(): LoadBalancedProvider | undefined {
-    let cur: any = this.provider;
-    while (cur) {
+    let cur: unknown = this.provider;
+    while (cur && typeof cur === "object") {
       if (cur instanceof LoadBalancedProvider) return cur;
-      if (typeof cur.getUnderlyingProvider === "function") cur = cur.getUnderlyingProvider();
+      const wrapper = cur as { getUnderlyingProvider?: () => unknown };
+      if (typeof wrapper.getUnderlyingProvider === "function") cur = wrapper.getUnderlyingProvider();
       else break;
     }
     return undefined;
@@ -378,8 +393,11 @@ export class Session {
       explicitPinnedTarget: this.explicitPinnedTarget,
       pinSessionOption: this.pinSessionOption,
       defaultReasoning: this.defaultReasoning,
+      defaultCacheControl: this.defaultCacheControl,
       defaultTools: this.defaultTools,
       defaultMaxToolRounds: this.defaultMaxToolRounds,
+      defaultParallelToolCalls: this.defaultParallelToolCalls,
+      defaultToolTimeoutMs: this.defaultToolTimeoutMs,
       defaultPersistToolsOnError: this.defaultPersistToolsOnError,
       memoryManager: this.memoryManager,
       sessionMemoryOptions: this.sessionMemoryOptions,
@@ -394,6 +412,13 @@ export class Session {
       persistSession: this.persistSession.bind(this),
       buildTurnRequest: this.buildTurnRequest.bind(this),
       runPostTurnMemoryExtraction: this.runPostTurnMemoryExtraction.bind(this),
+      recordActualUsage: (estimatedPromptTokens: number, actualPromptTokens: number) => {
+        this.contextBuilder?.recordActualUsage?.(
+          estimatedPromptTokens,
+          actualPromptTokens,
+          `${this.userId}\0${this.sessionId}`
+        );
+      },
     };
   }
 
@@ -410,7 +435,10 @@ export class Session {
 
       const { toolDefs, toolMap } = prepareTools(options?.tools ?? this.defaultTools);
       const maxToolRounds = Math.max(0, options?.maxToolRounds ?? this.defaultMaxToolRounds);
+      const parallelToolCalls = options?.parallelToolCalls ?? this.defaultParallelToolCalls;
+      const toolTimeoutMs = options?.toolTimeoutMs ?? this.defaultToolTimeoutMs;
       const effectiveReasoning = options?.reasoning ?? this.defaultReasoning;
+      const effectiveCacheControl = options?.cacheControl ?? this.defaultCacheControl;
 
       let toolRounds = 0;
       let totalToolCalls = 0;
@@ -455,6 +483,7 @@ export class Session {
             pinnedTarget: this.explicitPinnedTarget,
             pinSession: this.pinSessionOption,
             reasoning: effectiveReasoning,
+            cacheControl: effectiveCacheControl,
           });
 
           const requestedCalls = response.toolCalls;
@@ -482,27 +511,34 @@ export class Session {
             toolCalls: requestedCalls,
           });
 
-          for (const call of requestedCalls) {
-            if (options?.signal?.aborted) throw createAbortError(options.signal);
-            const serializedResult = await executeToolCall({
-              call,
-              toolMap,
-              round: toolRounds,
-              userId: this.userId,
-              sessionId: this.sessionId,
-              signal: options?.signal,
-              hooks: this.hooks,
-              logger: this.logger,
-            });
+          if (options?.signal?.aborted) throw createAbortError(options.signal);
+          const batchResults = await executeToolCallsBatch({
+            calls: requestedCalls,
+            toolMap,
+            round: toolRounds,
+            userId: this.userId,
+            sessionId: this.sessionId,
+            parallel: parallelToolCalls,
+            timeoutMs: toolTimeoutMs,
+            signal: options?.signal,
+            hooks: this.hooks,
+            logger: this.logger,
+          });
+          for (const res of batchResults) {
             sessionData.messages.push({
               id: this.generateId(),
               role: "tool",
-              toolCallId: call.id,
-              name: call.name,
-              content: serializedResult,
+              toolCallId: res.call.id,
+              name: res.call.name,
+              content: res.serialized,
               createdAt: Date.now(),
             });
-            loopMessages.push({ role: "tool", toolCallId: call.id, name: call.name, content: serializedResult });
+            loopMessages.push({
+              role: "tool",
+              toolCallId: res.call.id,
+              name: res.call.name,
+              content: res.serialized,
+            });
           }
         }
 
@@ -554,6 +590,14 @@ export class Session {
 
         persistAttempted = true;
         await this.persistSession(sessionData);
+
+        if (response.usage?.promptTokens && typeof this.contextBuilder?.recordActualUsage === "function") {
+          this.contextBuilder.recordActualUsage(
+            estimatePromptTokens(turn.systemPrompt, loopMessages),
+            response.usage.promptTokens,
+            `${this.userId}\0${this.sessionId}`
+          );
+        }
 
         if (this.memoryManager && this.resolvedMemoryTags) {
           await this.runPostTurnMemoryExtraction({
