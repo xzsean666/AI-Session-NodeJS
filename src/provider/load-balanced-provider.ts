@@ -12,6 +12,7 @@ import { AuthenticationError, InvalidRequestError, ProviderError, RateLimitError
 import type { AIClientHooks, LoadBalancerHealth, Logger, TargetHealth } from "../types/telemetry.js";
 import { safeInvokeHook } from "../types/telemetry.js";
 import { ProviderManager } from "./provider-manager.js";
+import { redactUrl } from "./utils.js";
 import {
   normalizeEndpointTargets,
   type LoadBalancedProviderOptions,
@@ -157,7 +158,7 @@ export class LoadBalancedProvider implements IProvider {
       const successCount = m?.successCount ?? 0;
       return {
         index,
-        baseUrl: t.baseUrl,
+        baseUrl: redactUrl(t.baseUrl),
         protocol: t.protocol ?? this.protocol,
         model: t.model ?? this.model,
         status: isCooling ? "cooling_down" : "healthy",

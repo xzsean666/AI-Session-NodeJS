@@ -8,6 +8,7 @@ import {
   validateAndDeduplicateKbIds,
   type KnowledgeSearchDeps,
 } from "./knowledge-search.js";
+import { routeKnowledgeBasesWithFallback } from "./knowledge-router.js";
 
 function emptyToolResult() {
   return {
@@ -15,12 +16,11 @@ function emptyToolResult() {
     matchedTags: [] as string[],
     injectedTokens: 0,
     context: "",
-    chunks: [] as Array<{
+    sources: [] as Array<{
       pool: "kb" | "tag";
       sourceId: string;
       docId: string;
       heading: string;
-      content: string;
       score: number;
     }>,
   };
@@ -58,7 +58,13 @@ export function createKnowledgeTool(
     allowedTagMap.set(toCanonicalTag(parsed), parsed.raw);
   }
 
-  const kbSources = allowedKbIds.length > 0 ? deps.store.listKbSources(allowedKbIds) : [];
+  const useAutoRoute = Boolean(options.autoRoute);
+  const kbSources =
+    useAutoRoute && allowedKbIds.length === 0
+      ? deps.store.listKbSources()
+      : allowedKbIds.length > 0
+        ? deps.store.listKbSources(allowedKbIds)
+        : [];
   const tagSources =
     allowedTagParsed.length > 0
       ? deps.store.listTagSources(allowedTagParsed.map((t) => ({ scope: t.scope, tag: t.tag })))
@@ -69,35 +75,42 @@ export function createKnowledgeTool(
   const kbSourceIdSet = new Set<string>();
   const tagSourceIdSet = new Set<string>();
 
-  for (const src of kbSources) {
-    const token = `kb:${src.id}`;
-    kbSourceIdSet.add(token);
-    enumValues.push(token);
-    const desc = src.description || src.title || "Application knowledge base";
-    sourceLines.push(`- ${token}: ${desc}`);
-  }
-  for (const kbId of allowedKbIds) {
-    const token = `kb:${kbId}`;
-    if (!kbSourceIdSet.has(token)) {
+  if (!useAutoRoute) {
+    for (const src of kbSources) {
+      const token = `kb:${src.id}`;
+      kbSourceIdSet.add(token);
       enumValues.push(token);
+      const desc = src.description || src.title || "Application knowledge base";
+      sourceLines.push(`- ${token}: ${desc}`);
     }
-  }
+    for (const kbId of allowedKbIds) {
+      const token = `kb:${kbId}`;
+      if (!kbSourceIdSet.has(token)) {
+        enumValues.push(token);
+      }
+    }
 
-  for (const src of tagSources) {
-    tagSourceIdSet.add(src.canonicalTag);
-    enumValues.push(src.canonicalTag);
-    const desc = src.description || src.title || "Scoped knowledge tag";
-    sourceLines.push(`- ${src.canonicalTag}: ${desc}`);
-  }
-  for (const canonical of allowedTagMap.keys()) {
-    if (!tagSourceIdSet.has(canonical)) {
-      enumValues.push(canonical);
+    for (const src of tagSources) {
+      tagSourceIdSet.add(src.canonicalTag);
+      enumValues.push(src.canonicalTag);
+      const desc = src.description || src.title || "Scoped knowledge tag";
+      sourceLines.push(`- ${src.canonicalTag}: ${desc}`);
+    }
+    for (const canonical of allowedTagMap.keys()) {
+      if (!tagSourceIdSet.has(canonical)) {
+        enumValues.push(canonical);
+      }
     }
   }
 
   const baseDesc =
     options.description ??
-    "Search authorized knowledge bases and return the most relevant grounded excerpts.";
+    [
+      "Search authorized knowledge bases (including private user notes, shared/company policies, and domain docs) and return the most relevant grounded excerpts.",
+      "IMPORTANT: You DO have access to these private and company documents through this tool—ALWAYS call it before answering policy, project, product, or personal-note questions, and never claim you cannot look them up without searching first.",
+      "For non-English knowledge bases or cross-lingual questions, pass concise keywords (with 2-3 synonyms) matching the source language, preserving product names, IDs, SKUs, and code symbols verbatim.",
+      "If no relevant excerpts are returned, retry once with alternative keywords or synonyms.",
+    ].join(" ");
   const description =
     sourceLines.length > 0
       ? `${baseDesc}\nAvailable sources:\n${sourceLines.join("\n")}`
@@ -117,7 +130,7 @@ export function createKnowledgeTool(
     };
   }
 
-  return {
+  const toolSpec: ToolSpec = {
     name: options.name ?? "query_knowledge",
     description,
     parameters: {
@@ -133,8 +146,25 @@ export function createKnowledgeTool(
 
       let targetKbs = allowedKbIds;
       let targetTags = Array.from(allowedTagMap.keys());
+      let effectiveTransform = options.transformQuery;
+      const fallbackTransform = options.transformQuery ?? deps.defaultTransformQuery;
 
-      if (Array.isArray(args.sources) && args.sources.length > 0) {
+      if (useAutoRoute) {
+        const candidateSources =
+          allowedKbIds.length > 0
+            ? deps.store.listKbSources(allowedKbIds)
+            : deps.store.listKbSources();
+        const routeCfg = typeof options.autoRoute === "object" ? options.autoRoute : {};
+        const { routed, transformedQuery } = await routeKnowledgeBasesWithFallback(
+          candidateSources,
+          { ...routeCfg, query },
+          { transformQuery: fallbackTransform, readTags: targetTags }
+        );
+        if (transformedQuery !== undefined) {
+          effectiveTransform = () => transformedQuery;
+        }
+        targetKbs = routed.kbs;
+      } else if (Array.isArray(args.sources) && args.sources.length > 0) {
         const pickedKbs: string[] = [];
         const pickedTags: string[] = [];
         for (const rawSource of args.sources) {
@@ -169,6 +199,7 @@ export function createKnowledgeTool(
         maxTokens: options.maxTokens ?? deps.defaultMaxTokens,
         fallbackOnNoMatch: options.fallbackOnNoMatch,
         vectorSearch: options.vectorSearch,
+        transformQuery: effectiveTransform,
         includeTOC: false,
       });
 
@@ -177,15 +208,28 @@ export function createKnowledgeTool(
         matchedTags: result.matchedTags,
         injectedTokens: result.injectedTokens,
         context: result.systemPrompt,
-        chunks: result.chunks.map((c) => ({
+        // Metadata only — chunk content is already embedded once inside `context` to avoid doubling tool tokens.
+        sources: result.chunks.map((c) => ({
           pool: c.pool,
           sourceId: c.sourceId,
           docId: c.docId,
           heading: c.heading,
-          content: c.content,
           score: c.score,
         })),
       };
     },
   };
+
+  // Mark as a safe, read-only knowledge lookup tool so Session can automatically retry once
+  // if a lightweight model prematurely says it "cannot look up" info without calling the tool.
+  Object.defineProperty(toolSpec, KNOWLEDGE_TOOL_MARKER, {
+    value: true,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+
+  return toolSpec;
 }
+
+export const KNOWLEDGE_TOOL_MARKER = Symbol.for("ai-session.readOnlyKnowledgeTool");

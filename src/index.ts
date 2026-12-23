@@ -46,6 +46,9 @@ export * from "./memory/memory-manager.js";
 export * from "./knowledge/markdown-chunker.js";
 export * from "./knowledge/code-skeleton.js";
 export * from "./knowledge/query-utils.js";
+export * from "./knowledge/query-expander.js";
+export * from "./knowledge/knowledge-router.js";
+export * from "./knowledge/knowledge-groups.js";
 export * from "./knowledge/fs-sync.js";
 export * from "./knowledge/knowledge-service.js";
 

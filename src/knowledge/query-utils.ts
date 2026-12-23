@@ -50,7 +50,7 @@ export function expandKnowledgeQuery(
 
   const isBrief = textQuery.length <= 30;
   const hasPronoun =
-    /(^|\s)(it|this|that|these|those|its|how much|what about|它|这个|那|它们|多少钱|怎么样)(\s|$|[?？,.])/i.test(
+    /(^|\s)(it|this|that|these|those|its|how much|what about|它|这个|那|它们|多少钱|怎么样)(\s|$|[?？,.])|(?:それ|これ|あれ|さっき|いくら)/i.test(
       textQuery
     );
 

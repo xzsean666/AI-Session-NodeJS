@@ -56,4 +56,30 @@ describe("Docs & Version Consistency Guard", () => {
       expect(text).not.toMatch(/\bpinSession\s*:/);
     }
   });
+
+  it("keeps SQLite schema versions aligned between src and AI docs", () => {
+    const readConst = (rel: string, name: string): string => {
+      const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
+      const m = src.match(new RegExp(`${name}\\s*=\\s*(\\d+)`));
+      expect(m, `${name} not found in ${rel}`).not.toBeNull();
+      return m![1];
+    };
+
+    const sessionV = readConst("src/storage/sqlite-storage.ts", "SESSION_SCHEMA_VERSION");
+    const kbV = readConst("src/storage/sqlite-knowledge-schema.ts", "KNOWLEDGE_SCHEMA_VERSION");
+    const memV = readConst("src/storage/sqlite-memory-schema.ts", "MEMORY_SCHEMA_VERSION");
+
+    for (const rel of ["docs/AI/AI_REFERENCE.md", "docs/AI/ARCHITECTURE.md"]) {
+      const doc = fs.readFileSync(path.join(ROOT, rel), "utf8");
+      for (const m of doc.matchAll(/`session_storage`\s*v(\d+)/g)) {
+        expect(m[1], `${rel} session_storage`).toBe(sessionV);
+      }
+      for (const m of doc.matchAll(/`knowledge_storage`\s*v(\d+)/g)) {
+        expect(m[1], `${rel} knowledge_storage`).toBe(kbV);
+      }
+      for (const m of doc.matchAll(/`persistent_memory`\s*v(\d+)/g)) {
+        expect(m[1], `${rel} persistent_memory`).toBe(memV);
+      }
+    }
+  });
 });

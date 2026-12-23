@@ -10,6 +10,7 @@ import {
   InvalidRequestError,
   LoadBalancedProvider,
   OpenAICompatibleProvider,
+  createQueryExpander,
   parseScopedTag,
 } from "../../src/index.js";
 
@@ -307,6 +308,7 @@ describe.skipIf(!RUN_LIVE || !apiKey)("Live NVIDIA NIM E2E Suite (reasoning: fal
     }
     expect(await s1.export("markdown")).not.toContain(DEFAULT_MEMORY_START_TAG);
 
+    await ai1.flushMemory();
     const stats1 = await ai1.memory.getStats("user:u_mem", "prefs");
     expect(stats1.activeMemories).toBeGreaterThanOrEqual(1);
     expect(memoryErrors).toHaveLength(0);
@@ -479,4 +481,296 @@ describe.skipIf(!RUN_LIVE || !apiKey)("Live NVIDIA NIM E2E Suite (reasoning: fal
 
     await ai.closeAsync();
   }, 45_000);
+
+  it("11. Live Tool Calling on English KB from Chinese & Japanese queries (metadata-only sources, zero content dup)", async () => {
+    const ai = new AIClient({
+      provider: providerConfig,
+      dbPath: ":memory:",
+      reasoning: false,
+      knowledge: { enabled: true },
+    });
+
+    await ai.knowledge.kb.register({
+      id: "billing-policy",
+      title: "Billing Policy",
+      description: "Authoritative English documentation for VIP refunds, cancellation windows, and SLA credits.",
+      content: [
+        "# Billing Policy",
+        "## VIP Refund Window",
+        "VIP members receive a 100% full refund within 45 calendar days using approval code VIP-REFUND-45.",
+        "## SLA Credits",
+        "Enterprise uptime SLA is 99.95%. Monthly downtime credits are issued automatically.",
+      ].join("\n"),
+    });
+
+    // Chitchat should NOT trigger the knowledge tool unnecessarily
+    const kbTool = ai.knowledge.createTool({
+      name: "query_knowledge",
+      kbs: ["billing-policy"],
+      limit: 5,
+      maxTokens: 1200,
+    });
+    const s = ai.session({
+      userId: "u_tool_i18n",
+      sessionId: "s_tool_i18n",
+      system:
+        "You are a concise customer support assistant. For any billing, refund, or SLA question, ALWAYS call `query_knowledge` first using concise English keywords. Always respond in the user's current language.",
+      tools: [kbTool],
+    });
+
+    const zhRes = await s.chat("VIP会员的退款期限是几天？批准码是什么？请用中文简洁回答。", {
+      maxTokens: 256,
+      temperature: 0,
+    });
+    expect(zhRes.reasoning).toBeUndefined();
+    expect(zhRes.toolRounds).toBeGreaterThanOrEqual(1);
+    expect(zhRes.content).toContain("45");
+    expect(zhRes.content).toContain("VIP-REFUND-45");
+
+    // Verify persisted role:"tool" message stores metadata-only `sources` without duplicate `content`
+    const hist = await s.getHistory();
+    const toolMsgs = hist.filter((m) => m.role === "tool");
+    expect(toolMsgs.length).toBeGreaterThanOrEqual(1);
+    const parsedTool = JSON.parse(String(toolMsgs[0].content)) as {
+      context: string;
+      sources: Array<Record<string, unknown>>;
+    };
+    expect(parsedTool.context).toContain("VIP-REFUND-45");
+    expect(Array.isArray(parsedTool.sources)).toBe(true);
+    expect(parsedTool.sources.every((src) => !("content" in src))).toBe(true);
+    expect("chunks" in parsedTool).toBe(false);
+
+    // Japanese question in a fresh session also triggers English lookup and answers with exact fact
+    const sJa = ai.session({
+      userId: "u_tool_ja",
+      sessionId: "s_tool_ja",
+      system:
+        "You are a concise customer support assistant. For any billing, refund, or SLA question, ALWAYS call `query_knowledge` first using concise English keywords. Always respond in the user's current language.",
+      tools: [kbTool],
+    });
+    const jaRes = await sJa.chat("VIP会員の返金期間は何日ですか？承認コードも教えてください。", {
+      maxTokens: 256,
+      temperature: 0,
+    });
+    expect(jaRes.reasoning).toBeUndefined();
+    expect(jaRes.toolRounds).toBeGreaterThanOrEqual(1);
+    expect(jaRes.content).toContain("45");
+    expect(jaRes.content).toContain("VIP-REFUND-45");
+
+    // Simple greeting does not force a tool call
+    const sGreet = ai.session({
+      userId: "u_tool_greet",
+      sessionId: "s_tool_greet",
+      system:
+        "You are a concise assistant. Only call `query_knowledge` for billing, refund, or SLA questions.",
+      tools: [kbTool],
+    });
+    const greetRes = await sGreet.chat("Hi! Good morning.", {
+      maxTokens: 64,
+      temperature: 0,
+    });
+    expect(greetRes.toolRounds ?? 0).toBe(0);
+    expect(greetRes.reasoning).toBeUndefined();
+
+    await ai.closeAsync();
+  }, 90_000);
+
+  it("12. Live multi-tenant scoped-tag KB Tool isolation (private + shared, zero cross-user leak)", async () => {
+    const ai = new AIClient({
+      provider: providerConfig,
+      dbPath: ":memory:",
+      reasoning: false,
+      knowledge: { enabled: true },
+    });
+
+    ai.knowledge.tag.upsert({
+      userId: "admin",
+      tags: ["shared:handbook"],
+      docId: "handbook",
+      description: "Shared company policy",
+      content: "# Handbook\n## Expense Policy\nSubmit travel receipts within 14 days via code EXP-14.",
+      allowSharedWrite: true,
+    });
+    ai.knowledge.tag.upsert({
+      userId: "alice",
+      tags: ["notes"],
+      docId: "alice-note",
+      description: "Alice private project notes",
+      content: "# Alice Notes\nSecret project codename is SAPPHIRE-88.",
+    });
+    ai.knowledge.tag.upsert({
+      userId: "bob",
+      tags: ["notes"],
+      docId: "bob-note",
+      description: "Bob private project notes",
+      content: "# Bob Notes\nSecret project codename is RUBY-77.",
+    });
+
+    const aliceTool = ai.knowledge.createTool({
+      name: "query_knowledge",
+      userId: "alice",
+      readTags: ["shared:handbook", "notes"],
+    });
+    const aliceSession = ai.session({
+      userId: "alice",
+      sessionId: "alice_kb_tool",
+      system: "Always call `query_knowledge` before answering policy or project codename questions.",
+      tools: [aliceTool],
+    });
+
+    const aliceRes = await aliceSession.chat(
+      "What is my private project codename and the shared expense policy code?",
+      { maxTokens: 256, temperature: 0 }
+    );
+    expect(aliceRes.reasoning).toBeUndefined();
+    const normalizedAlice = aliceRes.content.replace(/[\u2010-\u2015]/g, "-");
+    expect(normalizedAlice).toContain("SAPPHIRE-88");
+    expect(normalizedAlice).toContain("EXP-14");
+    expect(normalizedAlice).not.toContain("RUBY-77");
+
+    // Even direct execution asking for Bob's tag is strictly blocked
+    const denied = (await aliceTool.execute!(
+      { query: "RUBY-77", sources: ["user:bob:notes"] },
+      { callId: "c-deny", toolName: "query_knowledge", userId: "alice", sessionId: "alice_kb_tool" }
+    )) as { sources: unknown[]; context: string };
+    expect(denied.sources).toEqual([]);
+    expect(denied.context).toBe("");
+
+    await ai.closeAsync();
+  }, 60_000);
+
+  it("13. Live createQueryExpander + dual-path RRF retrieval on English KB with Japanese query", async () => {
+    const fastProvider = new OpenAICompatibleProvider(providerConfig);
+    const expander = createQueryExpander({
+      provider: fastProvider,
+      cacheSize: 64,
+      timeoutMs: 15_000,
+    });
+
+    const ai = new AIClient({
+      provider: providerConfig,
+      dbPath: ":memory:",
+      reasoning: false,
+      knowledge: { enabled: true },
+    });
+
+    await ai.knowledge.kb.register({
+      id: "shipping",
+      description: "International shipping rules",
+      content: "# Shipping\n## Express Delivery\nInternational express delivery takes 3 business days with fee $25.",
+    });
+
+    const s = ai.session({
+      userId: "u_exp",
+      sessionId: "s_exp",
+      system: "Answer concisely using the provided context in the user's language.",
+      knowledge: {
+        kbs: ["shipping"],
+        transformQuery: expander,
+      },
+    });
+    const res = await s.chat("国際エクスプレス配送は何日かかりますか？料金はいくらですか？", {
+      maxTokens: 192,
+      temperature: 0,
+    });
+    expect(res.reasoning).toBeUndefined();
+    expect(res.content).toContain("3");
+    expect(res.content).toContain("25");
+
+    await ai.closeAsync();
+  }, 60_000);
+
+  it("14. Live Chinese inline memory extraction with default bilingual keywords & cross-lingual recall", async () => {
+    const memDbPath = path.join(tmpDir, "bilingual-memory-e2e.db");
+    const ai1 = new AIClient({
+      provider: providerConfig,
+      dbPath: memDbPath,
+      reasoning: false,
+      memory: { enabled: true },
+    });
+
+    const s1 = ai1.session({
+      userId: "u_bi",
+      sessionId: "bi_s1",
+      system: "You are a concise helpful assistant.",
+      memory: { tags: ["prefs"] },
+    });
+
+    const turn1 = await s1.chat(
+      "请记住我的长期偏好：我喜欢深色模式界面，数据库使用 PostgreSQL，项目代号是 EMERALD-55。",
+      { maxTokens: 512, temperature: 0 }
+    );
+    expect(turn1.reasoning).toBeUndefined();
+    expect(turn1.content).not.toContain(DEFAULT_MEMORY_START_TAG);
+    expect(turn1.content).not.toContain(DEFAULT_MEMORY_END_TAG);
+    await ai1.flushMemory();
+
+    const saved = await ai1.memory.list({ scope: "user:u_bi", tags: ["prefs"], status: "active" });
+    expect(saved.length).toBeGreaterThanOrEqual(1);
+    const allKeywords = saved.flatMap((m) => m.keywords).join(" ").toLowerCase();
+    // Should contain verbatim code/product entity or canonical English keywords
+    expect(
+      allKeywords.includes("emerald-55") ||
+        allKeywords.includes("postgresql") ||
+        allKeywords.includes("dark")
+    ).toBe(true);
+
+    // Cross-lingual English recall works against the memory stored from Chinese conversation
+    const enRecall = await s1.recall("EMERALD-55 dark mode PostgreSQL");
+    expect(enRecall.length).toBeGreaterThanOrEqual(1);
+
+    await ai1.closeAsync();
+  }, 60_000);
+
+  it("15. Live weak-30B-friendly nested depth:2 KB + autoRoute tool + forced round-0 toolChoice", async () => {
+    const root = path.join(tmpDir, "live-nested-restaurants");
+    fs.mkdirSync(path.join(root, "tokyo/sushi-zen"), { recursive: true });
+    fs.mkdirSync(path.join(root, "osaka/sushi-zen"), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, "tokyo/sushi-zen/info.md"),
+      "---\ntitle: Sushi Zen\naliases: [寿司禅, すし禅]\n---\n# Sushi Zen Tokyo\n## Phone\nPhone: 03-1000-2000.\n"
+    );
+    fs.writeFileSync(
+      path.join(root, "osaka/sushi-zen/info.md"),
+      "---\ntitle: Sushi Zen\naliases: [寿司禅, すし禅]\n---\n# Sushi Zen Osaka\n## Phone\nPhone: 06-3000-4000.\n"
+    );
+
+    const ai = new AIClient({
+      provider: providerConfig,
+      dbPath: ":memory:",
+      reasoning: false,
+      knowledge: { enabled: true },
+    });
+
+    await ai.knowledge.kb.registerGroups({
+      path: root,
+      prefix: "rest-",
+      depth: 2,
+    });
+
+    const smartTool = ai.knowledge.createTool({
+      name: "query_knowledge",
+      autoRoute: { maxKbs: 1 },
+    });
+
+    const s = ai.session({
+      userId: "u_nested",
+      sessionId: "s_nested",
+      system: "Answer concisely in English using the knowledge tool result.",
+      tools: [smartTool],
+    });
+
+    const res = await s.chat("What is the phone number of Osaka Sushi Zen?", {
+      toolChoice: { name: "query_knowledge" },
+      maxTokens: 128,
+      temperature: 0,
+    });
+    expect(res.reasoning).toBeUndefined();
+    expect(res.toolRounds).toBe(1);
+    const norm = res.content.replace(/[\u2010-\u2015]/g, "-");
+    expect(norm).toContain("06-3000-4000");
+    expect(norm).not.toContain("03-1000-2000");
+
+    await ai.closeAsync();
+  }, 60_000);
 });

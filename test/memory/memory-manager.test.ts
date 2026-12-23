@@ -369,4 +369,46 @@ describe("MemoryManager", () => {
     await manager.rebuildIndex();
     await manager.close();
   });
+
+  it("merges cross-lingual near-duplicate memories when canonical keywords strongly overlap", async () => {
+    const store = new SQLiteMemoryStorage({ dbPath: ":memory:" });
+    const manager = new MemoryManager(store);
+
+    const zh = (
+      await manager.add({
+        userId: "u1",
+        tags: ["prefs"],
+        kind: "preference",
+        summary: "用户偏好深色模式和紧凑表格布局。",
+        keywords: ["dark_mode", "compact_table", "ui_layout", "preference"],
+      })
+    )[0];
+
+    const en = (
+      await manager.add({
+        userId: "u1",
+        tags: ["prefs"],
+        kind: "preference",
+        summary: "User prefers dark mode and compact table layouts.",
+        keywords: ["dark_mode", "compact_table", "ui_layout", "preference"],
+      })
+    )[0];
+
+    expect(en.id).toBe(zh.id);
+    expect(await manager.list({ scope: "user:u1", tags: ["prefs"], status: "active" })).toHaveLength(1);
+
+    // Different kind should NOT merge cross-lingually
+    const rule = (
+      await manager.add({
+        userId: "u1",
+        tags: ["prefs"],
+        kind: "rule",
+        summary: "始终在所有页面默认启用深色主题。",
+        keywords: ["dark_mode", "compact_table", "ui_layout", "preference"],
+      })
+    )[0];
+    expect(rule.id).not.toBe(zh.id);
+
+    await manager.close();
+  });
 });

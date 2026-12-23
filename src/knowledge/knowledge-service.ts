@@ -4,7 +4,10 @@ import type { IKnowledgeStore } from "../storage/knowledge-store-interface.js";
 import { InvalidRequestError } from "../types/errors.js";
 import {
   DEFAULT_KNOWLEDGE_DEFAULTS,
+  type KbRegisterGroupsInput,
   type KbRegisterInput,
+  type KbRouteOptions,
+  type KbRouteResult,
   type KbSearchOptions,
   type KbSourceInfo,
   type KbUpsertDocumentInput,
@@ -13,6 +16,7 @@ import {
   type KnowledgeConfig,
   type KnowledgeContextResult,
   type KnowledgeDocumentRecord,
+  type KnowledgeGroupsSyncResult,
   type KnowledgeMode,
   type KnowledgeSearchOptions,
   type KnowledgeStats,
@@ -30,6 +34,8 @@ import type { ToolSpec } from "../types/session.js";
 import type { KnowledgeSearchEvent } from "../types/telemetry.js";
 import { extractCodeSkeleton } from "./code-skeleton.js";
 import type { KnowledgeFsAdapter, KnowledgeFsWatcherHandle } from "./fs-sync.js";
+import { syncKnowledgeGroups } from "./knowledge-groups.js";
+import { routeKnowledgeBases } from "./knowledge-router.js";
 import {
   buildKnowledgeContext,
   normalizeKbId,
@@ -135,10 +141,14 @@ export class KnowledgeService {
 
   private readonly watchers = new Map<string, KnowledgeFsWatcherHandle>();
   private readonly kbRegistrations = new Map<string, KbRegisterInput>();
+  private readonly kbAliases = new Map<string, string[]>();
+  private readonly groupMembers = new Map<string, Set<string>>();
 
   /** Application-level named KB pool (`kb`), isolated from the `tag` pool. */
   public readonly kb: {
     register: (input: KbRegisterInput) => Promise<KnowledgeSyncResult>;
+    registerGroups: (input: KbRegisterGroupsInput) => Promise<KnowledgeGroupsSyncResult>;
+    route: (options: KbRouteOptions) => Promise<KbRouteResult>;
     upsert: (input: KbUpsertDocumentInput) => KnowledgeDocumentRecord;
     sync: (kbId: string) => Promise<KnowledgeSyncResult>;
     deleteDoc: (kbId: string, docId: string) => boolean;
@@ -191,11 +201,14 @@ export class KnowledgeService {
       defaultMaxTokens: options.defaultMaxTokens,
       maxTagsPerSession: this.maxTagsPerSession,
       defaultVectorSearch: options.vectorSearch,
+      defaultTransformQuery: options.transformQuery,
       onSearch: options.onSearch,
     };
 
     this.kb = {
       register: (input) => this.registerKb(input),
+      registerGroups: (input) => this.registerKbGroups(input),
+      route: (opts) => this.routeKbs(opts),
       upsert: (input) => this.upsertKbDoc(input),
       sync: (kbId) => this.syncKb(kbId),
       deleteDoc: (kbId, docId) => this.store.deleteKbDocument(normalizeKbId(kbId), docId),
@@ -204,8 +217,8 @@ export class KnowledgeService {
       listSources: (kbIds) =>
         this.store.listKbSources(kbIds ? validateAndDeduplicateKbIds(kbIds) : undefined),
       listDocs: (kbId) => this.store.listKbDocuments(normalizeKbId(kbId)),
-      search: (opts) => this.search({ kbs: opts.kbs, query: opts.query, history: opts.history, limit: opts.limit, fallbackOnNoMatch: opts.fallbackOnNoMatch, vectorSearch: opts.vectorSearch }),
-      buildContext: (opts) => this.buildContext({ kbs: opts.kbs, query: opts.query, history: opts.history, limit: opts.limit, fallbackOnNoMatch: opts.fallbackOnNoMatch, vectorSearch: opts.vectorSearch, prompt: opts.prompt, maxTokens: opts.maxTokens, includeTOC: opts.includeTOC }),
+      search: (opts) => this.search({ kbs: opts.kbs, query: opts.query, history: opts.history, limit: opts.limit, fallbackOnNoMatch: opts.fallbackOnNoMatch, vectorSearch: opts.vectorSearch, transformQuery: opts.transformQuery }),
+      buildContext: (opts) => this.buildContext({ kbs: opts.kbs, query: opts.query, history: opts.history, limit: opts.limit, fallbackOnNoMatch: opts.fallbackOnNoMatch, vectorSearch: opts.vectorSearch, transformQuery: opts.transformQuery, prompt: opts.prompt, maxTokens: opts.maxTokens, includeTOC: opts.includeTOC }),
     };
 
     this.tag = {
@@ -215,8 +228,8 @@ export class KnowledgeService {
       deleteTag: (input) => this.deleteTag(input),
       listSources: (input) => this.listTagSources(input),
       listDocs: (input) => this.listTagDocs(input),
-      search: (opts) => this.search({ userId: opts.userId, readTags: opts.readTags, query: opts.query, history: opts.history, limit: opts.limit, fallbackOnNoMatch: opts.fallbackOnNoMatch, vectorSearch: opts.vectorSearch }),
-      buildContext: (opts) => this.buildContext({ userId: opts.userId, readTags: opts.readTags, query: opts.query, history: opts.history, limit: opts.limit, fallbackOnNoMatch: opts.fallbackOnNoMatch, vectorSearch: opts.vectorSearch, prompt: opts.prompt, maxTokens: opts.maxTokens, includeTOC: opts.includeTOC }),
+      search: (opts) => this.search({ userId: opts.userId, readTags: opts.readTags, query: opts.query, history: opts.history, limit: opts.limit, fallbackOnNoMatch: opts.fallbackOnNoMatch, vectorSearch: opts.vectorSearch, transformQuery: opts.transformQuery }),
+      buildContext: (opts) => this.buildContext({ userId: opts.userId, readTags: opts.readTags, query: opts.query, history: opts.history, limit: opts.limit, fallbackOnNoMatch: opts.fallbackOnNoMatch, vectorSearch: opts.vectorSearch, transformQuery: opts.transformQuery, prompt: opts.prompt, maxTokens: opts.maxTokens, includeTOC: opts.includeTOC }),
     };
   }
 
@@ -434,10 +447,45 @@ export class KnowledgeService {
     return this.store.getKbDocument(kbId, input.docId)!;
   }
 
+  private async registerKbGroups(
+    input: KbRegisterGroupsInput
+  ): Promise<KnowledgeGroupsSyncResult> {
+    const fsAdapter = this.requireFsAdapter();
+    const deps = {
+      fsAdapter,
+      registerKb: (reg: KbRegisterInput) => this.registerKb(reg),
+      deleteKb: (kbId: string) => this.deleteKb(kbId),
+      setAliases: (kbId: string, aliases: string[]) => this.kbAliases.set(kbId, aliases),
+      deleteAliases: (kbId: string) => this.kbAliases.delete(kbId),
+      groupMembers: this.groupMembers,
+    };
+    const result = await syncKnowledgeGroups(deps, input);
+    if (input.watch) {
+      const maxDepth = Math.max(1, Math.min(6, Math.floor(input.depth ?? 1)));
+      const rootKey = `group:${result.rootPath}\0${input.prefix?.trim() ?? ""}\0${input.layout ?? "auto"}\0${maxDepth}`;
+      this.attachWatcher(
+        rootKey,
+        result.rootPath,
+        input.watchDebounceMs ?? DEFAULT_KNOWLEDGE_DEFAULTS.watchDebounceMs,
+        () => {
+          syncKnowledgeGroups(deps, { ...input, watch: false }).catch(() => {});
+        }
+      );
+    }
+    return result;
+  }
+
+  private async routeKbs(options: KbRouteOptions): Promise<KbRouteResult> {
+    const allowedIds = options.kbs ? validateAndDeduplicateKbIds(options.kbs) : undefined;
+    const sources = this.store.listKbSources(allowedIds);
+    return routeKnowledgeBases(sources, options, this.kbAliases);
+  }
+
   private deleteKb(kbId: string): boolean {
     const normalized = normalizeKbId(kbId);
     this.detachWatcher(`kb:${normalized}`);
     this.kbRegistrations.delete(normalized);
+    this.kbAliases.delete(normalized);
     return this.store.deleteKb(normalized);
   }
 

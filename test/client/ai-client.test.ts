@@ -74,4 +74,39 @@ describe("AIClient (TASK-008)", () => {
     });
     expect(aiMemory.getStorage()).toBeInstanceOf(MemoryStorage);
   });
+
+  it("forwards provider-level hooks (onCacheHit) to CachedProvider when cache is enabled", async () => {
+    const cacheHits: string[] = [];
+    const fetchMock = async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { role: "assistant", content: "cached reply" } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+
+    const ai = new AIClient({
+      provider: {
+        protocol: "openai",
+        baseUrl: "https://api.example.com/v1",
+        apiKey: "sk-test",
+        model: "gpt-4o",
+        fetch: fetchMock as typeof fetch,
+        hooks: {
+          onCacheHit: (e) => cacheHits.push(e.key),
+        },
+      },
+      storage: new MemoryStorage(),
+      cache: true,
+    });
+
+    const session = ai.session({ userId: "u1", sessionId: "s1" });
+    await session.chat("ping");
+    // Second identical provider call hits ResponseCache directly
+    const r2 = await ai.getProvider().chat({
+      messages: [{ role: "user", content: "ping" }],
+    });
+    expect(r2.cached).toBe(true);
+    expect(cacheHits).toHaveLength(1);
+  });
 });

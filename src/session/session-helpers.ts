@@ -29,6 +29,37 @@ export function prepareTools(tools?: ToolSpec[]): PreparedTools {
   return { toolDefs, toolMap };
 }
 
+const KNOWLEDGE_TOOL_MARKER = Symbol.for("ai-session.readOnlyKnowledgeTool");
+
+const REFUSAL_OR_UNCERTAINTY_RE =
+  /(?:i['’]?m not able to|i am not able to|i cannot (?:look up|access|check|find|retrieve)|i can['’]?t (?:look up|access|check|find|retrieve)|i don['’]?t have access|i do not have access|i['’]?m not sure which|i am not sure which|unable to (?:look up|access|check|retrieve)|don['’]?t know (?:the|which|your)|no access to|无法(?:查看|查询|访问|获取)|不能(?:查看|查询|访问)|没有权限|找不到相关|不确定|不清楚|不知道|アクセスできません|確認できません|調べられません|分かりません|わかりません)/i;
+
+/**
+ * Detects whether a model prematurely refused or claimed lack of access without calling tools.
+ */
+export function looksLikeKnowledgeRefusal(text: string): boolean {
+  const trimmed = text?.trim();
+  if (!trimmed || trimmed.length < 8) return false;
+  return REFUSAL_OR_UNCERTAINTY_RE.test(trimmed);
+}
+
+/**
+ * Returns the name of the unique read-only knowledge lookup tool registered on a session, if any.
+ */
+export function findReadOnlyKnowledgeToolName(toolMap: Map<string, ToolSpec>): string | undefined {
+  let found: string | undefined;
+  for (const [name, spec] of toolMap.entries()) {
+    if (
+      typeof spec.execute === "function" &&
+      Boolean((spec as unknown as Record<symbol, unknown>)[KNOWLEDGE_TOOL_MARKER])
+    ) {
+      if (found !== undefined) return undefined; // ambiguous when multiple knowledge tools are attached
+      found = name;
+    }
+  }
+  return found;
+}
+
 import { defaultTokenEstimator, estimateMessageTokens } from "../context/token-estimator.js";
 
 /**

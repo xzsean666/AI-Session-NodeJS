@@ -179,13 +179,21 @@ const SENSITIVE_QUERY_PARAMS = new Set([
 ]);
 
 /**
- * Redacts sensitive query parameters (e.g. `key`, `api_key`, `token`, `sig`) from a URL
- * before passing it to telemetry hooks or logs.
+ * Redacts sensitive query parameters (e.g. `key`, `api_key`, `token`, `sig`) and URL userinfo
+ * (`username:password@`) from a URL before passing it to telemetry hooks, health snapshots, or logs.
  */
 export function redactUrl(url: string): string {
   try {
     const parsed = new URL(url);
     let mutated = false;
+    if (parsed.username) {
+      parsed.username = "REDACTED";
+      mutated = true;
+    }
+    if (parsed.password) {
+      parsed.password = "REDACTED";
+      mutated = true;
+    }
     for (const param of Array.from(parsed.searchParams.keys())) {
       if (SENSITIVE_QUERY_PARAMS.has(param.toLowerCase())) {
         parsed.searchParams.set(param, "REDACTED");
@@ -194,10 +202,12 @@ export function redactUrl(url: string): string {
     }
     return mutated ? parsed.toString() : url;
   } catch {
-    return url.replace(
-      /([?&](?:key|api_?key|token|access_token|auth|authorization|sig|signature|x-api-key|x-goog-api-key|secret|password|client_secret)=)[^&#]*/gi,
-      "$1REDACTED"
-    );
+    return url
+      .replace(/(\/\/)[^/@\s]+@/g, "$1REDACTED@")
+      .replace(
+        /([?&](?:key|api_?key|token|access_token|auth|authorization|sig|signature|x-api-key|x-goog-api-key|secret|password|client_secret)=)[^&#]*/gi,
+        "$1REDACTED"
+      );
   }
 }
 

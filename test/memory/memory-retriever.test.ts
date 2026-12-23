@@ -331,6 +331,90 @@ describe("MemoryRetriever", () => {
     });
     expect(reordered.memories[0].memory.id).toBe(oldValid.id);
 
+    // Japanese anaphoric expansion + reply-language notice + symmetric transformQuery
+    expect(retriever.expandQuery("それはいくらですか？", "Redis Cluster 月額料金")).toContain("redis");
+
+    store.save({
+      scope: "user:u1",
+      tags: ["ops"],
+      summary: "User prefers dark mode and compact tables.",
+      importance: 0.9,
+      contentHash: "dark_mode_en",
+      tokens: 12,
+      keywords: ["dark", "mode", "compact", "tables"],
+      createdAt: now,
+    });
+    const xlingHit = await retriever.retrieve({
+      query: "ダークモード設定",
+      readTags,
+      options: {
+        transformQuery: async (q) => (q.includes("ダークモード") ? "dark mode" : q),
+      },
+      now,
+    });
+    expect(xlingHit.memories.some((m) => m.memory.summary.includes("dark mode"))).toBe(true);
+    expect(xlingHit.formattedContext).toContain("Respond in the user's current language");
+
+    // Failing transformQuery fails open and reports error hook
+    const errCountBefore = onMemoryError.mock.calls.length;
+    const xlingFallback = await retriever.retrieve({
+      query: "dark mode",
+      readTags,
+      options: {
+        transformQuery: async () => {
+          throw new Error("expander offline");
+        },
+      },
+      now,
+    });
+    expect(xlingFallback.memories.some((m) => m.memory.summary.includes("dark mode"))).toBe(true);
+    expect(onMemoryError.mock.calls.length).toBeGreaterThan(errCountBefore);
+
+    // Cross-scope duplicate summary deduplication: identical fact in shared + user scope injected ONLY ONCE
+    store.save({
+      scope: "shared",
+      tags: ["rules"],
+      summary: "All production releases require approval code REL-99.",
+      importance: 0.9,
+      contentHash: "shared_rel99",
+      tokens: 12,
+      keywords: ["production", "releases", "rel-99"],
+      createdAt: now,
+    });
+    store.save({
+      scope: "user:u1",
+      tags: ["ops"],
+      summary: "  all production releases require approval code REL-99. ",
+      importance: 0.8,
+      contentHash: "user_rel99",
+      tokens: 12,
+      keywords: ["production", "releases", "rel-99"],
+      createdAt: now,
+    });
+    const dedupMem = await retriever.retrieve({
+      query: "REL-99 production release",
+      readTags: [parseScopedTag("shared:rules", "u1"), parseScopedTag("ops", "u1")],
+      now,
+    });
+    const relHits = dedupMem.memories.filter((m) => m.memory.summary.toLowerCase().includes("rel-99"));
+    expect(relHits).toHaveLength(1);
+
+    // transformQuery receives the raw query (not history-expanded text) so shared LRU caches hit 100%
+    const seenTransformInputs: string[] = [];
+    await retriever.retrieve({
+      query: "それは？",
+      previousUserText: "Redis Cluster の月額料金",
+      readTags,
+      options: {
+        transformQuery: (q) => {
+          seenTransformInputs.push(q);
+          return q;
+        },
+      },
+      now,
+    });
+    expect(seenTransformInputs).toEqual(["それは？"]);
+
     store.close();
   });
 });

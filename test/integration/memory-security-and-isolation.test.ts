@@ -35,6 +35,7 @@ describe("Persistent Memory Security & OWASP ASI06 Isolation (TASK-020)", () => 
       dbPath: ":memory:",
       memory: {
         enabled: true,
+        extractMode: "inline",
         hooks: { onMemoryError },
       },
     });
@@ -129,6 +130,7 @@ describe("Persistent Memory Security & OWASP ASI06 Isolation (TASK-020)", () => 
       dbPath: ":memory:",
       memory: {
         enabled: true,
+        extractMode: "inline",
         hooks: { onMemoryError },
       },
     });

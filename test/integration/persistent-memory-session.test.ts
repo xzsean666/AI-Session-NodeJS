@@ -52,7 +52,12 @@ describe("Persistent Memory Session Integration (TASK-019)", () => {
       })(),
     };
 
-    const client = new AIClient({ provider: mockProvider, dbPath: ":memory:", cache: true });
+    const client = new AIClient({
+      provider: mockProvider,
+      dbPath: ":memory:",
+      cache: true,
+      memory: { enabled: true, extractMode: "inline" },
+    });
     const s1 = client.session({
       userId: "u1",
       sessionId: "s1",
@@ -256,7 +261,11 @@ describe("Persistent Memory Session Integration (TASK-019)", () => {
       })(),
     };
 
-    const client = new AIClient({ provider: mockProvider, dbPath: ":memory:" });
+    const client = new AIClient({
+      provider: mockProvider,
+      dbPath: ":memory:",
+      memory: { enabled: true, extractMode: "inline" },
+    });
     const s = client.session({ userId: "u1", sessionId: "abort-s", memory: true });
 
     let received = "";

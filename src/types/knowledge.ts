@@ -1,4 +1,5 @@
 import type { TokenEstimatorFn } from "../context/token-estimator.js";
+import type { IProvider } from "../provider/provider.js";
 import type { IKnowledgeStore } from "../storage/knowledge-store-interface.js";
 import type { ScoredMemory } from "./memory.js";
 
@@ -32,6 +33,19 @@ export const DEFAULT_KNOWLEDGE_DEFAULTS = {
   maxTagsPerSession: 20,
   watchDebounceMs: 300,
 } as const;
+
+/**
+ * Optional query transformer (e.g., translating non-English user messages into English keywords
+ * when all knowledge bases are maintained in English). Runs fail-open before retrieval.
+ */
+export type KnowledgeQueryTransformFn = (
+  query: string,
+  context: {
+    kbs: string[];
+    readTags: string[];
+    history?: Array<{ role: string; content: unknown }>;
+  }
+) => Promise<string> | string;
 
 /**
  * Optional custom vector search callback for hybrid lexical + semantic RRF fusion.
@@ -311,6 +325,100 @@ export interface KnowledgeSyncResult {
 }
 
 /**
+ * Directory layout mode for `knowledge.kb.registerGroups()`.
+ * - `auto`: Each subdirectory becomes an isolated KB, and each top-level `.md`/`.markdown`/`.txt` file becomes an isolated KB (default).
+ * - `subdirs`: Only immediate subdirectories become isolated KBs.
+ * - `files`: Only immediate supported files become isolated KBs.
+ */
+export type KnowledgeGroupLayout = "auto" | "subdirs" | "files";
+
+/**
+ * Options for automatically mounting a folder of entity subdirectories or standalone markdown files
+ * as physically isolated application KBs (`client.knowledge.kb.registerGroups`).
+ */
+export interface KbRegisterGroupsInput {
+  /** Root directory containing entity subdirectories and/or standalone markdown files. */
+  path: string;
+  /** Optional `kbId` prefix (e.g. `"rest-"`). Must not contain `:`. */
+  prefix?: string;
+  /** Discovery layout mode (default: `"auto"`). */
+  layout?: KnowledgeGroupLayout;
+  /**
+   * Directory nesting depth for entity grouping (default: `1`).
+   * Use `depth: 2` for two-level trees like `restaurants/tokyo/sushi-zen/` or `restaurants/tokyo/ramen.md`.
+   * Parent folder names are embedded into `kbId` and `[group: ...]` metadata for accurate routing.
+   */
+  depth?: number;
+  /** Indexing/injection mode for each entity KB (default: `"rag"`). */
+  mode?: KnowledgeMode;
+  /** Supported file extensions. */
+  extensions?: string[];
+  /** Substrings/patterns to ignore during scanning. */
+  ignore?: string[];
+  /** Force full reindex even if mtime/size are unchanged. */
+  forceReindex?: boolean;
+  /** Watch the root directory for added, modified, and removed entity folders/files. */
+  watch?: boolean;
+  /** Debounce delay for root watcher re-sync in milliseconds (default: 300ms). */
+  watchDebounceMs?: number;
+  /** Remove previously registered group KBs when their folder/file is deleted (default: `true`). */
+  pruneDeleted?: boolean;
+  /** Max tokens per Markdown section chunk (default: 800). */
+  maxSectionTokens?: number;
+  /** Token overlap between sub-chunks (default: 60). */
+  overlapTokens?: number;
+  /** Custom token estimator. */
+  tokenEstimator?: TokenEstimatorFn;
+}
+
+/**
+ * Result returned by `knowledge.kb.registerGroups()`.
+ */
+export interface KnowledgeGroupsSyncResult {
+  rootPath: string;
+  groups: KnowledgeSyncResult[];
+  addedKbs: string[];
+  removedKbs: string[];
+  totalGroups: number;
+  totalChunks: number;
+}
+
+/**
+ * Options for entity-level KB routing (`knowledge.kb.route()` / `SessionOptions.knowledge.autoRoute`).
+ */
+export interface KbRouteOptions {
+  query: string;
+  /** Restrict candidate KBs to this authorized whitelist (defaults to all registered `kb` sources). */
+  kbs?: string[];
+  /** Maximum number of matched KBs returned (default: `2`). */
+  maxKbs?: number;
+  /** Minimum deterministic match score (default: `1`). */
+  minScore?: number;
+  /** Return first `maxKbs` candidates when no entity matches (default: `false` to prevent cross-entity contamination). */
+  fallbackToAll?: boolean;
+  /** Recent conversation history used to keep follow-up turns locked onto the previously named entity. */
+  history?: Array<{ role: string; content: unknown }>;
+  /** Optional extra aliases per `kbId`. */
+  aliases?: Record<string, string[]>;
+  /** Optional fast LLM tie-breaker invoked only when deterministic matching finds 0 candidates. */
+  routerProvider?: IProvider;
+  /** Optional model override for `routerProvider`. */
+  routerModel?: string;
+}
+
+export interface KbRouteMatch {
+  kbId: string;
+  title?: string;
+  score: number;
+  matchedBy: Array<"id" | "group" | "title" | "alias" | "description" | "history" | "llm">;
+}
+
+export interface KbRouteResult {
+  kbs: string[];
+  matched: KbRouteMatch[];
+}
+
+/**
  * Query options for `knowledge.kb.search()`.
  */
 export interface KbSearchOptions {
@@ -320,6 +428,7 @@ export interface KbSearchOptions {
   limit?: number;
   fallbackOnNoMatch?: boolean;
   vectorSearch?: KnowledgeVectorSearchFn;
+  transformQuery?: KnowledgeQueryTransformFn;
 }
 
 /**
@@ -333,6 +442,7 @@ export interface TagSearchOptions {
   limit?: number;
   fallbackOnNoMatch?: boolean;
   vectorSearch?: KnowledgeVectorSearchFn;
+  transformQuery?: KnowledgeQueryTransformFn;
 }
 
 /**
@@ -347,6 +457,7 @@ export interface KnowledgeSearchOptions {
   limit?: number;
   fallbackOnNoMatch?: boolean;
   vectorSearch?: KnowledgeVectorSearchFn;
+  transformQuery?: KnowledgeQueryTransformFn;
 }
 
 /**
@@ -390,6 +501,13 @@ export interface KnowledgeToolOptions {
   maxTokens?: number;
   fallbackOnNoMatch?: boolean;
   vectorSearch?: KnowledgeVectorSearchFn;
+  /** Optional query rewriter/expander invoked fail-open before tool retrieval. */
+  transformQuery?: KnowledgeQueryTransformFn;
+  /**
+   * Automatically route tool queries to matching entity KB(s) by id/group/title/aliases
+   * (hiding large source `enum` lists so smaller models only need to pass `{ query }`).
+   */
+  autoRoute?: boolean | Omit<KbRouteOptions, "query" | "kbs" | "history">;
 }
 
 /**
@@ -412,6 +530,13 @@ export interface SessionKnowledgeOptions {
   includeTOC?: boolean;
   fallbackOnNoMatch?: boolean;
   vectorSearch?: KnowledgeVectorSearchFn;
+  /** Optional query rewriter/translator invoked before retrieval (e.g., non-English -> English). */
+  transformQuery?: KnowledgeQueryTransformFn;
+  /**
+   * Automatically route each turn to the matching entity KB(s) (by id/title/alias/history)
+   * before retrieval, preventing cross-entity BM25 overlap (e.g. multiple restaurant markdown files).
+   */
+  autoRoute?: boolean | Omit<KbRouteOptions, "query" | "kbs" | "history">;
 }
 
 /**
@@ -431,6 +556,7 @@ export interface ExternalContextOptions {
     includeTOC?: boolean;
     fallbackOnNoMatch?: boolean;
     vectorSearch?: KnowledgeVectorSearchFn;
+    transformQuery?: KnowledgeQueryTransformFn;
   };
   memory?: {
     readTags?: string[];
@@ -493,6 +619,8 @@ export interface KnowledgeConfig {
   maxTagsPerSession?: number;
   /** Default hybrid vector search hook. */
   vectorSearch?: KnowledgeVectorSearchFn;
+  /** Default fail-open query transformer/expander applied to searches without an explicit override. */
+  transformQuery?: KnowledgeQueryTransformFn;
   /** Custom token estimator. */
   tokenEstimator?: TokenEstimatorFn;
 }

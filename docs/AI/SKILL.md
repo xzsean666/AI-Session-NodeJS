@@ -27,8 +27,8 @@ AIClient（配置 Provider、存储、缓存、全局记忆、hooks）
   └── Session（按 userId + sessionId 隔离）
         ├── 历史持久化：默认 node:sqlite（Node >= 22.5）；可切换 Memory / Redis / D1 / Postgres / CachedStorage
         ├── 上下文压缩：ContextManager 增量摘要（保护 toolCalls / tool 结果配对不被切断）
-        ├── 知识库 RAG：双池知识库（`client.knowledge.kb` + `client.knowledge.tag`）与 `SessionOptions.knowledge`，支持 Markdown 分块、代码骨架、FTS5
-        ├── 持久记忆：memory 选项（Scoped Tags 隔离 + 隐藏内联提取 + RRF 双索引召回）
+        ├── 知识库 RAG：双池知识库（`client.knowledge.kb` + `client.knowledge.tag`）、`registerGroups` 多实体嵌套与 `autoRoute` 智能路由、Markdown 分块、代码骨架、FTS5、`createQueryExpander`
+        ├── 持久记忆：memory 选项（Scoped Tags 隔离 + `inline` / `async` 提取 + 双语 keywords + RRF 双索引召回）
         ├── 工具调用：chat() 自动多轮执行；chatStream()/stream() 返回组装后的 toolCalls
         ├── 结构化输出：chatJson<T>()（宽容解析 + 可选校验 + 无污染重试/回滚）
         └── Provider 层：CachedProvider（可选响应缓存）→ LoadBalancedProvider（可选负载均衡+Session Pinning）
@@ -64,9 +64,13 @@ pnpm add git+https://github.com/xzsean666/AI-Session-NodeJS.git
 | 多 Key / 多节点容灾 + 提高 KV Cache 命中率 | `targets`（或 `baseUrls` / `apiKeys`）+ `sessionAffinity: true` |
 | 开关/调节思考模式（Thinking / Reasoning） | `reasoning: false \| "none" \| true \| "low" \| "medium" \| "high" \| { enabled, effort, budgetTokens }` |
 | 流式输出到终端 / Web `Response` / Express | `session.stream(...)` → `for await` / `.text()` / `.toReadableStream("sse")` / `.pipeToResponse(res)` |
-| 挂载本地文档目录做 RAG | `ai.knowledge.kb.register({ kbId: "docs", path: "./docs" })` + `knowledge: { kbs: ["docs"] }`（Node 环境） |
-| 在 Worker / 无盘环境做 RAG | `knowledge.kb.register({ kbId: "docs", files: { "a.md": "..." } })` 或 `content: "..."` |
-| 跨会话记住用户偏好/事实（支持多租户共享与隔离） | `ai.session({ ..., memory: true \| string[] \| SessionMemoryOptions })` |
+| 挂载本地文档目录做 RAG | `ai.knowledge.kb.register({ id: "docs", path: "./docs" })` + `knowledge: { kbs: ["docs"] }`（Node 环境） |
+| 在 Worker / 无盘环境做 RAG | `knowledge.kb.register({ id: "docs", files: { "a.md": "..." } })` 或 `content: "..."` |
+| 多实体 `.md` 目录（餐厅/产品，支持二级嵌套防串店） | `ai.knowledge.kb.registerGroups({ path, prefix, depth: 2, watch: true })` + `autoRoute: true` |
+| 弱模型（如 30B 关思考）不用预注入稳调知识库 Tool | `ai.knowledge.createTool({ autoRoute: true })`（内置拒答自动重试 1 次；必查场景可传首轮 `toolChoice: { name: "query_knowledge" }`） |
+| 全英文知识库 + 非英语提问一键配置 | `...createCrossLingualPreset({ provider, glossary })` |
+| 跨会话记住用户偏好/事实（默认后台 `async` 稳存 + 多租户隔离） | `ai.session({ ..., memory: true \| string[] \| SessionMemoryOptions })` |
+| 强模型想省掉后台提取调用（单次调用内联提取） | `memory: { enabled: true, extractMode: "inline" }` |
 | 让模型自动调用本地函数 | `tools: [{ name, description, parameters, execute }]` + `session.chat(...)` |
 | 稳定拿到结构化 JSON 对象 | `session.chatJson<T>(prompt, { schema, validate, maxParseRetries })` |
 | 接 Redis / Cloudflare D1 / PostgreSQL | 注入 `new RedisStorage(...)` / `new D1Storage(...)` / `new PostgresStorage(...)` |
@@ -88,12 +92,14 @@ pnpm add git+https://github.com/xzsean666/AI-Session-NodeJS.git
 4. **`chatStream()` / `stream()` 默认不自动执行工具循环**：默认只有 `session.chat()` 会在工具含 `execute` 函数时自动执行多轮（默认最多 `maxToolRounds: 5`）；流式场景如需“边吐字边执行工具”，请显式传 `autoExecuteTools: true` 并监听 `chunk.toolEvent`（`type: "call" | "result"`）。另外，多轮工具调用后续轮次失败时，默认 `persistToolsOnError: true` 会保留已执行工具记录以防副作用历史丢失（纯查询场景可设 `false` 回滚）。接入 MCP 可使用零依赖适配器 `fromMcpClient(mcpClient, { include, exclude, prefix, timeoutMs })`。
 5. **启用持久记忆时，退出前优先 `await ai.closeAsync()`**：异步记忆提取在后台串行队列写入；同步 `ai.close()` 会取消待处理的镜像导出定时器，不会等待队列排空。单次测试/断言前可 `await session.flushMemory()` 或 `await ai.flushMemory()`。
 6. **共享记忆默认禁止写入**：`shared:*` / `org:*` / `project:*` / `team:*` 标签默认可按需读，但 `allowSharedWrite` 默认 `false`。需要写入共享记忆时必须显式设置 `allowSharedWrite: true`。
-7. **`inline` 记忆模式下不要依赖响应缓存**：SDK 会在 `inline` 记忆请求上自动强制 `noCache: true` 以避免缓存旧的隐藏提取块。
+7. **`async`（默认）与 `inline` 记忆提取取舍**：SDK 默认使用 **`extractMode: "async"`**（`AIClient` 会自动复用现有 `provider` 作为 `extractProvider`，主回复更快更干净、可命中响应缓存、对 30B 关思考模型稳定得多）。若使用 GPT / Claude / Gemini 等强模型想省掉后台那次小调用，可显式设置 `extractMode: "inline"`（`inline` 会强制 `noCache: true`）。
 8. **`chatJson()` 不要把 Schema 拼接到 user 消息文本里**：把 Schema 传给 `options.schema`，SDK 会自动转换为原生 `responseFormat`（OpenAI 兼容 `json_schema` / Gemini `responseSchema`）并作为临时指令注入，失败时自动回滚，保证持久化历史干净。支持 `schemaName`、`strict`（默认 `false`）与 `structuredOutput: "auto" | "none"`。
 9. **在 `ai-session/core` 中使用知识库与记忆编排**：`core` 已直接导出 `KnowledgeService`、`InMemoryKnowledgeStore`、`IKnowledgeStore` 以及零 `node:*` 依赖的 `MemoryManager`；如需本地目录同步或 `mirrorDir` 落盘，请在 Node 入口 `"ai-session"` 使用或显式调用 `KnowledgeService.registerFsAdapter()` / `MemoryManager.registerFsMirrorAdapter()`。
 10. **排查 `reasoning` 内容**：`OpenAICompatibleProvider.chat()` 不会在 `content` 为空时把 `reasoning_content` 拷贝进 `content`；请单独读取 `result.reasoning`。
 11. **多实例并发写冲突**：同进程多个 `Session` 实例共享同一 `storage` 时会自动通过 WeakMap 键控锁串行化并按版本刷新；跨进程/多副本并发修改同一会话时，内置存储适配器通过 `compareAndSwapSession` 抛出 `ConflictError`（并自动丢弃本地过期缓存，下次调用重新加载最新状态）。
 12. **长会话注意调大 `maxContextTokens`**：默认 `4096` 偏小，使用 128k–200k 上下文模型时建议在 `contextOptions.maxContextTokens` 中显式调大。
+13. **`createTool()` 不重复返回正文 `chunks`**：返回结构为 `{ matchedKbs, matchedTags, injectedTokens, context, sources }`，其中 `sources` 仅含元数据（`pool` / `sourceId` / `docId` / `heading` / `score`），正文只在 `context` 中出现一次。
+14. **强制 `toolChoice` 不会死循环 + 弱模型拒答自动重试**：`session.chat()` / `stream()` 仅在第 0 轮应用强制 `toolChoice`（`"required"` 或 `{ name }`），第 1 轮起自动切回 `"auto"`；挂载单个只读 `ai.knowledge.createTool()` 且 `toolChoice` 为 `"auto"`/未传时，若模型在 `session.chat()` 未调工具却回复“无法查看/没有权限”等拒答话术，SDK 自动丢弃该拒答并强制重试 1 次调工具（流式 `stream()` 边吐字无法撤回，弱模型建议显式传首轮 `toolChoice: { name: "query_knowledge" }`）。
 
 ---
 
@@ -299,6 +305,35 @@ console.log(r2.content);
 console.log(await ai.memory.getStats("user:u1"));
 ```
 
+#### `async`（默认）vs `inline` 记忆提取怎么选
+
+- **`async`（默认，无需额外配置）**：AI **先专心返回干净回复**，后台再单独发一次小请求整理 JSON 记忆。`AIClient` 会**自动复用你的现有 `provider`**（不需要第二个模型或新 API Key）。
+- **`inline`（强模型可选省调用）**：让 AI **一边回答问题、一边在末尾塞隐藏 JSON**（1 次调用干两件事）。强制禁用响应缓存（`noCache: true`），且在 30B 快模型（`reasoning: false`）下偶发漏吐 `<<<AI_MEMORY>>>`。
+
+| 对比项 | `async`（默认） | `inline`（强模型可选） |
+| :--- | :--- | :--- |
+| 主回复延迟 | **更快**（后台异步提取） | 需等隐藏 JSON 生成完 |
+| 主回复干净度 | **天然干净**（主提示词无提取规则） | 靠流式状态机剥离边界标签 |
+| 30B 关思考稳定性 | **高**（专职生成 JSON，实测稳定） | 偶发漏提取 |
+| 响应缓存 `cache: true` | **可正常命中** | 强制禁用 `noCache: true` |
+| 调用次数 | 2 次（后台多一次小调用） | 1 次 |
+
+```ts
+const ai = new AIClient({
+  provider, // 默认 extractMode: "async"，自动复用这个 provider（reasoning: false）
+  memory: {
+    enabled: true,
+    // extractProvider: fastProvider, // 可选：单独指定更便宜的小模型
+    // extractMode: "inline",         // 可选：用强模型时切回单次内联提取以省调用
+    extractLanguage: "auto",          // 默认: 用户语言 summary + 双语 keywords（可设 "en"）
+  },
+});
+
+const session = ai.session({ userId: "u1", sessionId: "s1", memory: true });
+await session.chat("我喜欢不辣的拉面，常去大阪店");
+await ai.flushMemory(); // 需要立刻查询记忆或退出进程前调用（closeAsync() 内部也会自动 flush）
+```
+
 ### 4.7 工具调用（Tool / Function Calling）
 
 ```ts
@@ -435,6 +470,118 @@ try {
   throw err;
 }
 ```
+
+---
+
+### 4.11 全英文知识库 + 非英语用户提问最佳实践
+
+推荐**知识库统一英文**，记忆默认开启**双语 `keywords` 枢纽索引**（`extractLanguage: "auto"`，也可用 `"en"` 强制英文摘要）：
+
+```ts
+import { AIClient, createQueryExpander } from "ai-session";
+
+// 方式 A（推荐，0 额外翻译 RTT，支持换词重试）：挂载 createTool()
+// 默认 description 已包含跨语言关键词检索、实体保护与同义词重试指引
+const kbTool = ai.knowledge.createTool({
+  kbs: ["billing", "api-docs"],
+  userId: "user_001",
+  readTags: ["notes"],
+});
+
+const session = ai.session({
+  userId: "user_001",
+  sessionId: "s_001",
+  system: "Always answer in the same language as the user.",
+  tools: [kbTool],
+});
+
+// 方式 B（每轮自动预检索）：内置轻量 createQueryExpander（ASCII 快路径 + Glossary + LRU 缓存 + 超时 fail-open）
+// searchKnowledge 会保留原 query 与扩展 query 做双路 RRF 融合，避免丢原语言专有名词
+const expandQuery = createQueryExpander({
+  provider: fastProvider, // 可选：不传时仅做 Glossary 零延迟扩展
+  glossary: { "返金": ["refund", "return policy"], "退款": ["refund", "return policy"] },
+  cacheSize: 256,
+  timeoutMs: 1500,
+});
+
+const autoSession = ai.session({
+  userId: "user_001",
+  sessionId: "s_002",
+  knowledge: {
+    kbs: ["billing", "api-docs"],
+    fallbackOnNoMatch: true, // 仅在原 query 与扩展 query 都未命中时兜底，不稀释真实命中
+    transformQuery: expandQuery,
+  },
+  memory: {
+    enabled: true,
+    retrieval: { transformQuery: expandQuery }, // 记忆侧对称支持
+  },
+});
+
+// 持久记忆语言策略：默认 "auto"（原语言 summary + 双语 keywords），也可设为 "en"（纯英文 summary + keywords）
+const ai = new AIClient({
+  provider: { protocol: "openai", baseUrl: "...", apiKey: "...", model: "..." },
+  memory: {
+    enabled: true,
+    extractLanguage: "en", // 可选: "auto" | "match" | "en"
+  },
+});
+```
+
+### 4.12 多实体目录自动挂载 + 智能实体路由（如多餐厅 / 多产品 Markdown）
+
+当目录下有很多结构相似的 `.md`（例如每家餐厅都有 `menu`、`phone`、`hours`），直接混在一个 KB 里会导致严重重叠误报。使用 `kb.registerGroups()` + `autoRoute` 可实现 3 行代码开箱即用、零串店隔离：
+
+```ts
+import { AIClient, createCrossLingualPreset } from "ai-session";
+
+// 一键开启跨语言预设（知识库 + 持久记忆共享同一个 createQueryExpander）
+const ai = new AIClient({
+  provider,
+  ...createCrossLingualPreset({
+    provider: fastProvider, // 可复用同一个 provider（reasoning: false）
+    glossary: { "返金": ["refund", "return policy"], "メニュー": ["menu"] },
+  }),
+});
+
+// 自动发现子目录和/或独立 .md 文件，每个实体挂载为独立物理隔离 KB
+// 自动读取 frontmatter（title / description / aliases）或首行 # 标题；watch: true 支持热增删改
+await ai.knowledge.kb.registerGroups({
+  path: "./data/restaurants",
+  prefix: "rest-",
+  layout: "auto", // "auto" | "subdirs" | "files"
+  depth: 2, // 支持二级嵌套如 tokyo/sushi-zen/ 或 osaka/sushi-zen/（自动写入 [group: tokyo]）
+  watch: true,
+});
+
+// 方式 A：预注入 + 自动路由（1 次主模型调用，100% 不漏查、0 串店）
+const session = ai.session({
+  userId: "u1",
+  sessionId: "s1",
+  system: "Always answer in the user's current language.",
+  knowledge: {
+    autoRoute: true, // 也可传 { maxKbs: 2, routerProvider: fastProvider, fallbackToAll: false }
+  },
+});
+
+// 方式 B：弱模型稳定 Tool 调用（推荐不用预注入：隐藏大 enum + 工具内自动路由 + 强描述引导 + 拒答自动重试 1 次）
+const smartTool = ai.knowledge.createTool({
+  name: "query_knowledge",
+  autoRoute: { maxKbs: 2 }, // 有同名连锁分店时建议 maxKbs: 2，避免只猜错一家
+});
+const toolSession = ai.session({
+  userId: "u1",
+  sessionId: "s2",
+  system: "Always answer in the user's current language.",
+  tools: [smartTool],
+});
+// 未传 toolChoice 时遇拒答自动重试 1 次；必查场景也可显式强制首轮，第 2 轮自动切回 "auto" 防死循环
+await toolSession.chat("tokyo sushi zen phone?", {
+  toolChoice: { name: "query_knowledge" },
+});
+```
+
+> **多语言别名提示**：如果文件夹名是英文（如 `tokyo/`、`osaka/`），而用户会用中文/日文提问，请在对应 `.md` 的 frontmatter `aliases` 或 `description` 中补上中文/日文城市名和店名（如 `aliases: [寿司禅, すし禅, 东京寿司禅]`），即可 0ms 精确锁店。
 
 ---
 

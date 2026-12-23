@@ -10,6 +10,13 @@ export interface ScannedKnowledgeFile {
   size: number;
 }
 
+export interface KnowledgeFsEntry {
+  name: string;
+  absPath: string;
+  isDirectory: boolean;
+  isFile: boolean;
+}
+
 export interface KnowledgeFsScanOptions {
   extensions?: string[];
   ignore?: string[];
@@ -21,6 +28,7 @@ export interface KnowledgeFsWatcherHandle {
 
 export interface KnowledgeFsAdapter {
   scanPath(targetPath: string, options?: KnowledgeFsScanOptions): ScannedKnowledgeFile[];
+  listEntries?(dirPath: string, options?: { ignore?: string[] }): KnowledgeFsEntry[];
   readFile(absPath: string, maxFileBytes?: number): { content: string; hash: string };
   resolvePath(targetPath: string): string;
   extname(filePath: string): string;
@@ -186,6 +194,49 @@ export const nodeKnowledgeFsAdapter: KnowledgeFsAdapter = {
 
     scanDir(resolved);
     return files;
+  },
+
+  listEntries(dirPath: string, options?: { ignore?: string[] }): KnowledgeFsEntry[] {
+    const resolved = path.resolve(dirPath);
+    if (!fs.existsSync(resolved)) {
+      throw new InvalidRequestError(`Knowledge path does not exist: ${resolved}`);
+    }
+    const stat = fs.statSync(resolved);
+    if (!stat.isDirectory()) {
+      throw new InvalidRequestError(`Knowledge group path must be a directory: ${resolved}`);
+    }
+
+    let rootReal: string;
+    try {
+      rootReal = fs.realpathSync(resolved);
+    } catch {
+      return [];
+    }
+
+    const ignorePatterns = options?.ignore ?? DEFAULT_IGNORE;
+    const entries = fs.readdirSync(resolved, { withFileTypes: true });
+    const out: KnowledgeFsEntry[] = [];
+
+    for (const entry of entries) {
+      if (shouldIgnore(entry.name, ignorePatterns)) continue;
+      const fullPath = path.join(resolved, entry.name);
+      try {
+        const real = fs.realpathSync(fullPath);
+        if (!isWithinRoot(real, rootReal)) continue;
+        const realStat = fs.statSync(real);
+        if (!realStat.isDirectory() && !realStat.isFile()) continue;
+        out.push({
+          name: entry.name,
+          absPath: fullPath,
+          isDirectory: realStat.isDirectory(),
+          isFile: realStat.isFile(),
+        });
+      } catch {
+        // skip unreadable or dangling symlinks
+      }
+    }
+
+    return out.sort((a, b) => a.name.localeCompare(b.name));
   },
 
   readFile(absPath: string, maxFileBytes: number = DEFAULT_MAX_FILE_BYTES): { content: string; hash: string } {

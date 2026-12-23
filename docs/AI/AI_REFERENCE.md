@@ -229,15 +229,23 @@ type ReasoningSetting =
 Sources: `src/types/knowledge.ts`, `src/knowledge/knowledge-service.ts`, `src/knowledge/fs-sync.ts`, `src/storage/sqlite-knowledge-store.ts`, `src/storage/knowledge-store-inmemory.ts`.
 
 Physically isolated dual pools under one API:
-- **`knowledge.kb` (Application Pool, `ai_kb_*`)**: named KBs (`kbId`, must not contain `:`). Methods: `register(input)`, `upsert(input)`, `sync(kbId)`, `deleteDoc(kbId, docId)`, `delete(kbId)`, `getSource(kbId)`, `listSources(kbIds?)`, `listDocs(kbId)`, `search(options)`, `buildContext(options)`.
+- **`knowledge.kb` (Application Pool, `ai_kb_*`)**: named KBs (`kbId`, must not contain `:`). Methods: `register(input)`, `registerGroups(input)` (auto-mounts entity subdirectories and/or standalone `.md`/`.markdown`/`.txt` files as isolated KBs with `layout: "auto" | "subdirs" | "files"`, nested multi-level `depth` support e.g. `depth: 2` for `tokyo/sushi-zen/` embedding `[group: ...]` metadata, frontmatter/H1 metadata extraction for `title`/`description`/`aliases`, root `watch` for live add/edit/delete, and `pruneDeleted`), `route(options)` (deterministic + `[group: ...]` + history-aware + optional fast-LLM entity router preventing cross-entity BM25 overlap; `fallbackToAll: false` by default), `upsert(input)`, `sync(kbId)`, `deleteDoc(kbId, docId)`, `delete(kbId)`, `getSource(kbId)`, `listSources(kbIds?)`, `listDocs(kbId)`, `search(options)`, `buildContext(options)`.
 - **`knowledge.tag` (Multi-Tenant Scoped Tag Pool, `ai_tag_kb_*`)**: reuses `parseScopedTag()` (`user:<id>:<tag>`, `shared:<tag>`, `org:<id>:<tag>`, `project:<id>:<tag>`, `team:<id>:<tag>`). Default `allowSharedWrite: false`. Methods: `upsert(input)`, `syncDirectory(input)`, `deleteDoc(input)`, `deleteTag(input)`, `listSources(input)`, `listDocs(input)`, `search(options)`, `buildContext(options)`.
-- **Unified helpers**: `search(options)`, `buildContext(options)`, `listAvailableSources(options)`, `createTool(options)` (generic `ToolSpec` with server-verified source whitelist intersection; never trusts caller-supplied `userId` or unauthorized sources), `getStats()`, `closeWatchers()`, `close()`.
+- **Unified helpers**: `search(options)`, `buildContext(options)`, `listAvailableSources(options)`, `createTool(options)` (generic `ToolSpec` with server-verified source whitelist intersection; never trusts caller-supplied `userId` or unauthorized sources; returns `{ matchedKbs, matchedTags, injectedTokens, context, sources }` with metadata-only `sources` to avoid duplicating chunk content; default description guides cross-lingual keyword queries and synonym retry; supports optional `transformQuery` and `autoRoute` so smaller models only pass `{ query }`), `getStats()`, `closeWatchers()`, `close()`.
+- **Cross-lingual query expansion**:
+  - `KnowledgeQueryTransformFn` (`transformQuery?: (query, { kbs, readTags, history? }) => Promise<string> | string`) is supported on `kb.search/buildContext`, `tag.search/buildContext`, `knowledge.search/buildContext`, `knowledge.createTool`, `SessionOptions.knowledge`, and `AIClient.buildExternalContext({ knowledge })`. It runs fail-open using **dual-path RRF retrieval** (preserving the original query alongside the transformed query, deferring `fallbackOnNoMatch` until both fail, and fetching non-RAG sources once).
+  - `createQueryExpander(options)` (`src/knowledge/query-expander.ts`, pure core export): lightweight fail-open helper with trivial-greeting skip, deterministic `glossary`, bounded LRU cache, pure-ASCII fast-path skip, timeout-guarded LLM keyword+synonym expansion preserving IDs/proper nouns (`preserveOriginal: false` by default since callers run dual-path retrieval). Compatible with both `knowledge.transformQuery` and `memory.retrieval.transformQuery`.
+  - `createCrossLingualPreset(options)` (`src/knowledge/query-expander.ts`, pure core export): one-line `{ knowledge, memory }` config preset for `new AIClient(...)` combining `createQueryExpander()` with cross-lingual memory settings (`memoryLanguage: "auto" | "match" | "en"`).
+  - `extractMarkdownMetadata(content)` (`src/knowledge/markdown-chunker.ts`, pure core export): parses optional YAML-like frontmatter (`title`, `description`, `aliases`/`tags`) with `# H1` and opening-paragraph fallback.
+  - Client-level `KnowledgeConfig.transformQuery` applies as default across all searches, and `SessionOptions.knowledge.autoRoute` (`boolean | Omit<KbRouteOptions, "query" | "kbs" | "history">`) narrows each turn strictly to matched entity KB(s).
+- **Reply-language preservation & zero-waste packing**: Both `<retrieved_knowledge_context>` and `<retrieved_memory_context>` include a notice instructing the model to respond in the user's current language unless explicitly asked otherwise. `buildContext()` deduplicates identical chunk content across pools/docs/tags, skips automatic TOC when 0 chunks match (unless `includeTOC: true` is explicitly passed), and skips oversized chunks to pack smaller relevant chunks within budget. `MemoryRetriever` similarly deduplicates identical normalized summaries across scopes and packs smaller relevant memories within `maxMemoryTokens`.
 
 Defaults (`DEFAULT_KNOWLEDGE_DEFAULTS`): `mode: "rag"`, `limit: 15`, `maxSectionTokens: 800`, `overlapTokens: 60`, `fallbackOnNoMatch: false`, `includeTOC: true`, `allowSharedWrite: false`, `maxTagsPerSession: 20`, `watchDebounceMs: 300`.
 
 Note: `Session` turns using `knowledge.readTags` automatically set `noCache: true` to prevent cross-tenant `ResponseCache` collisions.
+Forced `toolChoice` (`"required"` / `{ name: string }`) applies on round 0 only and automatically reverts to `"auto"` on subsequent tool rounds in `session.chat()` and `session.chatStream()`/`stream()` so the model can synthesize its final reply without looping. Additionally, when a single read-only `knowledge.createTool()` is attached and `toolChoice` is unset/`"auto"`, if a lightweight model prematurely refuses or claims lack of access without calling tools, `session.chat()` automatically retries round 0 once forcing that read-only knowledge tool (without persisting the discarded refusal).
 
-Pure core exports in `ai-session/core`: `KnowledgeService`, `InMemoryKnowledgeStore`, `IKnowledgeStore`, `query-utils`, `chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`.
+Pure core exports in `ai-session/core`: `KnowledgeService`, `InMemoryKnowledgeStore`, `IKnowledgeStore`, `query-utils`, `createQueryExpander`, `createCrossLingualPreset`, `syncKnowledgeGroups`, `routeKnowledgeBases`, `chunkMarkdown`, `extractMarkdownMetadata`, `extractMarkdownTOC`, `extractCodeSkeleton`.
 
 ---
 
@@ -255,7 +263,7 @@ Sources: `src/types/memory.ts`, `src/memory/memory-manager.ts`, `src/memory/tag-
 
 | Constant | Default | Meaning |
 | --- | --- | --- |
-| `extractMode` | `"inline"` | Single-call extraction with `<<<AI_MEMORY>>>...<<<END_AI_MEMORY>>>` stripped |
+| `extractMode` | `"async"` | Dedicated out-of-band JSON extraction (auto-reuses `AIClient` provider); set `"inline"` to opt into single-call `<<<AI_MEMORY>>>...<<<END_AI_MEMORY>>>` |
 | `injectionPosition` | `"ephemeral-context"` | Request-only container before last user message (KV-cache friendly) |
 | `topK` / `maxTopK` | `5` / `10` | Injected memory count bounds |
 | `maxMemoryTokens` | `1200` | Total memory context token cap |
@@ -265,7 +273,7 @@ Sources: `src/types/memory.ts`, `src/memory/memory-manager.ts`, `src/memory/tag-
 | `recencyFloor` | `0.3` | Ebbinghaus decay floor |
 | `maxEntriesPerTag` | `1000` | Auto-prune threshold per `(scope, tag)` |
 | `maxSummaryLength` | `800` | Extracted summary char cap |
-| `maxKeywordsPerMemory` | `12` | Keyword index cap per memory |
+| `maxKeywordsPerMemory` | `16` | Keyword index cap per memory (sized for bilingual source + English pivot keywords) |
 | `minKeywordLength` / `maxKeywordLength` | `2` / `32` | Keyword length bounds |
 | `minUserMessageLength` | `4` | Min turn length to trigger extraction |
 | `minImportanceToStore` | `0.2` | Min importance (0–1) |
@@ -281,7 +289,8 @@ Half-life days (`DEFAULT_MEMORY_HALF_LIFE_DAYS`): `episode: 14`, `fact: 30`, `de
 ### 6.3 `MemoryManager` Methods (`ai.memory` / `session.getMemoryManager()`)
 `init()`, `add(input)`, `ingest(candidate, opts?)`, `search(options)`, `getById(id)`, `update(id, patch)`, `pin(id, pinned?)`, `delete(id, hardDelete?)`, `list(filter?)`, `listTags(scope?)`, `getStats(scope?, tag?)`, `getEvents(memoryId)`, `renameTag(scope, oldTag, newTag)`, `mergeTags(scope, sources, target)`, `clearTag(scope, tag, hardDelete?)`, `prune(scope?, tag?)`, `consolidate({ scope, tag, dryRun?, provider?, maxMemoriesToInspect? })`, `export(options?)`, `import(data, options?: { skipValidation?: boolean; allowSharedWrite?: boolean })`, `trackExtraction(promise)`, `flush()`, `cancelPendingTimers()`, `close()`.
 
-Plugin slots on `MemoryRetrievalOptions`: `vectorSearch`, `embedder`, `reranker`.
+Plugin slots on `MemoryRetrievalOptions`: `vectorSearch`, `embedder`, `reranker`, `transformQuery` (`MemoryQueryTransformFn`, fail-open, merges original + expanded keywords).
+Extraction language policy (`MemoryConfig.extractLanguage` / `SessionMemoryOptions.extractLanguage`): `"auto"` | `"match"` (default: `summary` in user language + bilingual `keywords` with canonical English terms & verbatim IDs) | `"en"` (`summary` and canonical `keywords` in English). L1 dedup also recognizes cross-lingual duplicates of the same `kind` with strong shared normalized keyword overlap (`>= 3` shared keywords and Jaccard `>= max(0.85, dedupJaccardThreshold)`).
 Custom persistence: implement `IMemoryStorage` (`src/storage/memory-storage-interface.ts`) and pass to `AIClientOptions.memory.storage`.
 
 ---
@@ -366,12 +375,12 @@ Error
 
 ## 9. SQLite Tables Reference
 
-- Session (`SQLiteStorage`, `session_storage` v2): `ai_sessions` (lightweight envelope), `ai_session_messages` (append-only normalized message rows; legacy pre-v2 embedded JSON transparently migrated on save), `ai_schema_migrations`.
-  - Extra `SQLiteStorage` helpers: `appendMessages(userId, sessionId, messages)`, `getMessageRowCount(userId, sessionId)`.
-- Dual-pool knowledge (`SQLiteKnowledgeStore`, `knowledge_storage` v1):
-  - App KB pool: `ai_kb_sources`, `ai_kb_docs`, `ai_kb_chunks`, `ai_kb_fts` (FTS5 with `kb_id UNINDEXED`, `doc_id UNINDEXED`).
-  - Scoped Tag KB pool: `ai_tag_kb_sources`, `ai_tag_kb_docs`, `ai_tag_kb_doc_tags`, `ai_tag_kb_chunks`, `ai_tag_kb_chunk_tags`, `ai_tag_kb_fts` (FTS5 with `scope UNINDEXED`, `doc_id UNINDEXED`).
-- Persistent memory (`SQLiteMemoryStorage`, `persistent_memory` v2): `ai_memories`, `ai_memory_tags`, `ai_memory_keywords`, `ai_memory_events`, `ai_memories_fts` (FTS5), `ai_schema_migrations`.
+- Session (`SQLiteStorage`, `session_storage` v3): `ai_sessions` (lightweight envelope with dedicated `version` column), `ai_session_messages` (append-only normalized message rows with cascading FK; single source of truth), `ai_schema_migrations`.
+  - Extra `SQLiteStorage` helpers: `appendMessages(userId, sessionId, messages)`, `getMessageRowCount(userId, sessionId)`, `pruneInactiveSessions()`, `getStorageStats()`, `checkpoint()`, `optimize()`, `vacuum()`.
+- Dual-pool knowledge (`SQLiteKnowledgeStore`, `knowledge_storage` v2):
+  - App KB pool: `ai_kb_sources`, `ai_kb_docs`, `ai_kb_chunks`, `ai_kb_fts` (external-content FTS5 + triggers).
+  - Scoped Tag KB pool: `ai_tag_kb_sources`, `ai_tag_kb_docs`, `ai_tag_kb_doc_tags`, `ai_tag_kb_chunks`, `ai_tag_kb_chunk_tags`, `ai_tag_kb_fts` (external-content FTS5 + triggers).
+- Persistent memory (`SQLiteMemoryStorage`, `persistent_memory` v3): `ai_memories`, `ai_memory_tags`, `ai_memory_keywords`, `ai_memory_events`, `ai_memories_fts` (`rowid`-aligned FTS5), `ai_schema_migrations`.
 
 ---
 

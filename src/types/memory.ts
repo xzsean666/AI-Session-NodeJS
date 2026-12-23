@@ -23,7 +23,7 @@ export const DEFAULT_MEMORY_HALF_LIFE_DAYS = {
  * Production defaults aligned with LOCOMO / LongMemEval / Mem0 / Supermemory benchmarks.
  */
 export const DEFAULT_MEMORY_DEFAULTS = {
-  extractMode: "inline" as MemoryExtractMode,
+  extractMode: "async" as MemoryExtractMode,
   injectionPosition: "ephemeral-context" as MemoryInjectionPosition,
   topK: 5,
   maxTopK: 10,
@@ -34,7 +34,7 @@ export const DEFAULT_MEMORY_DEFAULTS = {
   recencyFloor: 0.3,
   maxEntriesPerTag: 1000,
   maxSummaryLength: 800,
-  maxKeywordsPerMemory: 12,
+  maxKeywordsPerMemory: 16,
   minKeywordLength: 2,
   maxKeywordLength: 32,
   minUserMessageLength: 4,
@@ -66,10 +66,30 @@ export type MemoryScopeType = "user" | "shared" | "org" | "project" | "team";
 
 /**
  * Memory extraction strategy.
- * - `inline`: Single LLM call with hidden boundary markers stripped before delivery (default).
- * - `async`: Reserved/pluggable secondary extraction call (e.g., smaller/cheaper model).
+ * - `async`: Dedicated out-of-band JSON extraction call (default — auto-reuses client `provider` when `extractProvider` is omitted; keeps main reply clean, fast, and cache-friendly).
+ * - `inline`: Single LLM call with hidden boundary markers stripped before delivery (opt-in for strong models to save one background call).
  */
 export type MemoryExtractMode = "inline" | "async";
+
+/**
+ * Language policy for extracted persistent memories.
+ * - `auto` / `match` (default): Keep `summary` in the user's language and emit bilingual `keywords`
+ *   (source key terms + canonical English keywords + verbatim IDs/proper nouns) for cross-lingual recall.
+ * - `en`: Store `summary` and canonical `keywords` in English while preserving exact proper nouns/IDs.
+ */
+export type MemoryExtractLanguage = "auto" | "match" | "en";
+
+/**
+ * Optional query transformer (e.g., expanding non-English queries with English pivot keywords)
+ * invoked fail-open before memory retrieval.
+ */
+export type MemoryQueryTransformFn = (
+  query: string,
+  context: {
+    readTags: string[];
+    previousUserText?: string;
+  }
+) => Promise<string> | string;
 
 /**
  * Strategy for injecting retrieved memories into provider requests.
@@ -367,6 +387,8 @@ export interface MemoryRetrievalOptions {
   embedder?: MemoryEmbedderFn;
   /** Optional reranker plugin slot. */
   reranker?: MemoryRerankerFn;
+  /** Optional query rewriter/expander invoked fail-open before retrieval (e.g., cross-lingual keywords). */
+  transformQuery?: MemoryQueryTransformFn;
 }
 
 /**
@@ -442,9 +464,11 @@ export interface MemoryConfig {
   memoryDbPath?: string;
   /** Custom `IMemoryStorage` adapter (overrides default SQLite/InMemory storage). */
   storage?: import("../storage/memory-storage-interface.js").IMemoryStorage;
-  /** Extraction mode (default: 'inline'). */
+  /** Extraction mode (default: 'async'; automatically reuses client `provider` when `extractProvider` is omitted). */
   extractMode?: MemoryExtractMode;
-  /** Optional dedicated provider for `async` extraction mode. */
+  /** Language policy for extracted memories (default: 'auto' — summary in user language, bilingual keywords). */
+  extractLanguage?: MemoryExtractLanguage;
+  /** Optional dedicated provider for `async` extraction mode (defaults to `AIClient`'s provider). */
   extractProvider?: IProvider;
   /** Optional model override for `async` extraction mode. */
   extractModel?: string;
@@ -481,6 +505,8 @@ export interface SessionMemoryOptions {
   allowSharedWrite?: boolean;
   /** Override extraction mode for this session. */
   extractMode?: MemoryExtractMode;
+  /** Override extraction language policy for this session. */
+  extractLanguage?: MemoryExtractLanguage;
   /** Override injection position for this session. */
   injectionPosition?: MemoryInjectionPosition;
   /** Override boundary tag markers for this session. */
@@ -532,6 +558,7 @@ export interface MemoryExtractContext {
   extractedJsonText?: string | null;
   truncated?: boolean;
   writeTags: ParsedScopedTag[];
+  extractLanguage?: MemoryExtractLanguage;
   security?: MemorySecurityOptions;
   onError?: MemoryHooks["onMemoryError"];
 }
@@ -548,6 +575,7 @@ export interface IMemoryExtractor {
     boundaryTags?: MemoryBoundaryTags;
     customExtractRules?: string;
     extractPrompt?: string;
+    extractLanguage?: MemoryExtractLanguage;
   }): string;
   /**
    * Parses and validates a candidate memory from a completed conversation turn.

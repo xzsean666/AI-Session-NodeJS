@@ -14,6 +14,117 @@ export interface DocumentTOC {
   headings: Array<{ heading: string; level: number }>;
 }
 
+export interface MarkdownMetadata {
+  title?: string;
+  description?: string;
+  aliases: string[];
+}
+
+function stripQuotes(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+/**
+ * Extracts optional YAML-like frontmatter (`title`, `description`, `aliases`/`tags`),
+ * falling back to the first `# Heading` and opening paragraph for entity auto-registration.
+ */
+export function extractMarkdownMetadata(content: string): MarkdownMetadata {
+  let title: string | undefined;
+  let description: string | undefined;
+  const aliases: string[] = [];
+  let body = content;
+
+  const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (fmMatch) {
+    body = content.slice(fmMatch[0].length);
+    const fmLines = fmMatch[1].split(/\r?\n/);
+    let currentListKey: "aliases" | null = null;
+
+    for (const rawLine of fmLines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+
+      if (currentListKey === "aliases" && trimmed.startsWith("- ")) {
+        const val = stripQuotes(trimmed.slice(2));
+        if (val && !aliases.includes(val)) aliases.push(val);
+        continue;
+      }
+
+      const kv = rawLine.match(/^([A-Za-z_][\w-]*)\s*:\s*(.*)$/);
+      if (!kv) {
+        currentListKey = null;
+        continue;
+      }
+
+      const key = kv[1].toLowerCase();
+      const rawVal = kv[2].trim();
+      currentListKey = null;
+
+      if (key === "title" && rawVal) {
+        title = stripQuotes(rawVal);
+      } else if (key === "description" && rawVal) {
+        description = stripQuotes(rawVal);
+      } else if (key === "aliases" || key === "tags") {
+        if (!rawVal) {
+          currentListKey = "aliases";
+        } else if (rawVal.startsWith("[") && rawVal.endsWith("]")) {
+          const inner = rawVal.slice(1, -1);
+          for (const part of inner.split(",")) {
+            const val = stripQuotes(part);
+            if (val && !aliases.includes(val)) aliases.push(val);
+          }
+        } else {
+          for (const part of rawVal.split(",")) {
+            const val = stripQuotes(part);
+            if (val && !aliases.includes(val)) aliases.push(val);
+          }
+        }
+      }
+    }
+  }
+
+  if (!title || !description) {
+    const cleaned = cleanMarkdown(body);
+    let activeFence: FenceState | null = null;
+    for (const rawLine of cleaned.split("\n")) {
+      const fenceResult = updateFenceState(activeFence, rawLine);
+      if (fenceResult.isFenceLine) {
+        activeFence = fenceResult.next;
+        continue;
+      }
+      if (activeFence) continue;
+      const line = rawLine.trim();
+      if (!line) continue;
+
+      const hMatch = line.match(/^#\s+(.+)$/);
+      if (hMatch) {
+        if (!title) title = hMatch[1].trim();
+        continue;
+      }
+      if (/^#{2,6}\s+/.test(line) || line.startsWith("|") || line.startsWith("---")) {
+        continue;
+      }
+      if (!description) {
+        const plain = line.replace(/^[-*+]\s+/, "").trim();
+        if (plain.length >= 4) {
+          description = plain.length > 160 ? `${plain.slice(0, 157)}...` : plain;
+        }
+      }
+      if (title && description) break;
+    }
+  }
+
+  return { title, description, aliases };
+}
+
 /**
  * Linear-time replacement for `![alt](url)` to prevent regex backtracking on malformed markdown.
  */

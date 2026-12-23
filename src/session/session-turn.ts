@@ -1,5 +1,6 @@
 import type { IProvider } from "../provider/provider.js";
 import type { KnowledgeService } from "../knowledge/knowledge-service.js";
+import { routeKnowledgeBasesWithFallback } from "../knowledge/knowledge-router.js";
 import type { MemoryManager } from "../memory/memory-manager.js";
 import type { SessionKnowledgeOptions } from "../types/knowledge.js";
 import {
@@ -111,17 +112,46 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
   const hasKnowledgeOpts =
     knowledgeService &&
     sessionKnowledgeOptions &&
-    ((sessionKnowledgeOptions.kbs && sessionKnowledgeOptions.kbs.length > 0) ||
+    (Boolean(sessionKnowledgeOptions.autoRoute) ||
+      (sessionKnowledgeOptions.kbs && sessionKnowledgeOptions.kbs.length > 0) ||
       (sessionKnowledgeOptions.readTags && sessionKnowledgeOptions.readTags.length > 0) ||
       (sessionKnowledgeOptions.tags && sessionKnowledgeOptions.tags.length > 0));
 
   if (hasKnowledgeOpts && knowledgeService && sessionKnowledgeOptions) {
     const readTags = sessionKnowledgeOptions.readTags ?? sessionKnowledgeOptions.tags;
+    const userQueryText = extractTextFromContent(userMessage.content);
+    let targetKbs = sessionKnowledgeOptions.kbs;
+    let effectiveTransform = sessionKnowledgeOptions.transformQuery;
+    const fallbackTransform =
+      sessionKnowledgeOptions.transformQuery ?? knowledgeService.config.transformQuery;
+
+    if (sessionKnowledgeOptions.autoRoute) {
+      const routeCfg =
+        typeof sessionKnowledgeOptions.autoRoute === "object"
+          ? sessionKnowledgeOptions.autoRoute
+          : {};
+      const candidateSources = knowledgeService.kb.listSources(sessionKnowledgeOptions.kbs);
+      const { routed, transformedQuery } = await routeKnowledgeBasesWithFallback(
+        candidateSources,
+        {
+          ...routeCfg,
+          query: userQueryText,
+          kbs: sessionKnowledgeOptions.kbs,
+          history: sessionData.messages,
+        },
+        { transformQuery: fallbackTransform, readTags }
+      );
+      if (transformedQuery !== undefined) {
+        effectiveTransform = () => transformedQuery;
+      }
+      targetKbs = routed.kbs;
+    }
+
     const kbContext = await knowledgeService.buildContext({
-      kbs: sessionKnowledgeOptions.kbs,
+      kbs: targetKbs,
       userId,
       readTags,
-      query: extractTextFromContent(userMessage.content),
+      query: userQueryText,
       history: sessionData.messages,
       limit: sessionKnowledgeOptions.limit,
       maxTokens: sessionKnowledgeOptions.maxTokens,
@@ -129,6 +159,7 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
       includeTOC: sessionKnowledgeOptions.includeTOC,
       fallbackOnNoMatch: sessionKnowledgeOptions.fallbackOnNoMatch,
       vectorSearch: sessionKnowledgeOptions.vectorSearch,
+      transformQuery: effectiveTransform,
     });
     systemPrompt = kbContext.systemPrompt;
     const baseSysTokens = sessionData.systemContext ? estimator(sessionData.systemContext) : 0;
@@ -159,6 +190,8 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
         customExtractRules:
           sessionMemoryOptions?.customExtractRules ?? memoryManager.config.customExtractRules,
         extractPrompt: sessionMemoryOptions?.extractPrompt ?? memoryManager.config.extractPrompt,
+        extractLanguage:
+          sessionMemoryOptions?.extractLanguage ?? memoryManager.config.extractLanguage,
       });
       if (instruction) {
         inlineMemoryInstruction = instruction;

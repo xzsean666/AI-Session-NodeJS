@@ -19,7 +19,14 @@ import {
 import type { MemoryManager } from "../memory/memory-manager.js";
 import { stripMemoryBlock } from "../memory/memory-stream-filter.js";
 import { resolveSessionTags } from "../memory/tag-utils.js";
-import { estimatePromptTokens, executeToolCallsBatch, prepareTools, rollbackLastTurn } from "./session-helpers.js";
+import {
+  estimatePromptTokens,
+  executeToolCallsBatch,
+  findReadOnlyKnowledgeToolName,
+  looksLikeKnowledgeRefusal,
+  prepareTools,
+  rollbackLastTurn,
+} from "./session-helpers.js";
 import { SessionStream } from "./session-stream.js";
 import {
   acquireSessionLock, clearCommittedSessionVersion,
@@ -442,6 +449,8 @@ export class Session {
 
       let toolRounds = 0;
       let totalToolCalls = 0;
+      let didKnowledgeRefusalRetry = false;
+      const readOnlyKbToolName = findReadOnlyKnowledgeToolName(toolMap);
       let requestStarted = false;
       let persistAttempted = false;
       let userMessage!: Message;
@@ -469,6 +478,13 @@ export class Session {
         const loopMessages: ChatMessage[] = [...turn.requestMessages];
 
         while (true) {
+          const roundToolChoice =
+            didKnowledgeRefusalRetry && toolRounds === 0 && readOnlyKbToolName
+              ? { name: readOnlyKbToolName }
+              : toolRounds === 0 || options?.toolChoice === "none"
+                ? options?.toolChoice
+                : "auto";
+
           response = await this.provider.chat({
             messages: loopMessages,
             system: turn.systemPrompt,
@@ -476,7 +492,8 @@ export class Session {
             maxTokens: options?.maxTokens,
             signal: options?.signal,
             tools: toolDefs,
-            toolChoice: options?.toolChoice,
+            // Only enforce forced toolChoice on the initial round so the model can answer after receiving tool results
+            toolChoice: roundToolChoice,
             customOptions: turn.customOptions,
             sessionId: this.sessionId,
             userId: this.userId,
@@ -492,6 +509,23 @@ export class Session {
             requestedCalls.length > 0 &&
             toolRounds < maxToolRounds &&
             requestedCalls.some((tc) => typeof toolMap.get(tc.name)?.execute === "function");
+
+          // If a lightweight model prematurely says it "cannot look up" or "lacks access" without
+          // calling the read-only knowledge tool, automatically retry round 0 ONCE forcing it.
+          if (
+            !canExecute &&
+            !didKnowledgeRefusalRetry &&
+            toolRounds === 0 &&
+            maxToolRounds > 0 &&
+            readOnlyKbToolName &&
+            (options?.toolChoice === undefined || options?.toolChoice === "auto") &&
+            (!requestedCalls || requestedCalls.length === 0) &&
+            looksLikeKnowledgeRefusal(response.content)
+          ) {
+            didKnowledgeRefusalRetry = true;
+            continue;
+          }
+
           if (!canExecute || !requestedCalls) break;
 
           toolRounds++;

@@ -213,6 +213,8 @@ export async function runPostTurnMemoryExtraction(params: {
         extractedJsonText: params.extractedJsonText,
         truncated: params.truncated,
         writeTags: resolvedMemoryTags.writeTags,
+        extractLanguage:
+          sessionMemoryOptions?.extractLanguage ?? memoryManager.config.extractLanguage,
         security,
         onError: hooks?.onMemoryError,
       });

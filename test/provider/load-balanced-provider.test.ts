@@ -444,5 +444,21 @@ describe("LoadBalancedProvider", () => {
       expect(reportedTarget?.baseUrl).toBe("https://stream-node-1.com/v1");
       expect(provider.getPinnedTarget("stream-sess-1")?.baseUrl).toBe("https://stream-node-1.com/v1");
     });
+
+    it("redacts sensitive credentials and query parameters in getHealth() target URLs", () => {
+      const provider = new LoadBalancedProvider({
+        protocol: "openai",
+        model: "gpt-4o",
+        baseUrls: [
+          "https://user:secret-pass@relay.example.com/v1?api_key=sk-live-123&region=us",
+        ],
+        apiKey: "k",
+      });
+
+      const health = provider.getHealth();
+      expect(health.targets[0].baseUrl).not.toContain("secret-pass");
+      expect(health.targets[0].baseUrl).not.toContain("sk-live-123");
+      expect(health.targets[0].baseUrl).toContain("relay.example.com");
+    });
   });
 });

@@ -132,6 +132,7 @@ export class AIClient {
     this.logger = options.logger;
 
     let rawProvider: IProvider;
+    let providerHooks: AIClientHooks | undefined = this.hooks;
 
     if ("chat" in options.provider && typeof options.provider.chat === "function") {
       rawProvider = options.provider;
@@ -153,6 +154,7 @@ export class AIClient {
         Boolean(options.sessionAffinity);
 
       const mergedHooks = composeHooks(this.hooks, cfg.hooks);
+      providerHooks = mergedHooks;
       const mergedLogger = cfg.logger ?? this.logger;
 
       if (isLoadBalanced) {
@@ -182,9 +184,9 @@ export class AIClient {
     // Apply response-level caching if configured
     if (options.cache) {
       if (options.cache === true) {
-        this.provider = new CachedProvider(rawProvider, undefined, this.hooks);
+        this.provider = new CachedProvider(rawProvider, undefined, providerHooks);
       } else {
-        this.provider = new CachedProvider(rawProvider, options.cache, this.hooks);
+        this.provider = new CachedProvider(rawProvider, options.cache, providerHooks);
       }
     } else {
       this.provider = rawProvider;
@@ -293,7 +295,13 @@ export class AIClient {
       }
     }
 
-    return new MemoryManager(memStorage, config);
+    const effectiveMode = config.extractMode ?? DEFAULT_MEMORY_DEFAULTS.extractMode;
+    const effectiveConfig: MemoryConfig =
+      effectiveMode === "async" && !config.extractProvider && !config.extractor
+        ? { ...config, extractMode: "async", extractProvider: this.provider }
+        : config;
+
+    return new MemoryManager(memStorage, effectiveConfig);
   }
 
   private createKnowledgeService(config: KnowledgeConfig): KnowledgeService {
@@ -388,6 +396,7 @@ export class AIClient {
           includeTOC: options.knowledge.includeTOC,
           fallbackOnNoMatch: options.knowledge.fallbackOnNoMatch,
           vectorSearch: options.knowledge.vectorSearch,
+          transformQuery: options.knowledge.transformQuery,
         })
       : Promise.resolve(undefined);
 
@@ -460,7 +469,8 @@ export class AIClient {
     const manager = wantsMemory ? this.memory : this.memoryManager;
     const wantsKnowledge = Boolean(
       options.knowledge &&
-        ((options.knowledge.kbs && options.knowledge.kbs.length > 0) ||
+        (Boolean(options.knowledge.autoRoute) ||
+          (options.knowledge.kbs && options.knowledge.kbs.length > 0) ||
           (options.knowledge.readTags && options.knowledge.readTags.length > 0) ||
           (options.knowledge.tags && options.knowledge.tags.length > 0))
     );
@@ -596,7 +606,8 @@ export class AIClient {
     const manager = wantsMemory ? this.memory : this.memoryManager;
     const wantsKnowledge = Boolean(
       options?.knowledge &&
-        ((options.knowledge.kbs && options.knowledge.kbs.length > 0) ||
+        (Boolean(options.knowledge.autoRoute) ||
+          (options.knowledge.kbs && options.knowledge.kbs.length > 0) ||
           (options.knowledge.readTags && options.knowledge.readTags.length > 0) ||
           (options.knowledge.tags && options.knowledge.tags.length > 0))
     );

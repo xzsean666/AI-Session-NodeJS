@@ -147,8 +147,8 @@ session.chat(input)
   - 基于 Node.js 原生 `node:sqlite`（`DatabaseSync`），零外部依赖。
   - 默认存储于 `./data/ai-session.db`。
   - 开启 WAL 并发模式与忙超时（`PRAGMA busy_timeout = 5000`）。
-  - `SQLiteStorage` 仅管理 `ai_sessions`（轻量会话信封）、`ai_session_messages`（追加式行级消息表）与 `ai_schema_migrations`（`session_storage` v2）。
-  - `SQLiteKnowledgeStore` 独立管理双池表：`ai_kb_sources`/`ai_kb_docs`/`ai_kb_chunks`/`ai_kb_fts` 与 `ai_tag_kb_sources`/`ai_tag_kb_docs`/`ai_tag_kb_doc_tags`/`ai_tag_kb_chunks`/`ai_tag_kb_chunk_tags`/`ai_tag_kb_fts`（`knowledge_storage` v1）。
+  - `SQLiteStorage` 仅管理 `ai_sessions`（轻量会话信封，含独立 `version` 列）、`ai_session_messages`（追加式行级消息表，级联 FK）与 `ai_schema_migrations`（`session_storage` v3）。
+  - `SQLiteKnowledgeStore` 独立管理双池表：`ai_kb_sources`/`ai_kb_docs`/`ai_kb_chunks`/`ai_kb_fts` 与 `ai_tag_kb_sources`/`ai_tag_kb_docs`/`ai_tag_kb_doc_tags`/`ai_tag_kb_chunks`/`ai_tag_kb_chunk_tags`/`ai_tag_kb_fts`（External Content FTS5 + 触发器，`knowledge_storage` v2）。
 - **可替换性**：保留 `MemoryStorage` 用于纯内存单元测试，亦支持用户通过 `IStorage` 接口接入 Redis、PostgreSQL 等外部数据库。
 
 ## 8. Provider 架构与弹性重试

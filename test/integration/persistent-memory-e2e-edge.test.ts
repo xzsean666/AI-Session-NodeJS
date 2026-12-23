@@ -133,7 +133,7 @@ describe("Persistent Memory & Full SDK E2E Edge Cases", () => {
         compactThresholdTokens: 9999,
         autoCompact: false,
       },
-      memory: { enabled: true },
+      memory: { enabled: true, extractMode: "inline" },
     });
 
     await client.memory.add({
@@ -454,7 +454,7 @@ describe("Persistent Memory & Full SDK E2E Edge Cases", () => {
         keepRecentMessages: 2,
         autoCompact: true,
       },
-      memory: { enabled: true },
+      memory: { enabled: true, extractMode: "inline" },
     });
 
     const s1 = client.session({

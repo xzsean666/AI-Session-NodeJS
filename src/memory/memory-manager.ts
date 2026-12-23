@@ -78,6 +78,7 @@ export class MemoryManager {
     this.retriever = new MemoryRetriever(storage, config.retrieval, config.hooks);
     this.defaultInlineExtractor = new InlineMemoryExtractor({
       boundaryTags: config.boundaryTags,
+      extractLanguage: config.extractLanguage,
     });
 
     if (config.extractProvider) {
@@ -86,6 +87,7 @@ export class MemoryManager {
         model: config.extractModel,
         customExtractRules: config.customExtractRules,
         extractPrompt: config.extractPrompt,
+        extractLanguage: config.extractLanguage,
       });
     }
   }
@@ -358,7 +360,18 @@ export class MemoryManager {
             for (const hit of nearby) {
               const jaccard = computeKeywordJaccard(hit.memory.keywords, normalizedKeywords);
               const bigram = computeTextBigramOverlap(hit.memory.summary, candidate.summary);
-              if (jaccard >= dedupThreshold && bigram >= 0.55) {
+              const existingKwSet = new Set(hit.memory.keywords.map((k) => k.toLowerCase()));
+              let sharedKwCount = 0;
+              for (const k of normalizedKeywords) {
+                if (existingKwSet.has(k.toLowerCase())) sharedKwCount++;
+              }
+              const sameScriptDup = jaccard >= dedupThreshold && bigram >= 0.55;
+              // Allow cross-lingual dedup when bilingual/canonical English keywords strongly agree
+              const crossLingualDup =
+                hit.memory.kind === candidate.kind &&
+                sharedKwCount >= 3 &&
+                jaccard >= Math.max(0.85, dedupThreshold);
+              if (sameScriptDup || crossLingualDup) {
                 const mergedTags = Array.from(new Set([...hit.memory.tags, ...tagNames]));
                 const mergedKeywords = normalizeKeywords(
                   [...hit.memory.keywords, ...normalizedKeywords],

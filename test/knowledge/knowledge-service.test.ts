@@ -11,6 +11,7 @@ import {
   chunkMarkdown,
   extractMarkdownTOC,
   extractCodeSkeleton,
+  createQueryExpander,
   nodeKnowledgeFsAdapter,
   type IProvider,
   type KnowledgeSearchEvent,
@@ -282,7 +283,7 @@ export function calculateDiscount(price: number, role: UserRole): number {
         { query: "SECRET-KEY-123", sources: ["kb:internal-admin"] },
         { callId: "c2", toolName: "lookup_kb", userId: "alice", sessionId: "s1" }
       )) as any;
-      expect(blockedRes.chunks).toEqual([]);
+      expect(blockedRes.sources).toEqual([]);
       expect(blockedRes.context).toBe("");
 
       // Cross-user tag cannot be bound at tool creation time
@@ -384,6 +385,233 @@ export function calculateDiscount(price: number, role: UserRole): number {
       expect(health.knowledge?.kb?.hasFTS5).toBe(true);
 
       await client.closeAsync();
+    });
+  });
+
+  describe("transformQuery hook for English-only KBs", () => {
+    it("translates non-English queries before searching English KBs and fails open on error", async () => {
+      const store = new SQLiteKnowledgeStore({ dbPath: ":memory:" });
+      const svc = new KnowledgeService(store);
+      await svc.kb.register({
+        id: "billing",
+        description: "Billing and refund policy (English)",
+        content: "# Billing\n## VIP Refund\nVIP members receive full refunds within 30 days.",
+      });
+
+      // Without transformQuery, Japanese query does not match English text
+      const rawHits = await svc.kb.search({
+        kbs: ["billing"],
+        query: "返金ポリシーを教えてください",
+      });
+      expect(rawHits).toHaveLength(0);
+
+      // With transformQuery translating to English keywords, retrieval succeeds
+      const seenContext: { kbs?: string[]; readTags?: string[] } = {};
+      const hits = await svc.kb.search({
+        kbs: ["billing"],
+        query: "返金ポリシーを教えてください",
+        transformQuery: async (q, ctx) => {
+          seenContext.kbs = ctx.kbs;
+          seenContext.readTags = ctx.readTags;
+          return q.includes("返金") ? "VIP refund" : q;
+        },
+      });
+      expect(seenContext.kbs).toEqual(["billing"]);
+      expect(seenContext.readTags).toEqual([]);
+      expect(hits.length).toBeGreaterThan(0);
+      expect(hits[0].content).toContain("30 days");
+
+      // Fail-open when transformQuery throws: falls back to original English query
+      const fallbackHits = await svc.kb.search({
+        kbs: ["billing"],
+        query: "VIP refund",
+        transformQuery: async () => {
+          throw new Error("translator offline");
+        },
+      });
+      expect(fallbackHits.length).toBeGreaterThan(0);
+
+      // Session integration forwards transformQuery to buildContext()
+      let capturedSystem = "";
+      const mockProvider: IProvider = {
+        protocol: "openai",
+        chat: async (req) => {
+          capturedSystem = req.system ?? "";
+          return { role: "assistant", content: "30日以内なら全額返金されます。" };
+        },
+        chatStream: async () =>
+          (async function* () {
+            yield { delta: "", done: true };
+          })(),
+      };
+      const client = new AIClient({
+        provider: mockProvider,
+        storage: new SQLiteStorage({ dbPath: ":memory:" }),
+        knowledge: { store },
+      });
+      const session = client.session({
+        userId: "u1",
+        sessionId: "ja-s1",
+        system: "Always answer in the user's language.",
+        knowledge: {
+          kbs: ["billing"],
+          transformQuery: (q) => (q.includes("返金") ? "VIP refund" : q),
+        },
+      });
+      await session.chat("VIPの返金はできますか？");
+      expect(capturedSystem).toContain("30 days");
+
+      await client.closeAsync();
+    });
+
+    it("uses dual-path RRF so original terms are preserved and fallbackOnNoMatch is deferred", async () => {
+      const store = new SQLiteKnowledgeStore({ dbPath: ":memory:" });
+      const svc = new KnowledgeService(store);
+      await svc.kb.register({
+        id: "mixed",
+        files: {
+          "01-en.md": "# Billing\n## VIP Refund\nVIP members receive full refunds within 30 days.",
+          "02-zh.md": "# 术语\n## 专属标识\n内部代号 翡翠计划 支持加急审批。",
+          "03-other.md": "# Unrelated\n## Office\nCoffee is served on floor 3.",
+        },
+      });
+
+      // Dual-path matches BOTH the original Chinese term ("翡翠计划") and translated English term ("VIP refund")
+      const dualHits = await svc.kb.search({
+        kbs: ["mixed"],
+        query: "翡翠计划 返金",
+        fallbackOnNoMatch: true,
+        transformQuery: () => "VIP refund",
+      });
+      const docs = dualHits.map((h) => h.docId);
+      expect(docs).toContain("01-en.md");
+      expect(docs).toContain("02-zh.md");
+      expect(docs).not.toContain("03-other.md");
+
+      // buildContext includes reply-language preservation notice
+      const ctx = await svc.kb.buildContext({
+        kbs: ["mixed"],
+        query: "返金",
+        transformQuery: () => "VIP refund",
+      });
+      expect(ctx.systemPrompt).toContain("Respond in the user's current language");
+
+      // createTool() exposes cross-lingual guidance by default and forwards transformQuery
+      const tool = svc.createTool({
+        kbs: ["mixed"],
+        transformQuery: (q) => (q.includes("返金") ? "VIP refund" : q),
+      });
+      expect(tool.description).toContain("cross-lingual");
+      expect(tool.description).toContain("retry once");
+      const toolRes = (await tool.execute({ query: "返金" })) as {
+        context: string;
+        sources: Array<{ docId: string; content?: string }>;
+      };
+      expect(toolRes.context).toContain("30 days");
+      expect(toolRes.sources.some((s) => s.docId === "01-en.md")).toBe(true);
+      expect(toolRes.sources.every((s) => !("content" in s))).toBe(true);
+
+      // createQueryExpander: greeting skip, ASCII skip, glossary, LRU cache, and LLM fail-open
+      let llmCalls = 0;
+      const expand = createQueryExpander({
+        provider: {
+          protocol: "openai",
+          chat: async () => {
+            llmCalls++;
+            return { role: "assistant", content: "refund return policy" };
+          },
+          chatStream: async () => (async function* () { yield { delta: "", done: true }; })(),
+        },
+        glossary: { "返金": ["refund", "reimbursement"] },
+        cacheSize: 4,
+      });
+      expect(await expand("你好！")).toBe("你好！");
+      expect(await expand("VIP refund")).toBe("VIP refund");
+      expect(llmCalls).toBe(0);
+
+      const first = await expand("返金ポリシー");
+      const second = await expand("返金ポリシー");
+      expect(first).not.toContain("返金ポリシー");
+      expect(first).toContain("reimbursement");
+      expect(first).toContain("return policy");
+      expect(second).toBe(first);
+      expect(llmCalls).toBe(1); // served from LRU cache on second call
+
+      const expandWithOrig = createQueryExpander({
+        provider: {
+          protocol: "openai",
+          chat: async () => ({ role: "assistant", content: "refund policy" }),
+          chatStream: async () => (async function* () { yield { delta: "", done: true }; })(),
+        },
+        preserveOriginal: true,
+      });
+      expect(await expandWithOrig("返金ポリシー")).toContain("返金ポリシー");
+
+      const failingExpand = createQueryExpander({
+        provider: {
+          protocol: "openai",
+          chat: async () => {
+            throw new Error("boom");
+          },
+          chatStream: async () => (async function* () { yield { delta: "", done: true }; })(),
+        },
+        glossary: { "退款": "refund" },
+      });
+      expect(await failingExpand("退款多久")).toBe("退款多久 refund");
+
+      // Zero-waste deduplication: identical chunk content across kb & tag pools is injected ONLY ONCE;
+      // auto TOC is skipped on zero-match queries (unless explicitly includeTOC: true);
+      // oversized chunk is skipped so smaller matching chunks still fit maxTokens.
+      await svc.kb.register({
+        id: "dup-kb",
+        content: "# Policy\n## Refund\nVIP members receive full refunds within 30 days.",
+      });
+      svc.tag.upsert({
+        userId: "u1",
+        tags: ["notes"],
+        docId: "dup-note.md",
+        content: "# Note\n## Refund Copy\nVIP members receive full refunds within 30 days.",
+      });
+      const dedupCtx = await svc.buildContext({
+        kbs: ["dup-kb"],
+        userId: "u1",
+        readTags: ["notes"],
+        query: "VIP refund",
+        includeTOC: false,
+      });
+      const occurrences = dedupCtx.systemPrompt.match(/full refunds within 30 days/g) ?? [];
+      expect(occurrences).toHaveLength(1);
+
+      const noMatchAuto = await svc.buildContext({
+        kbs: ["dup-kb"],
+        query: "completely_unrelated_xyz_term",
+      });
+      expect(noMatchAuto.systemPrompt).toBe("");
+
+      const noMatchExplicit = await svc.buildContext({
+        kbs: ["dup-kb"],
+        query: "completely_unrelated_xyz_term",
+        includeTOC: true,
+      });
+      expect(noMatchExplicit.systemPrompt).toContain("Knowledge Base Overview");
+
+      await svc.kb.register({
+        id: "pack-kb",
+        files: {
+          "01-huge.md": `# Guide\n## Big\npacktoken ${"alpha ".repeat(180)}`,
+          "02-small.md": "# Guide\n## Small\npacktoken concise answer 42.",
+        },
+      });
+      const packed = await svc.kb.buildContext({
+        kbs: ["pack-kb"],
+        query: "packtoken",
+        maxTokens: 90,
+        includeTOC: false,
+      });
+      expect(packed.systemPrompt).toContain("concise answer 42");
+      expect(packed.systemPrompt).not.toContain("alpha alpha alpha");
+
+      store.close();
     });
   });
 });
