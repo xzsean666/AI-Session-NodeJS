@@ -331,22 +331,17 @@ describe("Streaming Tool Calls, Gemini Image Warning, and Core Session", () => {
       { id: "tc_stream_1", name: "lookup", arguments: { id: "7" } },
     ]);
 
-    // Unregistered factory check: clear static temporarily and restore
-    const original = (Session as any).defaultKnowledgeFactory;
-    (Session as any).defaultKnowledgeFactory = undefined;
+    // Core Session uses KnowledgeService + pure InMemoryKnowledgeStore without node:fs;
+    // filesystem sync throws InvalidRequestError when no fsAdapter is registered.
+    const originalFs = (CoreExports.KnowledgeService as any).defaultFsAdapter;
+    (CoreExports.KnowledgeService as any).defaultFsAdapter = undefined;
     try {
-      expect(
-        () =>
-          new CoreExports.Session({
-            userId: "u1",
-            sessionId: "no-kb",
-            system: { path: "./docs" },
-            storage: new MemoryStorage(),
-            provider: mockProvider,
-          })
-      ).toThrow(InvalidRequestError);
+      const coreKb = new CoreExports.KnowledgeService(new CoreExports.InMemoryKnowledgeStore());
+      await expect(coreKb.kb.register({ id: "no-fs", path: "./docs" })).rejects.toThrow(
+        InvalidRequestError
+      );
     } finally {
-      (Session as any).defaultKnowledgeFactory = original;
+      (CoreExports.KnowledgeService as any).defaultFsAdapter = originalFs;
     }
   });
 });

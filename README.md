@@ -64,22 +64,51 @@ console.log("Total messages:", history.length);
 
 ---
 
-## Knowledge Base (Directory & Markdown Files)
+## Dual-Pool Knowledge Base (App KBs & Scoped User Tags)
 
 ```ts
+// Register application-level named KB (isolated in `ai_kb_*`)
+await ai.knowledge.kb.register({
+  id: "project",
+  description: "Architecture and product docs",
+  path: "./docs",
+  mode: "rag", // "rag" | "skeleton" | "full"
+});
+
+// Store per-user / shared scoped-tag knowledge (isolated in `ai_tag_kb_*`)
+ai.knowledge.tag.upsert({
+  userId: "dev_user",
+  tags: ["notes"], // resolves to user:dev_user:notes
+  docId: "runbook",
+  content: "# Notes\nRun full checks before release.",
+});
+
 const session = ai.session({
   userId: "dev_user",
   sessionId: "project_qna",
-  system: {
-    prompt: "You are an expert architect for this project.",
-    path: "./docs",
-    mode: "rag", // "rag" | "skeleton" | "full"
-    maxKnowledgeTokens: 2000,
+  system: "You are an expert architect for this project.",
+  knowledge: {
+    kbs: ["project"],
+    readTags: ["notes"],
+    maxTokens: 2000,
   },
 });
 
 const answer = await session.chat("What is the refund policy for VIP orders?");
 console.log(answer.content);
+
+// Reuse knowledge & memory outside Session (generic external/agent loops)
+const ctx = await ai.buildExternalContext({
+  userId: "dev_user",
+  query: "What checks run before release?",
+  knowledge: { kbs: ["project"], readTags: ["notes"], maxTokens: 1500 },
+  memory: { readTags: ["default"], maxTokens: 400 },
+});
+const kbTool = ai.knowledge.createTool({
+  kbs: ["project"],
+  userId: "dev_user",
+  readTags: ["notes"],
+});
 ```
 
 ---

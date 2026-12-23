@@ -64,22 +64,51 @@ console.log("历史消息数:", history.length);
 
 ---
 
-## 知识库（目录与 Markdown 文件）
+## 双池知识库（应用知识库 & 租户 Tag 知识库）
 
 ```ts
+// 注册应用级命名知识库（物理隔离于 `ai_kb_*`）
+await ai.knowledge.kb.register({
+  id: "project",
+  description: "项目架构与产品文档",
+  path: "./docs",
+  mode: "rag", // "rag" | "skeleton" | "full"
+});
+
+// 写入用户私有 / 组织共享 Tag 知识库（物理隔离于 `ai_tag_kb_*`）
+ai.knowledge.tag.upsert({
+  userId: "dev_user",
+  tags: ["notes"], // 自动解析为 user:dev_user:notes
+  docId: "runbook",
+  content: "# 备忘\n发布前运行全量测试。",
+});
+
 const session = ai.session({
   userId: "dev_user",
   sessionId: "project_qna",
-  system: {
-    prompt: "你是本项目的架构专家。",
-    path: "./docs",
-    mode: "rag", // "rag" | "skeleton" | "full"
-    maxKnowledgeTokens: 2000,
+  system: "你是本项目的架构专家。",
+  knowledge: {
+    kbs: ["project"],
+    readTags: ["notes"],
+    maxTokens: 2000,
   },
 });
 
 const answer = await session.chat("VIP 订单的退款政策是什么？");
 console.log(answer.content);
+
+// 脱离 Session 独立调用（适合任意外部模型 / 实时会话 / 第三方 Agent）
+const ctx = await ai.buildExternalContext({
+  userId: "dev_user",
+  query: "发布前需要注意什么？",
+  knowledge: { kbs: ["project"], readTags: ["notes"], maxTokens: 1500 },
+  memory: { readTags: ["default"], maxTokens: 400 },
+});
+const kbTool = ai.knowledge.createTool({
+  kbs: ["project"],
+  userId: "dev_user",
+  readTags: ["notes"],
+});
 ```
 
 ---

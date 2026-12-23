@@ -1,5 +1,5 @@
 import type { Message, ToolCall } from "./message.js";
-import type { KnowledgeConfig } from "../knowledge/knowledge-manager.js";
+import type { SessionKnowledgeOptions } from "./knowledge.js";
 import type {
   EndpointTarget,
   ReasoningSetting,
@@ -70,9 +70,14 @@ export interface SessionOptions {
   userId: string;
   sessionId: string;
   /**
-   * System prompt string or `KnowledgeConfig` (`{ path }`, `{ content }`, or `{ files }`).
+   * Static system prompt / persona string.
+   * For RAG knowledge bases, configure `options.knowledge` instead.
    */
-  system?: string | KnowledgeConfig;
+  system?: string;
+  /**
+   * Knowledge retrieval options for this session across `kb` and/or scoped `tag` pools.
+   */
+  knowledge?: SessionKnowledgeOptions;
   metadata?: Record<string, unknown>;
   /**
    * Explicit target index, baseUrl string, or EndpointTarget to pin this session to.

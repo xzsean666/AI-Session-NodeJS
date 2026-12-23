@@ -3,7 +3,7 @@
 > Purpose: Single-read, dense, zero-fluff API specification for AI coding agents consuming `ai-session` / `ai-session/core`.
 > Source of truth: `src/index.ts`, `src/core.ts`, `src/types/*.ts`.
 > Human-oriented guide & recipes: [SKILL.md](SKILL.md).
-> Last synced: `v1.0.0` (2026-12-22).
+> Last synced: `v1.0.0` (2026-12-23).
 
 ---
 
@@ -11,15 +11,15 @@
 
 | Entrypoint | Source | Node Built-ins | Key Exports |
 | --- | --- | --- | --- |
-| `ai-session` | `src/index.ts` | `node:sqlite`, `node:fs`, `node:path`, `node:module`, `node:crypto` | Everything below + `AIClient`, `SQLiteStorage`, `SQLiteMemoryStorage`, `KnowledgeManager`, `MemoryManager` (auto-registers `KnowledgeManager` factory on `Session`) |
-| `ai-session/core` | `src/core.ts` | **NONE** | `VERSION`, all types/errors, `MemoryStorage`, `CachedStorage`, `RedisStorage`, `D1Storage`, `PostgresStorage`, `InMemoryMemoryStorage`, pure memory modules (`tag-utils`, `memory-stream-filter`, `memory-extractor`, `memory-retriever`), pure knowledge parsers (`chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`), all providers + `LoadBalancedProvider` + `normalizeEndpointTargets`, `ResponseCache` + `CachedProvider`, `ContextManager` + `defaultTokenEstimator` + `summarizeConversation`, `Session`, `session-helpers`, `SessionStream` |
+| `ai-session` | `src/index.ts` | `node:sqlite`, `node:fs`, `node:path`, `node:module`, `node:crypto` | Everything below + `AIClient`, `SQLiteStorage`, `SQLiteKnowledgeStore`, `SQLiteMemoryStorage`, `nodeKnowledgeFsAdapter`, `MemoryManager` (auto-registers `nodeKnowledgeFsAdapter` on `KnowledgeService`) |
+| `ai-session/core` | `src/core.ts` | **NONE** | `VERSION`, all types/errors (incl. `types/knowledge`), `MemoryStorage`, `CachedStorage`, `RedisStorage`, `D1Storage`, `PostgresStorage`, `InMemoryMemoryStorage`, `InMemoryKnowledgeStore`, `IKnowledgeStore`, `KnowledgeService`, pure memory modules (`tag-utils`, `memory-stream-filter`, `memory-extractor`, `memory-retriever`), pure knowledge helpers (`chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`, `query-utils`), all providers + `LoadBalancedProvider` + `normalizeEndpointTargets`, `ResponseCache` + `CachedProvider`, `ContextManager` + `defaultTokenEstimator` + `summarizeConversation`, `Session`, `session-helpers`, `SessionStream` |
 
 Constraints:
 - `engines.node`: `>=20.0.0`
-- Native `node:sqlite` (`SQLiteStorage`, `SQLiteMemoryStorage`): requires **Node >= 22.5.0**.
+- Native `node:sqlite` (`SQLiteStorage`, `SQLiteKnowledgeStore`, `SQLiteMemoryStorage`): requires **Node >= 22.5.0**.
 - Zero runtime dependencies.
-- `AIClient` silently falls back to `MemoryStorage` / `InMemoryMemoryStorage` if `SQLiteStorage` initialization fails (e.g. Edge runtimes).
-- `ai-session/core` does **not** export `AIClient`, `SQLiteStorage`, `SQLiteMemoryStorage`, `KnowledgeManager`, or `MemoryManager`.
+- `AIClient` silently falls back to `MemoryStorage` / `InMemoryKnowledgeStore` / `InMemoryMemoryStorage` if `SQLiteStorage` initialization fails (e.g. Edge runtimes).
+- `ai-session/core` does **not** export `AIClient`, `SQLiteStorage`, `SQLiteKnowledgeStore`, `SQLiteMemoryStorage`, `nodeKnowledgeFsAdapter`, or `MemoryManager`.
 
 ---
 
@@ -31,8 +31,10 @@ Constraints:
 | `EndpointTarget.url` | `EndpointTarget.baseUrl` |
 | `LoadBalanceOptions.pinSession` | `LoadBalanceOptions.sessionAffinity` |
 | `SessionOptions.systemContext` | `SessionOptions.system` (`SessionData.systemContext` remains the persisted field) |
-| Implicit `system: "./docs"` string-path guessing | Explicit `system: { path: "./docs" }` (`KnowledgeConfig`) |
-| `PRAGMA user_version` mirroring | `ai_schema_migrations` table (`session_storage` / `persistent_memory`) |
+| `system: KnowledgeConfig` / `KnowledgeManager` / `Session.registerKnowledgeFactory` | Pure string `system` + `SessionOptions.knowledge` + `client.knowledge` (`KnowledgeService` with `.kb` and `.tag` pools) |
+| `session.getKnowledgeManager()` / `session.syncKnowledge()` | `session.getKnowledgeService()` / `client.knowledge.kb.sync(kbId)` |
+| Legacy `SQLiteStorage` knowledge methods (`saveFileMeta`, `searchChunks`, `ai_knowledge_*`) | Dedicated `SQLiteKnowledgeStore` (`ai_kb_*` and `ai_tag_kb_*`) |
+| `PRAGMA user_version` mirroring | `ai_schema_migrations` table (`session_storage` / `knowledge_storage` / `persistent_memory`) |
 | Copying `reasoning_content` into `content` in OpenAI `chat()` | Read `result.reasoning` separately |
 
 ---
@@ -54,6 +56,7 @@ interface AIClientOptions {
   maxPinnedSessions?: number;              // default: 10000
   reasoning?: ReasoningSetting;            // client default reasoning mode
   memory?: boolean | MemoryConfig;         // default: disabled until enabled or ai.memory accessed
+  knowledge?: boolean | KnowledgeConfig;   // default: lazy dual-pool KnowledgeService sharing SQLite DB
   hooks?: AIClientHooks;                   // fail-open
   logger?: Logger;                         // silent by default
 }
@@ -61,13 +64,15 @@ interface AIClientOptions {
 
 Methods:
 - `session(options: SessionOptions): Session`
-- `loadSession(userId, sessionId, options?: Pick<SessionOptions, "reasoning" | "system" | "pinSession" | "tools" | "maxToolRounds" | "optimisticLocking" | "persistToolsOnError" | "hooks" | "logger">): Promise<Session | null>`
+- `loadSession(userId, sessionId, options?: Pick<SessionOptions, "reasoning" | "system" | "knowledge" | "pinSession" | "tools" | "maxToolRounds" | "optimisticLocking" | "persistToolsOnError" | "hooks" | "logger">): Promise<Session | null>`
 - `listSessions(userId, options?: ListSessionsOptions): Promise<SessionData[]>`
 - `deleteSession(userId, sessionId): Promise<boolean>` (also unpins session in `LoadBalancedProvider`)
 - `get memory(): MemoryManager` (lazy init; shares `SQLiteStorage` DB when available)
+- `get knowledge(): KnowledgeService` (lazy init; unwraps `CachedStorage`, shares `SQLiteStorage` DB via physically isolated `ai_kb_*` / `ai_tag_kb_*` tables)
+- `buildExternalContext(options: ExternalContextOptions): Promise<ExternalContextResult>` (generic helper combining knowledge + memory for any external loop)
 - `flushMemory(): Promise<void>`
 - `getHealth(): Promise<AIClientHealth>`
-- `close(): void` (sync; cancels pending mirror timers, does NOT await memory queue)
+- `close(): void` (sync; stops knowledge watchers, cancels pending mirror timers, does NOT await memory queue)
 - `closeAsync(): Promise<void>` (flushes pending memory writes, then calls `close()`)
 - `getStorage(): IStorage`
 - `getProvider(): IProvider`
@@ -81,7 +86,8 @@ Auto-enables `LoadBalancedProvider` when ANY of: `targets.length > 0`, `baseUrls
 interface SessionOptions {
   userId: string;                          // required, non-empty
   sessionId: string;                       // required, non-empty
-  system?: string | KnowledgeConfig;
+  system?: string;
+  knowledge?: SessionKnowledgeOptions;
   metadata?: Record<string, unknown>;
   pinnedTarget?: number | string | EndpointTarget;
   pinSession?: boolean;                    // per-session override for session pinning
@@ -127,9 +133,9 @@ Return types:
   - Wraps `chatStream()` with `SessionStream`.
 
 Other methods:
-- Static: `Session.registerKnowledgeFactory(factory: (config: KnowledgeConfig, storage: IStorage) => KnowledgeManager): void`, `Session.clearCachedVersion(storage, userId, sessionId): void`
+- Static: `Session.clearCachedVersion(storage, userId, sessionId): void`
 - Memory: `remember(input)`, `recall(query, options?)`, `flushMemory()`, `getMemoryManager()`
-- Knowledge: `syncKnowledge()`, `getKnowledgeManager()`
+- Knowledge: `getKnowledgeService()`
 - State: `getHistory()`, `getSummary()`, `getMetadata()`, `updateMetadata(metadata)`, `clearHistory()`, `delete()`, `getData()`, `reload()`, `getMessageCount()`
 - Pinning: `getPinnedTarget()`, `getPinnedTargetInfo()`, `pinTarget(target)`, `unpinTarget()`
 - Branching/Export: `rollback()`, `fork(newSessionId?, upToMessageIndex?)`, `export(format: "markdown" | "json" = "markdown")`, `close()`
@@ -202,28 +208,20 @@ type ReasoningSetting =
 
 ---
 
-## 5. Knowledge Base (`KnowledgeConfig`)
+## 5. Unified Dual-Pool Knowledge Base (`client.knowledge` / `KnowledgeService`)
 
-Source: `src/knowledge/knowledge-manager.ts`. Provide at least one of `path`, `files`, or `content`.
+Sources: `src/types/knowledge.ts`, `src/knowledge/knowledge-service.ts`, `src/knowledge/fs-sync.ts`, `src/storage/sqlite-knowledge-store.ts`, `src/storage/knowledge-store-inmemory.ts`.
 
-| Field | Default | Notes |
-| --- | --- | --- |
-| `path` | — | Node.js file or directory path |
-| `files` | — | `Record<string, string> \| Array<{ path?: string; content: string }>` (diskless/Edge) |
-| `content` | — | Raw single-document string (diskless/Edge) |
-| `prompt` | — | Base persona/system instruction prepended to knowledge |
-| `mode` | `"rag"` | `"rag" \| "skeleton" \| "full"` |
-| `maxKnowledgeTokens` | `undefined` | Optional hard token cap |
-| `searchLimit` | `15` | Max RAG chunks injected |
-| `extensions` | `['.md', '.markdown', '.txt', '.ts', '.js', '.json', '.yaml', '.yml']` | Scanned extensions |
-| `ignore` | `['node_modules', '.git', 'dist', '.env']` | Ignored patterns |
-| `forceReindex` | `false` | Bypass `mtime` / `size` incremental cache |
-| `watch` / `watchDebounceMs` | `false` / `300` | Live file watcher (call `session.close()` to stop) |
-| `fallbackOnNoMatch` | `false` | Avoids injecting irrelevant chunks on casual turns |
-| `maxSectionTokens` / overlap | `800` / `60` | Chunk splitting parameters |
-| `vectorSearch` / `embedder` | — | Optional hybrid RRF semantic retrieval hooks |
+Physically isolated dual pools under one API:
+- **`knowledge.kb` (Application Pool, `ai_kb_*`)**: named KBs (`kbId`, must not contain `:`). Methods: `register(input)`, `upsert(input)`, `sync(kbId)`, `deleteDoc(kbId, docId)`, `delete(kbId)`, `getSource(kbId)`, `listSources(kbIds?)`, `listDocs(kbId)`, `search(options)`, `buildContext(options)`.
+- **`knowledge.tag` (Multi-Tenant Scoped Tag Pool, `ai_tag_kb_*`)**: reuses `parseScopedTag()` (`user:<id>:<tag>`, `shared:<tag>`, `org:<id>:<tag>`, `project:<id>:<tag>`, `team:<id>:<tag>`). Default `allowSharedWrite: false`. Methods: `upsert(input)`, `syncDirectory(input)`, `deleteDoc(input)`, `deleteTag(input)`, `listSources(input)`, `listDocs(input)`, `search(options)`, `buildContext(options)`.
+- **Unified helpers**: `search(options)`, `buildContext(options)`, `listAvailableSources(options)`, `createTool(options)` (generic `ToolSpec` with server-verified source whitelist intersection; never trusts caller-supplied `userId` or unauthorized sources), `getStats()`, `closeWatchers()`, `close()`.
 
-Pure parsers in `ai-session/core`: `chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`.
+Defaults (`DEFAULT_KNOWLEDGE_DEFAULTS`): `mode: "rag"`, `limit: 15`, `maxSectionTokens: 800`, `overlapTokens: 60`, `fallbackOnNoMatch: false`, `includeTOC: true`, `allowSharedWrite: false`, `maxTagsPerSession: 20`, `watchDebounceMs: 300`.
+
+Note: `Session` turns using `knowledge.readTags` automatically set `noCache: true` to prevent cross-tenant `ResponseCache` collisions.
+
+Pure core exports in `ai-session/core`: `KnowledgeService`, `InMemoryKnowledgeStore`, `IKnowledgeStore`, `query-utils`, `chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`.
 
 ---
 
@@ -289,9 +287,11 @@ Custom persistence: implement `IMemoryStorage` (`src/storage/memory-storage-inte
 
 | Class | Constructor Options | Notes |
 | --- | --- | --- |
-| `SQLiteStorage` | `{ dbPath?: string }` (default `"./data/ai-session.db"`, or `":memory:"`) | Node >= 22.5, WAL, FTS5; tables: `ai_sessions`, `ai_knowledge_files`, `ai_knowledge_chunks`, `ai_knowledge_fts`, `ai_schema_migrations` |
+| `SQLiteStorage` | `{ dbPath?: string }` (default `"./data/ai-session.db"`, or `":memory:"`) | Node >= 22.5, WAL; tables: `ai_sessions`, `ai_session_messages`, `ai_schema_migrations` |
+| `SQLiteKnowledgeStore` | `{ db?, dbPath?, ownsConnection? }` | Dual-pool isolated tables: `ai_kb_*` (+ `ai_kb_fts`) and `ai_tag_kb_*` (+ `ai_tag_kb_fts`), `ai_schema_migrations` (`knowledge_storage` v1) |
+| `InMemoryKnowledgeStore` | none | Runtime-agnostic dual-pool in-memory store (`ai-session/core`) |
 | `MemoryStorage` | none | In-memory Map |
-| `CachedStorage` | `(underlying: IStorage, { ttlMs?: 600000, maxSessions?: 500 })` | L1 LRU with write-through ordering; proxies extra methods (e.g. knowledge methods) |
+| `CachedStorage` | `(underlying: IStorage, { ttlMs?: 600000, maxSessions?: 500 })` | L1 LRU with write-through ordering; `AIClient` unwraps it automatically for SQLite companion stores |
 | `RedisStorage` | `(client: RedisLikeClient, { prefix?: "ai-session", ttlSeconds?: 0, flavor?: "auto" \| "ioredis" \| "node-redis" })` | Uses per-user Set index (no `KEYS` scan), batched `MGET` (500/batch), and optional Lua `EVAL` atomic CAS |
 | `D1Storage` | `(db: D1LikeDatabase, { tableName?: "ai_sessions" })` | Call `await d1Storage.init()` before use |
 | `PostgresStorage` | `(pool: PgLikePool, { tableName?: "ai_sessions" })` | `JSONB` + parameterized queries; call `await pgStorage.init()` before use |
@@ -318,11 +318,11 @@ Custom persistence: implement `IMemoryStorage` (`src/storage/memory-storage-inte
 - Entrypoints: `ai-session` and `ai-session/core` both export `createOTelHooks` + duck-typed `OTelTracerLike`, `OTelSpanLike`, `OTelMeterLike`, `OTelCounterLike`, `OTelHistogramLike`, `CreateOTelHooksOptions` (zero runtime dependency on `@opentelemetry/api`).
 
 `AIClientHooks` (All fail-open):
-`onRequestStart`, `onRequestEnd`, `onRequestError`, `onRetry`, `onFailover`, `onCacheHit`, `onCompact`, `onToolCall`.
+`onRequestStart`, `onRequestEnd`, `onRequestError`, `onRetry`, `onFailover`, `onCacheHit`, `onCompact`, `onToolCall`, `onKnowledgeSearch`.
 
 `Logger`: `{ debug?, info?, warn?, error? }` (compatible with `console`, `pino`, `winston`).
 
-`AIClientHealth`: `{ ok, provider: { protocol, loadBalancer? }, cache?, storage: { type, cachedSessions?, hasFTS5?, schemaVersion?, indexedFiles?, chunks? }, memory?: { enabled, totalMemories?, activeMemories?, tagCount? }, timestamp }`.
+`AIClientHealth`: `{ ok, provider: { protocol, loadBalancer? }, cache?, storage: { type, cachedSessions?, schemaVersion? }, knowledge?: { enabled, kb?, tag? }, memory?: { enabled, totalMemories?, activeMemories?, tagCount? }, timestamp }`.
 
 ### 8.2 Error Hierarchy (`src/types/errors.ts`)
 ```text
@@ -342,9 +342,12 @@ Error
 
 ## 9. SQLite Tables Reference
 
-- Session & knowledge (`SQLiteStorage`, schema v2): `ai_sessions` (lightweight envelope), `ai_session_messages` (append-only normalized message rows; legacy pre-v2 embedded JSON transparently migrated on save), `ai_knowledge_files`, `ai_knowledge_chunks`, `ai_knowledge_fts` (FTS5), `ai_schema_migrations`.
+- Session (`SQLiteStorage`, `session_storage` v2): `ai_sessions` (lightweight envelope), `ai_session_messages` (append-only normalized message rows; legacy pre-v2 embedded JSON transparently migrated on save), `ai_schema_migrations`.
   - Extra `SQLiteStorage` helpers: `appendMessages(userId, sessionId, messages)`, `getMessageRowCount(userId, sessionId)`.
-- Persistent memory (`SQLiteMemoryStorage`): `ai_memories`, `ai_memory_tags`, `ai_memory_keywords`, `ai_memory_events`, `ai_memories_fts` (FTS5), `ai_schema_migrations`.
+- Dual-pool knowledge (`SQLiteKnowledgeStore`, `knowledge_storage` v1):
+  - App KB pool: `ai_kb_sources`, `ai_kb_docs`, `ai_kb_chunks`, `ai_kb_fts` (FTS5 with `kb_id UNINDEXED`, `doc_id UNINDEXED`).
+  - Scoped Tag KB pool: `ai_tag_kb_sources`, `ai_tag_kb_docs`, `ai_tag_kb_doc_tags`, `ai_tag_kb_chunks`, `ai_tag_kb_chunk_tags`, `ai_tag_kb_fts` (FTS5 with `scope UNINDEXED`, `doc_id UNINDEXED`).
+- Persistent memory (`SQLiteMemoryStorage`, `persistent_memory` v2): `ai_memories`, `ai_memory_tags`, `ai_memory_keywords`, `ai_memory_events`, `ai_memories_fts` (FTS5), `ai_schema_migrations`.
 
 ---
 

@@ -94,6 +94,17 @@ export interface ToolCallEvent {
   error?: unknown;
 }
 
+export interface KnowledgeSearchEvent {
+  userId?: string;
+  query: string;
+  kbs: string[];
+  readTags: string[];
+  matchedKbs: string[];
+  matchedTags: string[];
+  chunkCount: number;
+  durationMs: number;
+}
+
 /**
  * Fail-open lifecycle hooks for observability, billing metrics, tracing, and alerting.
  */
@@ -106,6 +117,7 @@ export interface AIClientHooks {
   onCacheHit?: (event: CacheHitEvent) => void;
   onCompact?: (event: CompactEvent) => void;
   onToolCall?: (event: ToolCallEvent) => void;
+  onKnowledgeSearch?: (event: KnowledgeSearchEvent) => void;
 }
 
 /**
@@ -164,10 +176,23 @@ export interface AIClientHealth {
   storage: {
     type: string;
     cachedSessions?: number;
-    hasFTS5?: boolean;
     schemaVersion?: number;
-    indexedFiles?: number;
-    chunks?: number;
+  };
+  knowledge?: {
+    enabled: boolean;
+    kb?: {
+      sources: number;
+      docs: number;
+      chunks: number;
+      hasFTS5: boolean;
+    };
+    tag?: {
+      sources: number;
+      docs: number;
+      chunks: number;
+      tags: number;
+      hasFTS5: boolean;
+    };
   };
   memory?: {
     enabled: boolean;

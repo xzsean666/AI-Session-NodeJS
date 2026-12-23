@@ -185,17 +185,22 @@ describe.skipIf(!RUN_LIVE || !apiKey)("Live NVIDIA NIM E2E Suite (reasoning: fal
   it("5. Knowledge Base RAG (examples/docs-sample + FTS5 BM25)", async () => {
     const docsPath = path.resolve(process.cwd(), "examples/docs-sample");
     const ai = new AIClient({ provider: providerConfig, dbPath: ":memory:", reasoning: false });
+    await ai.knowledge.kb.register({
+      id: "docs-sample",
+      description: "Sample architecture documentation",
+      path: docsPath,
+      mode: "rag",
+    });
     const s = ai.session({
       userId: "u_rag",
       sessionId: "s_rag",
-      system: {
-        prompt: "You are a concise architect. Answer strictly based on the provided docs.",
-        path: docsPath,
-        mode: "rag",
-        maxKnowledgeTokens: 1500,
+      system: "You are a concise architect. Answer strictly based on the provided docs.",
+      knowledge: {
+        kbs: ["docs-sample"],
+        maxTokens: 1500,
       },
     });
-    expect(s.getKnowledgeManager()).toBeDefined();
+    expect(s.getKnowledgeService()).toBe(ai.knowledge);
     const r = await s.chat("Summarize one key architecture rule from the docs in one short sentence.", {
       maxTokens: 192,
       temperature: 0,

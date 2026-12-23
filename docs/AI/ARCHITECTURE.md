@@ -12,12 +12,15 @@ AIClient (支持 options.cache 响应缓存 / options.storageCache 内存缓存)
     │
     ├── Session ─────────────── Storage (CachedStorage L1 内存 LRU ── SQLiteStorage / MemoryStorage)
     │     │
-    │     ├── KnowledgeManager ── [MarkdownChunker / CodeSkeleton] ── [SQLite FTS5 全文索引 (0ms mtime cache)]
-    │     │
     │     └── ContextManager ──── CompactStrategy (Token 预算与长会话摘要压缩)
-    │                                  │
-    │                                  ▼
-    └────────────────────────── Provider 层 (CachedProvider 响应缓存)
+    │
+    ├── knowledge (KnowledgeService) ── 双池物理隔离（SQLiteKnowledgeStore / InMemoryKnowledgeStore）
+    │     ├── .kb  应用级命名池 (ai_kb_* + ai_kb_fts)
+    │     └── .tag 多租户 Scoped Tag 池 (ai_tag_kb_* + ai_tag_kb_fts)
+    │
+    ├── memory (MemoryManager) ─────── 持久记忆池 (ai_memories_* + ai_memories_fts)
+    │
+    └── Provider 层 (CachedProvider 响应缓存)
                                        │
                                        ▼
                               LoadBalancedProvider (多 Key / 多 URL 负载均衡 + 429 冷却 + 故障重试)
@@ -28,7 +31,7 @@ AIClient (支持 options.cache 响应缓存 / options.storageCache 内存缓存)
                   (兼容 NIM/OpenRouter/DeepSeek/vLLM)
 ```
 
-`AIClient` 是应用入口；Session 负责对话生命周期；KnowledgeManager 负责本地知识库索引与动态 RAG 检索；ContextManager 负责当前请求的上下文投影与自动压缩；LoadBalancedProvider 负责多节点与多密钥分流与容灾；CachedProvider 与 CachedStorage 负责响应与存储两级缓存加速；Storage 负责持久化与全文索引。
+`AIClient` 是应用入口；`Session` 负责对话生命周期；`KnowledgeService`（`client.knowledge`）统一管理物理隔离的应用知识库池（`.kb`）与多租户 Scoped Tag 知识库池（`.tag`）；`MemoryManager`（`client.memory`）负责跨会话长期记忆；`ContextManager` 负责当前请求的上下文投影与自动压缩；`LoadBalancedProvider` 负责多节点与多密钥分流与容灾；`CachedProvider` 与 `CachedStorage` 负责响应与存储两级缓存加速。
 
 ## 2. 核心数据模型
 
@@ -58,17 +61,13 @@ createdAt       创建时间戳
 updatedAt       更新时间戳
 ```
 
-### KnowledgeConfig
+### KnowledgeService（双池隔离）
 
 ```text
-path                Markdown 文档、代码文件或目录路径
-prompt              前置系统人设提示词
-mode                'rag' (默认, FTS5检索) | 'skeleton' (代码签名) | 'full' (全量)
-maxKnowledgeTokens  可选注入上限（默认不设限，注入全部命中细节）
-searchLimit         RAG 检索最大小节数（默认 15）
-extensions          支持的文件后缀（.md, .ts, .js, .json, .txt 等）
-ignore              忽略规则（node_modules, .git, dist, .env 等）
-forceReindex        是否强制全量重建索引（默认 false，走增量检测）
+client.knowledge.kb   (ai_kb_*)     应用级命名知识库，按 kbId 隔离，支持目录增量同步/虚拟文件/文档 CRUD
+client.knowledge.tag  (ai_tag_kb_*) 多租户 Tag 知识库，复用 Scoped Tag（user/shared/org/project/team），默认 allowSharedWrite=false
+client.knowledge.createTool(...)    生成通用 ToolSpec（服务端白名单强校验交集）
+client.buildExternalContext(...)    通用外部上下文拼装（知识库 + 长期记忆）
 ```
 
 ## 3. Session 请求流程（含 RAG 与两级缓存）
@@ -80,9 +79,10 @@ session.chat(input)
     │       ├── L1 内存缓存命中: 0ms 立即返回
     │       └── L1 未命中: 从 SQLite 读取并回填 L1 缓存
     ├── 2. append user message to complete History
-    ├── 3. 若配置了 KnowledgeManager:
-    │       ├── 检查目录文件 mtime 增量更新 SQLite 索引 (0ms cache hit)
-    │       └── 基于当前提问从 SQLite FTS5 检索相关小节并生成 Dynamic System Prompt
+    ├── 3. 若配置了 SessionOptions.knowledge:
+    │       ├── 按 kbs / readTags 白名单分别检索物理隔离的 ai_kb_* / ai_tag_kb_* 池
+    │       ├── 含 readTags 时强制标记 noCache: true 防止跨租户响应缓存污染
+    │       └── 组装 TOC 与相关分片生成 Dynamic System Prompt
     ├── 4. ContextManager 组装 system + summary + recent messages
     ├── 5. 检查 Context Token 预算:
     │       ├── 低于阈值: 直接继续
@@ -138,7 +138,7 @@ session.chat(input)
 
 - **Markdown 智能切片（Heading-Level Chunking）**：按 Markdown `# H1`、`## H2`、`### H3` 标题做语义切片，保留面包屑层级（如 `[01-order.md > 状态流转 > 规则2]`），并自动剥离 HTML 注释与图片链接噪音。
 - **代码骨架化（Code Skeleton Extraction）**：自动提取 TypeScript/JavaScript 的 `interface`、`type` 与导出函数/类签名，移除函数体实现，降低 80% Token 占用。
-- **SQLite 原生 FTS5 全文索引**：利用 SQLite 内置的 `ai_knowledge_fts` 虚拟表进行关键词与语义相关度检索，毫秒级响应。
+- **SQLite 原生 FTS5 双池全文索引**：`ai_kb_fts`（含 `kb_id UNINDEXED`）与 `ai_tag_kb_fts`（含 `scope UNINDEXED`）物理隔离，默认 `bm25()` 排序，不可用时自动降级到参数化关键词/CJK n-gram 打分。
 - **毫秒级增量同步**：比对文件 `mtime` 和 `size`，未变动文件 0ms 启动，变更文件增量更新。
 
 ## 7. Storage 架构与 SQLite 本地持久化
@@ -147,7 +147,8 @@ session.chat(input)
   - 基于 Node.js 原生 `node:sqlite`（`DatabaseSync`），零外部依赖。
   - 默认存储于 `./data/ai-session.db`。
   - 开启 WAL 并发模式与忙超时（`PRAGMA busy_timeout = 5000`）。
-  - 管理 `ai_sessions`（轻量会话信封）、`ai_session_messages`（追加式行级消息表，支持 O(delta) 增量追加与旧 JSON 透明迁移）、`ai_knowledge_files`、`ai_knowledge_chunks`、`ai_knowledge_fts` 与 `ai_schema_migrations` 六张表（以 `ai_schema_migrations` 作为 schema 版本唯一事实来源，当前 `session_storage` v2）。
+  - `SQLiteStorage` 仅管理 `ai_sessions`（轻量会话信封）、`ai_session_messages`（追加式行级消息表）与 `ai_schema_migrations`（`session_storage` v2）。
+  - `SQLiteKnowledgeStore` 独立管理双池表：`ai_kb_sources`/`ai_kb_docs`/`ai_kb_chunks`/`ai_kb_fts` 与 `ai_tag_kb_sources`/`ai_tag_kb_docs`/`ai_tag_kb_doc_tags`/`ai_tag_kb_chunks`/`ai_tag_kb_chunk_tags`/`ai_tag_kb_fts`（`knowledge_storage` v1）。
 - **可替换性**：保留 `MemoryStorage` 用于纯内存单元测试，亦支持用户通过 `IStorage` 接口接入 Redis、PostgreSQL 等外部数据库。
 
 ## 8. Provider 架构与弹性重试
@@ -168,7 +169,7 @@ History 记录完整事实，Context 是发给模型的临时视图。在多轮�
 - 存储与缓存：`SQLiteStorage` (默认), `MemoryStorage`, `CachedStorage`, `RedisStorage`, `D1Storage`, `PostgresStorage`, `SQLiteMemoryStorage`, `InMemoryMemoryStorage`, `IStorage`, `IMemoryStorage`
 - 持久记忆：`MemoryManager`, `MemoryRetriever`, `MemoryStreamFilter`, `InlineMemoryExtractor`, `AsyncMemoryExtractor`, `tag-utils`
 - 响应缓存：`ResponseCache`, `CachedProvider`
-- 知识库：`KnowledgeManager`, `chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`
+- 知识库：`KnowledgeService`, `InMemoryKnowledgeStore`, `SQLiteKnowledgeStore`, `IKnowledgeStore`, `nodeKnowledgeFsAdapter`, `query-utils`, `chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`
 - 提供商与负载均衡：`OpenAICompatibleProvider`, `AnthropicProvider`, `GeminiProvider`, `LoadBalancedProvider`, `normalizeEndpointTargets`
 - 错误类型：`AISessionError`, `StorageError`, `ConflictError`, `SessionNotFoundError`, `ProviderError`, `RateLimitError`, `AuthenticationError`, `InvalidRequestError`, `CompactError`
 
@@ -187,7 +188,7 @@ History 记录完整事实，Context 是发给模型的临时视图。在多轮�
    - 将子 Provider 重试与 `LoadBalancedProvider` 多节点调度解耦。集群模式下子 Provider 禁用长延迟 sleep，429/5xx 触发后毫秒级直切备用镜像或 Relay，保障低 P99 尾部延迟。
 4. **会话与缓存层 (Session & Context Layer - Immutable Caching)**：
    - `ContextManager` 使用 `WeakMap` 缓存不可变历史消息的 Token 数量，避免多轮对话 $O(N^2)$ 计算退化。
-   - `KnowledgeManager` 智能记忆 TOC 纲要，未改动知识库在多轮对话中免除重复读取 Chunk 实体。
+   - `KnowledgeService` 将目录同步、检索与 `createTool()` 统一收口，按 `kbId` / `(scope, tag)` 严格白名单查询，无全表扫描。
    - `CachedProvider` 在请求前后复用生成的哈希 Key，消除二次 SHA-256 签名开销。
    - `iterateSSEEvents` 采用基于 `indexOf('\n')` 的行游标切分，降低高频流式包的正则拆分开销。
 
@@ -225,7 +226,7 @@ Session (memory flag: true | string[] | SessionMemoryOptions)
             └── IMemoryStorage (SQLiteMemoryStorage 共享 node:sqlite / InMemory / 未来 D1)
 ```
 
-### 12.2 计划新增 SQLite 表族（与现有 `ai_knowledge_*` 物理隔离）
+### 12.2 SQLite 表族（与 `ai_kb_*` / `ai_tag_kb_*` 物理隔离）
 - `ai_memories`：主记录（`scope`、`summary`、`kind`、`importance`、`pinned`、`status`、`supersedes_id`、`content_hash`、`source_msg_id`、`hit_count`、`last_accessed_at`）
 - `ai_memory_tags`：多 Tag 多对多关联表（按 `(memory_id, scope, tag)` 主键）
 - `ai_memory_keywords`：归一化关键词倒排索引表（解决中文 2 字词与 ID/错误码盲区）

@@ -366,14 +366,19 @@ export default {
       storage: new D1SessionStorage(env.DB),
     });
 
+    await ai.knowledge.kb.register({
+      id: "support",
+      files: myDocs,      // 👈 Worker 侧直接把文件包注册进应用池
+      mode: "rag",
+    });
+
     const session = ai.session({
       userId: "u1001",
       sessionId: "s_chat",
-      system: {
-        prompt: "你是一名官方客服助理。",
-        files: myDocs,      // 👈 Worker 侧直接把文件包传给 SDK
-        mode: "rag",         // 👈 享用 SDK 自动切块与关键词 RAG 检索
-        maxKnowledgeTokens: 2000,
+      system: "你是一名官方客服助理。",
+      knowledge: {
+        kbs: ["support"],
+        maxTokens: 2000,
       },
     });
 
@@ -388,14 +393,19 @@ export default {
 如果只有一个从 Cloudflare R2、KV 或接口拉取的大 Markdown 文档：
 
 ```ts
+await ai.knowledge.kb.register({
+  id: "manual",
+  content: markdownString, // 👈 直接注册单篇 Markdown 文本
+  mode: "rag",
+});
+
 const session = ai.session({
   userId: "u1001",
   sessionId: "s_manual",
-  system: {
-    prompt: "你是一名技术顾问。",
-    content: markdownString, // 👈 直接传单篇 Markdown 文本
-    mode: "rag",
-    maxKnowledgeTokens: 1500,
+  system: "你是一名技术顾问。",
+  knowledge: {
+    kbs: ["manual"],
+    maxTokens: 1500,
   },
 });
 ```

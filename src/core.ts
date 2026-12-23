@@ -12,6 +12,7 @@ export * from "./types/session.js";
 export * from "./types/provider.js";
 export * from "./types/errors.js";
 export * from "./types/memory.js";
+export * from "./types/knowledge.js";
 export * from "./types/telemetry.js";
 export * from "./telemetry/otel.js";
 
@@ -24,6 +25,8 @@ export * from "./storage/d1-storage.js";
 export * from "./storage/postgres-storage.js";
 export * from "./storage/memory-storage-interface.js";
 export * from "./storage/memory-store-inmemory.js";
+export * from "./storage/knowledge-store-interface.js";
+export * from "./storage/knowledge-store-inmemory.js";
 
 // Persistent Memory (pure modules)
 export * from "./memory/tag-utils.js";
@@ -31,9 +34,11 @@ export * from "./memory/memory-stream-filter.js";
 export * from "./memory/memory-extractor.js";
 export * from "./memory/memory-retriever.js";
 
-// Knowledge Parsers (pure string processing)
+// Knowledge Base (pure runtime-agnostic service & parsers)
 export * from "./knowledge/markdown-chunker.js";
 export * from "./knowledge/code-skeleton.js";
+export * from "./knowledge/query-utils.js";
+export * from "./knowledge/knowledge-service.js";
 
 // Providers & Load Balancing
 export * from "./provider/provider.js";
@@ -50,7 +55,7 @@ export * from "./context/token-estimator.js";
 export * from "./context/context-manager.js";
 export * from "./compact/compact-strategy.js";
 
-// Session & Streaming DX (pure runtime-agnostic; register a KnowledgeFactory only if using KnowledgeConfig)
+// Session & Streaming DX (pure runtime-agnostic)
 export * from "./session/session.js";
 export * from "./session/session-helpers.js";
 export * from "./session/session-stream.js";

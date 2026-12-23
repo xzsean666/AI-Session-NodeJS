@@ -40,17 +40,14 @@ describe("SQLiteStorage", () => {
       updatedAt: 1000,
     };
 
-    // Save
     await storage.saveSession(session);
 
-    // Load
     const loaded = await storage.loadSession("user_sqlite_1", "session_001");
     expect(loaded).not.toBeNull();
     expect(loaded?.userId).toBe("user_sqlite_1");
     expect(loaded?.systemContext).toBe("You are a database assistant");
     expect(loaded?.messages).toHaveLength(1);
 
-    // Update
     session.messages.push({
       id: "m2",
       role: "assistant",
@@ -64,11 +61,9 @@ describe("SQLiteStorage", () => {
     expect(reloaded?.messages).toHaveLength(2);
     expect(reloaded?.updatedAt).toBe(2000);
 
-    // List
     const list = await storage.listSessions("user_sqlite_1");
     expect(list).toHaveLength(1);
 
-    // Delete
     const deleted = await storage.deleteSession("user_sqlite_1", "session_001");
     expect(deleted).toBe(true);
     expect(await storage.loadSession("user_sqlite_1", "session_001")).toBeNull();
@@ -117,95 +112,10 @@ describe("SQLiteStorage", () => {
     storage.close();
   });
 
-  it("manages knowledge file metadata and FTS5 search", () => {
-    const storage = new SQLiteStorage({ dbPath: ":memory:" });
-
-    storage.saveFileMeta({
-      filePath: "docs/order.md",
-      mtime: 5000,
-      size: 1024,
-      hash: "abc12345",
-      indexedAt: 6000,
-    });
-
-    const meta = storage.getFileMeta("docs/order.md");
-    expect(meta).not.toBeNull();
-    expect(meta?.hash).toBe("abc12345");
-
-    const allMetas = storage.getAllFileMetas();
-    expect(allMetas.size).toBe(1);
-    expect(allMetas.get("docs/order.md")?.size).toBe(1024);
-
-    // Save chunks
-    storage.saveChunks("docs/order.md", [
-      {
-        heading: "docs/order.md > Order Cancellation",
-        content: "Only orders in PENDING status can be cancelled.",
-        tokens: 20,
-      },
-      {
-        heading: "docs/order.md > Stock Lock",
-        content: "Redis distributed lock is held for 15 minutes.",
-        tokens: 25,
-      },
-    ]);
-
-    expect(storage.chunkCount).toBe(2);
-
-    // FTS5 Search
-    const searchResults = storage.searchChunks("cancellation");
-    expect(searchResults.length).toBeGreaterThanOrEqual(1);
-    expect(searchResults[0].content).toContain("PENDING status");
-
-    const searchLock = storage.searchChunks("Redis lock");
-    expect(searchLock.length).toBeGreaterThanOrEqual(1);
-    expect(searchLock[0].content).toContain("15 minutes");
-
-    // Fast outline retrieval without content
-    storage.saveChunks("docs/order.md", [
-      { heading: "docs/order.md > H1", content: "Content 1", tokens: 5 },
-      { heading: "docs/order.md > H2", content: "Content 2", tokens: 5 },
-    ]);
-    const outline = storage.getKnowledgeOutline();
-    expect(outline).toHaveLength(2);
-    expect(outline[0].heading).toBe("docs/order.md > H1");
-
-    // Delete file & chunks
-    storage.deleteFile("docs/order.md");
-    expect(storage.getFileMeta("docs/order.md")).toBeNull();
-    expect(storage.chunkCount).toBe(0);
-
-    storage.close();
-  });
-
-  it("exposes raw database, tracks schema version, enables FTS5 bm25 ordering, and sanitizes operators", () => {
+  it("exposes raw database handle and tracks session_storage schema version", () => {
     const storage = new SQLiteStorage({ dbPath: ":memory:" });
     expect(storage.getRawDatabase()).toBeTruthy();
-    expect(storage.getSchemaVersion()).toBeGreaterThanOrEqual(1);
-    expect(storage.supportsFTS5()).toBe(true);
-    expect(storage.getKnowledgeStats()).toEqual({
-      indexedFiles: 0,
-      chunks: 0,
-      hasFTS5: true,
-    });
-
-    storage.saveChunks("docs/ranking.md", [
-      {
-        heading: "docs/ranking.md > General Overview",
-        content: "This section mentions refund once in passing.",
-        tokens: 10,
-      },
-      {
-        heading: "docs/ranking.md > Refund Policy",
-        content: "Refund refund refund rules: full refund within 7 days.",
-        tokens: 15,
-      },
-    ]);
-
-    const ranked = storage.searchChunks("refund OR NOT \"bad*\"", 5);
-    expect(ranked.length).toBeGreaterThanOrEqual(1);
-    expect(ranked[0].heading).toContain("Refund Policy");
-
+    expect(storage.getSchemaVersion("session_storage")).toBeGreaterThanOrEqual(2);
     storage.close();
   });
 });

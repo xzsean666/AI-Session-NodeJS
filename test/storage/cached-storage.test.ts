@@ -72,7 +72,7 @@ describe("CachedStorage", () => {
     expect(await cachedStorage.loadSession("user-2", "session-2")).toBeNull();
 
     // Verify proxy method works (e.g. SQLite specific methods)
-    expect(typeof (cachedStorage as any).getAllFileMetas).toBe("function");
+    expect(typeof (cachedStorage as any).getRawDatabase).toBe("function");
   });
 
   it("AIClient supports storageCache option seamlessly", async () => {

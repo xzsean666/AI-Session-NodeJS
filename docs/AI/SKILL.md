@@ -39,7 +39,7 @@ AIClient（配置 Provider、存储、缓存、全局记忆、hooks）
 
 | 运行环境 | 导入入口 | 特点 |
 | --- | --- | --- |
-| Node.js 后端（推荐） | `import { ... } from "ai-session"` | 含 `AIClient`、`SQLiteStorage`、`SQLiteMemoryStorage`、`KnowledgeManager`（磁盘扫描 + 监听） |
+| Node.js 后端（推荐） | `import { ... } from "ai-session"` | 含 `AIClient`、`SQLiteStorage`、`SQLiteKnowledgeStore`、`SQLiteMemoryStorage`、`nodeKnowledgeFsAdapter`、`MemoryManager` |
 | Cloudflare Workers / Deno / Edge / 纯自定义存储 | `import { ... } from "ai-session/core"` | **零 Node 内置依赖**（无 `node:fs` / `node:sqlite` / `node:crypto`），直接导出 `Session`、`MemoryStorage`、`D1Storage`、`RedisStorage`、`PostgresStorage`、`LoadBalancedProvider` 等 |
 
 ### 安装与环境要求
@@ -90,7 +90,7 @@ pnpm add git+https://github.com/xzsean666/AI-Session-NodeJS.git
 6. **共享记忆默认禁止写入**：`shared:*` / `org:*` / `project:*` / `team:*` 标签默认可按需读，但 `allowSharedWrite` 默认 `false`。需要写入共享记忆时必须显式设置 `allowSharedWrite: true`。
 7. **`inline` 记忆模式下不要依赖响应缓存**：SDK 会在 `inline` 记忆请求上自动强制 `noCache: true` 以避免缓存旧的隐藏提取块。
 8. **`chatJson()` 不要把 Schema 拼接到 user 消息文本里**：把 Schema 传给 `options.schema`，SDK 会将其作为临时指令注入并在失败时自动回滚，保证持久化历史干净。
-9. **在 `ai-session/core` 中使用 `KnowledgeConfig`**：`core` 不自动注册 `KnowledgeManager`（因为其依赖 `node:fs`）；如需在 `core` 使用知识库请调用 `Session.registerKnowledgeFactory(...)` 或传 `knowledgeFactory`，否则直接把检索结果拼成 `system` 字符串。
+9. **在 `ai-session/core` 中使用知识库**：`core` 已直接导出 `KnowledgeService`、`InMemoryKnowledgeStore`、`IKnowledgeStore`（纯内存/无 `node:fs`）；如需本地目录扫描请在 Node 入口 `"ai-session"` 使用或显式注入 `fsAdapter`。
 10. **排查 `reasoning` 内容**：`OpenAICompatibleProvider.chat()` 不会在 `content` 为空时把 `reasoning_content` 拷贝进 `content`；请单独读取 `result.reasoning`。
 11. **多实例并发写冲突**：同进程多个 `Session` 实例共享同一 `storage` 时会自动通过 WeakMap 键控锁串行化并按版本刷新；跨进程/多副本并发修改同一会话时，内置存储适配器通过 `compareAndSwapSession` 抛出 `ConflictError`（并自动丢弃本地过期缓存，下次调用重新加载最新状态）。
 12. **长会话注意调大 `maxContextTokens`**：默认 `4096` 偏小，使用 128k–200k 上下文模型时建议在 `contextOptions.maxContextTokens` 中显式调大。
@@ -212,25 +212,56 @@ for await (const chunk of stream) {
 // await stream.pipeToResponse(res, { format: "sse" });
 ```
 
-### 4.5 知识库 RAG（本地目录 & 无盘虚拟文档）
+### 4.5 双池知识库 RAG（应用知识库 `.kb` + 租户 Tag 知识库 `.tag`）
 
 ```ts
-// Node.js 本地目录 / 文件（增量 mtime 检测 + SQLite FTS5）
+// 1. 注册应用级公共知识库（ai_kb_*，物理隔离）
+await ai.knowledge.kb.register({
+  id: "product",
+  description: "产品功能与 FAQ 文档",
+  path: "./docs",
+  mode: "rag", // "rag" (默认) | "skeleton" (代码签名) | "full"
+});
+
+// 2. 写入用户私有 / 组织共享 Tag 知识库（ai_tag_kb_*，物理隔离）
+ai.knowledge.tag.upsert({
+  userId: "dev_1",
+  tags: ["notes"], // 自动解析为 user:dev_1:notes；共享域需 allowSharedWrite: true
+  docId: "runbook",
+  description: "个人开发备忘",
+  content: "# 备忘\n生产发布前执行全量测试。",
+});
+
+// 3. 在 Session 内使用（system 保持纯 string）
 const ragSession = ai.session({
   userId: "dev_1",
   sessionId: "docs_qa",
-  system: {
-    prompt: "你是本项目的架构专家，请严格依据知识库回答。",
-    path: "./docs",
-    mode: "rag", // "rag" (默认) | "skeleton" (代码签名) | "full"
-    maxKnowledgeTokens: 2000,
-    searchLimit: 15,
+  system: "你是本项目的架构专家，请严格依据知识库回答。",
+  knowledge: {
+    kbs: ["product"],
+    readTags: ["notes"],
+    maxTokens: 2000,
+    limit: 15,
   },
 });
 
 const ans = await ragSession.chat("VIP 订单的退款规则是什么？");
 console.log(ans.content);
-// 退出时如有开启 watch: true，记得 ragSession.close()
+
+// 4. 脱离 Session 独立调用（适合任意外部模型 / 实时会话 / 第三方 Agent）
+const ext = await ai.buildExternalContext({
+  userId: "dev_1",
+  query: "发布前注意什么？",
+  knowledge: { kbs: ["product"], readTags: ["notes"], maxTokens: 1500 },
+  memory: { readTags: ["default"], maxTokens: 500 },
+});
+const kbTool = ai.knowledge.createTool({
+  name: "query_knowledge",
+  kbs: ["product"],
+  userId: "dev_1",
+  readTags: ["notes"],
+});
+// 退出时如有开启 watch: true，记得 ai.close() / await ai.closeAsync()
 ```
 
 无盘环境（Worker / R2 / KV / 内存）：把 `path: "./docs"` 替换为 `files: { "faq.md": "# FAQ\n..." }` 或 `content: "# 手册\n..."`。

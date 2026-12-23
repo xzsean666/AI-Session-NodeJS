@@ -26,5 +26,10 @@
 | [TASK-019](tasks/TASK-019.md) | 集成 `Session` / `AIClient`（Flag 启动、KV Cache 友好注入、串行队列与零泄露持久化） | TASK-018, TASK-021 | DONE |
 | [TASK-020](tasks/TASK-020.md) | 安全加固（OWASP ASI06）、1000+ Fuzz 测试、LOCOMO 风格回放与千级记忆性能基准验证 | TASK-019 | DONE |
 | [TASK-022](tasks/TASK-022.md) | 完成公共导出、示例、README、`ARCHITECTURE.md`、ADR-013/014 与 Phase 3 扩展指南 | TASK-020 | DONE |
+| [TASK-023](tasks/TASK-023.md) | 定义统一知识库领域类型、`IKnowledgeStore` 双池接口与 `InMemoryKnowledgeStore` | 无 | DONE |
+| [TASK-024](tasks/TASK-024.md) | 实现 `SQLiteKnowledgeStore` 双池持久化并清理旧 `ai_knowledge_*` 遗留 | TASK-023 | DONE |
+| [TASK-025](tasks/TASK-025.md) | 实现统一 `KnowledgeService`（`.kb` + `.tag` + `createTool`）并移除旧 `KnowledgeManager` | TASK-023, TASK-024 | DONE |
+| [TASK-026](tasks/TASK-026.md) | 集成 `AIClient`、`Session`、观测钩子与公共导出 | TASK-025 | DONE |
+| [TASK-027](tasks/TASK-027.md) | 更新测试、示例与全量 AI 文档并完成验证 | TASK-026 | DONE |
 
-TASK-001 ~ TASK-022 已全部完成并通过测试验证；完整设计基线见 [PERSISTENT_MEMORY_PLAN.md](PERSISTENT_MEMORY_PLAN.md)。
+TASK-001 ~ TASK-027 已全部完成并通过测试验证；第四阶段（统一双池知识库重构）见 `TASK-023` ~ `TASK-027`。

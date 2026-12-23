@@ -5,7 +5,9 @@ import {
   AIClient,
   MemoryStorage,
   SQLiteStorage,
-  KnowledgeManager,
+  SQLiteKnowledgeStore,
+  KnowledgeService,
+  InMemoryKnowledgeStore,
   chunkMarkdown,
   SessionStream,
   type IProvider,
@@ -57,29 +59,25 @@ describe("Advanced SDK Enhancements & Developer Experience", () => {
 
   describe("Knowledge: Zero-Match Relevance Suppression", () => {
     it("does not inject random knowledge chunks when query has no matching documents", async () => {
-      const storage = new SQLiteStorage({ dbPath: ":memory:" });
-      storage.saveChunks("shipping.md", [
-        { heading: "shipping.md > Domestic", content: "Domestic shipping takes 2 business days.", tokens: 10 },
-      ]);
+      const store = new SQLiteKnowledgeStore({ dbPath: ":memory:" });
+      const svc = new KnowledgeService(store);
+      await svc.kb.register({
+        id: "shipping",
+        content: "# Shipping\n## Domestic\nDomestic shipping takes 2 business days.",
+        mode: "rag",
+      });
 
-      const manager = new KnowledgeManager(
-        {
-          content: "# Shipping\n## Domestic\nDomestic shipping takes 2 business days.",
-          prompt: "You are a customer assistant.",
-          mode: "rag",
-          fallbackOnNoMatch: false, // Default is false
-        },
-        storage
-      );
-
-      // Casual greeting that does not match shipping
-      const { systemPrompt } = await manager.buildSystemContext("Hello, good morning!");
+      const { systemPrompt } = await svc.kb.buildContext({
+        kbs: ["shipping"],
+        prompt: "You are a customer assistant.",
+        query: "Hello, good morning!",
+        fallbackOnNoMatch: false,
+      });
       expect(systemPrompt).toContain("You are a customer assistant.");
-      // Must NOT contain the shipping chunk
       expect(systemPrompt).not.toContain("Domestic shipping takes 2 business days.");
       expect(systemPrompt).not.toContain("# Relevant Knowledge Context:");
 
-      storage.close();
+      svc.close();
     });
   });
 
@@ -101,37 +99,38 @@ describe("Advanced SDK Enhancements & Developer Experience", () => {
         storage: new MemoryStorage(),
       });
 
+      await ai.knowledge.kb.register({
+        id: "plans",
+        files: {
+          "plans.md": "# Enterprise Plan\n## SLA Guarantee\nEnterprise plan comes with a 99.99% uptime SLA.",
+        },
+        mode: "rag",
+      });
+
       const session = ai.session({
         userId: "u_ctx",
         sessionId: "s_ctx",
-        system: {
-          files: {
-            "plans.md": "# Enterprise Plan\n## SLA Guarantee\nEnterprise plan comes with a 99.99% uptime SLA.",
-          },
-          mode: "rag",
-        },
+        knowledge: { kbs: ["plans"] },
       });
 
-      // Turn 1: Mention "Enterprise Plan"
       await session.chat("Tell me about the Enterprise Plan");
       expect(capturedSystemPrompt).toContain("Enterprise Plan");
 
-      // Turn 2: Ask about "it" without mentioning Enterprise Plan directly
       await session.chat("What is its SLA?");
-
-      // Knowledge retriever should have expanded "What is its SLA?" using "Enterprise Plan"
       expect(capturedSystemPrompt).toContain("Enterprise Plan > SLA Guarantee");
       expect(capturedSystemPrompt).toContain("99.99% uptime SLA");
+      await ai.closeAsync();
     });
   });
 
   describe("Knowledge: Hybrid Search with Reciprocal Rank Fusion (RRF)", () => {
     it("merges lexical and custom vector search results using RRF ranking", async () => {
       const mockVectorSearch = async (_query: string, _limit: number) => {
-        // Vector search returns a semantically matched chunk that has different wording
         return [
           {
-            filePath: "terms.md",
+            pool: "kb" as const,
+            sourceId: "legal",
+            docId: "terms.md",
             heading: "terms.md > Termination Clause",
             content: "Accounts may be closed upon 30 days notice.",
             tokens: 15,
@@ -139,17 +138,23 @@ describe("Advanced SDK Enhancements & Developer Experience", () => {
         ];
       };
 
-      const manager = new KnowledgeManager({
-        content: `# Legal\n## Cancellation\nUsers can stop service anytime.`,
-        mode: "rag",
+      const svc = new KnowledgeService(new InMemoryKnowledgeStore(), {
         vectorSearch: mockVectorSearch,
       });
+      await svc.kb.register({
+        id: "legal",
+        content: `# Legal\n## Cancellation\nUsers can stop service anytime.`,
+        mode: "rag",
+      });
 
-      const { systemPrompt } = await manager.buildSystemContext("How do I terminate my contract?");
+      const { systemPrompt } = await svc.kb.buildContext({
+        kbs: ["legal"],
+        query: "How do I terminate my contract?",
+      });
 
-      // Hybrid search should include vector-found chunk even if keywords differ
       expect(systemPrompt).toContain("Termination Clause");
       expect(systemPrompt).toContain("Accounts may be closed upon 30 days notice.");
+      svc.close();
     });
   });
 

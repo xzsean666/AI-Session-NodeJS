@@ -2,17 +2,24 @@
 
 ## Current Goal
 
-AI Session SDK — 第三阶段：生产级持久记忆系统（Scoped Tag + Inline 零泄露提炼 + 双索引 RRF 有界召回 + 全生命周期维护）与存量审计优化（**已完成**）
+AI Session SDK — 第四阶段：统一双池知识库重构（`client.knowledge.kb` + `client.knowledge.tag` 物理隔离 + `createTool()` + `buildExternalContext()` + 去历史包袱）（**已完成**）
 
 ## Current Task
 
-全部任务（`TASK-001` ~ `TASK-022`）已实现并验证完成。
+全部任务（`TASK-001` ~ `TASK-027`）已实现并验证完成。
 
 ## Status
 
 DONE
 
 ## Completed
+
+### 统一双池知识库重构（TASK-023 ~ TASK-027，2026-12-23）
+- **`TASK-023`**：新增 [src/types/knowledge.ts](../../src/types/knowledge.ts)、[src/knowledge/query-utils.ts](../../src/knowledge/query-utils.ts)、[src/storage/knowledge-store-interface.ts](../../src/storage/knowledge-store-interface.ts)、[src/storage/knowledge-store-inmemory.ts](../../src/storage/knowledge-store-inmemory.ts)（纯 runtime-agnostic，零 `node:` 依赖）。
+- **`TASK-024`**：新增 [src/storage/sqlite-knowledge-store.ts](../../src/storage/sqlite-knowledge-store.ts)（物理隔离 `ai_kb_*` + `ai_kb_fts` 与 `ai_tag_kb_*` + `ai_tag_kb_fts`，`ai_schema_migrations` 独立记录 `knowledge_storage` v1），清理 `SQLiteStorage` 旧 `ai_knowledge_*` 表与遗留方法。
+- **`TASK-025`**：新增 [src/knowledge/knowledge-service.ts](../../src/knowledge/knowledge-service.ts) 与 [src/knowledge/fs-sync.ts](../../src/knowledge/fs-sync.ts)，删除旧 `src/knowledge/knowledge-manager.ts`；支持 `.kb` / `.tag` 双池管理、公开 `search()` / `buildContext()` / `listAvailableSources()`、以及通用模型无关的 `createTool()`（服务端白名单强校验交集）。
+- **`TASK-026`**：集成 `AIClient.knowledge`（懒加载并自动解包 `CachedStorage`）、`AIClient.buildExternalContext()`、`SessionOptions.system` 收敛为纯 `string`、新增 `SessionOptions.knowledge`（含 `readTags` 自动标记 `noCache: true`）、移除 `Session.registerKnowledgeFactory`、`getHealth().knowledge` 与 `onKnowledgeSearch` hook；同步更新 `src/index.ts` 与 `src/core.ts`。
+- **`TASK-027`**：新增 [test/storage/knowledge-store.test.ts](../../test/storage/knowledge-store.test.ts) 与 [test/knowledge/knowledge-service.test.ts](../../test/knowledge/knowledge-service.test.ts)，迁移相关集成测试与示例，并同步更新 `docs/AI/SKILL.md`、`docs/AI/AI_REFERENCE.md`、`docs/AI/ARCHITECTURE.md`、`docs/cloudflare-workers.md`、`README.md`、`README.zh-CN.md`。
 
 ### 生产加固与 AI 友好化优化（2026-12-22）
 - 新增 AI 友好文档体系：`docs/AI/SKILL.md`、`docs/AI/AI_REFERENCE.md`、`AGENTS.md`、`llms.txt`，并在 `docs/AI_AGENT_PROMPT.md` / `AGENTS.md` 固化文档同步规则；修复 `docs/cloudflare-workers.md`、`docs/AI/ARCHITECTURE.md`、`docs/AI/GOAL.md` 中的过期字段与状态。
@@ -49,8 +56,8 @@ DONE
 - `pnpm run typecheck`: PASS（0 errors）
 - `pnpm run build`: PASS（ESM / CJS / `.d.ts` / `.d.mts` 完整构建）
 - `pnpm run lint`: PASS（0 errors，0 warnings；已接入 `.github/workflows/ci.yml`）
-- `pnpm test`: **40 / 40 active test files passed (1 skipped), 270 passed / 10 skipped**
-- `ai-session/core` bundle check: zero `node:` imports (`dist/core.mjs`, `dist/core.js`)
+- `pnpm test`: **41 / 41 active test files passed (1 skipped), 279 passed / 10 skipped**
+- `ai-session/core` bundle check: zero `node:` imports in `dist/core.mjs` / `dist/core.js`
 - 2,000 条记忆检索基准：`P50 = 1.51ms`, `P95 = 7.17ms`, `Max = 9.95ms`（< 10ms 目标达成）
 - 流式零泄露 Fuzz：1,200 / 1,200 用例 0 泄露、100% 正文无损
 - 运行时依赖：零新增（Zero Runtime Dependencies）

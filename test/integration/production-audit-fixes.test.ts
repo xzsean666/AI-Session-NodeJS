@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   MemoryStorage,
   CachedStorage,
-  SQLiteStorage,
+  SQLiteKnowledgeStore,
   extractCodeSkeleton,
   chunkMarkdown,
   extractMarkdownTOC,
@@ -106,77 +106,79 @@ export class PaymentProcessor {
     });
   });
 
-  describe("Storage: SQLite FTS5 & Multi-Scope Isolation", () => {
+  describe("Storage: SQLiteKnowledgeStore FTS5 & Multi-Scope Isolation", () => {
     it("eliminates Cartesian product duplication for duplicate headings", () => {
-      const storage = new SQLiteStorage({ dbPath: ":memory:" });
+      const store = new SQLiteKnowledgeStore({ dbPath: ":memory:" });
 
-      storage.saveChunks("doc.md", [
-        { heading: "doc.md > Overview", content: "Introduction text keyword", tokens: 10 },
-        { heading: "doc.md > Overview", content: "Different section same heading keyword", tokens: 10 },
-      ]);
+      store.upsertKbDocument({
+        kbId: "dup",
+        docId: "doc.md",
+        contentHash: "h1",
+        tokens: 20,
+        chunks: [
+          { heading: "doc.md > Overview", content: "Introduction text keyword", tokens: 10 },
+          { heading: "doc.md > Overview", content: "Different section same heading keyword", tokens: 10 },
+        ],
+      });
 
-      const results = storage.searchChunks("keyword", 10);
-      // Must return exactly 2 chunks, not 4 (no Cartesian product)
+      const results = store.searchKbChunks({ kbIds: ["dup"], query: "keyword", limit: 10 });
       expect(results).toHaveLength(2);
       expect(results[0].id).not.toBe(results[1].id);
 
-      storage.close();
+      store.close();
     });
 
     it("matches Chinese queries without spaces using CJK n-grams", () => {
-      const storage = new SQLiteStorage({ dbPath: ":memory:" });
+      const store = new SQLiteKnowledgeStore({ dbPath: ":memory:" });
 
-      storage.saveChunks("faq.md", [
-        {
-          heading: "faq.md > 售后退款政策",
-          content: "针对所有VIP客户的退款与订单取消流程在此进行说明与指引。",
-          tokens: 20,
-        },
-      ]);
+      store.upsertKbDocument({
+        kbId: "faq",
+        docId: "faq.md",
+        contentHash: "h1",
+        tokens: 20,
+        chunks: [
+          {
+            heading: "faq.md > 售后退款政策",
+            content: "针对所有VIP客户的退款与订单取消流程在此进行说明与指引。",
+            tokens: 20,
+          },
+        ],
+      });
 
-      // Query without spaces
-      const results = storage.searchChunks("VIP客户退款政策是什么", 5);
+      const results = store.searchKbChunks({ kbIds: ["faq"], query: "VIP客户退款政策是什么", limit: 5 });
       expect(results.length).toBeGreaterThanOrEqual(1);
       expect(results[0].content).toContain("VIP客户的退款");
 
-      storage.close();
+      store.close();
     });
 
-    it("isolates different knowledge base scopes so Session B does not wipe Session A", async () => {
-      const storage = new SQLiteStorage({ dbPath: ":memory:" });
+    it("isolates different knowledge bases so deleting B does not affect A", () => {
+      const store = new SQLiteKnowledgeStore({ dbPath: ":memory:" });
 
-      // Scope A
-      storage.saveFileMeta({
-        filePath: "docA.md",
-        mtime: 100,
-        size: 200,
-        hash: "hashA",
-        indexedAt: Date.now(),
-        scope: "scopeA",
+      store.upsertKbDocument({
+        kbId: "kbA",
+        docId: "docA.md",
+        contentHash: "hashA",
+        tokens: 5,
+        chunks: [{ heading: "DocA", content: "Content A", tokens: 5 }],
       });
-      storage.saveChunks("docA.md", [{ heading: "DocA", content: "Content A", tokens: 5 }], "scopeA");
-
-      // Scope B
-      storage.saveFileMeta({
-        filePath: "docB.md",
-        mtime: 100,
-        size: 200,
-        hash: "hashB",
-        indexedAt: Date.now(),
-        scope: "scopeB",
+      store.upsertKbDocument({
+        kbId: "kbB",
+        docId: "docB.md",
+        contentHash: "hashB",
+        tokens: 5,
+        chunks: [{ heading: "DocB", content: "Content B", tokens: 5 }],
       });
-      storage.saveChunks("docB.md", [{ heading: "DocB", content: "Content B", tokens: 5 }], "scopeB");
 
-      expect(storage.getAllFileMetas("scopeA").size).toBe(1);
-      expect(storage.getAllFileMetas("scopeB").size).toBe(1);
+      expect(store.listKbDocuments("kbA")).toHaveLength(1);
+      expect(store.listKbDocuments("kbB")).toHaveLength(1);
 
-      // Deleting within scope B must not affect scope A
-      storage.deleteFile("docB.md", "scopeB");
-      expect(storage.getFileMeta("docB.md", "scopeB")).toBeNull();
-      expect(storage.getFileMeta("docA.md", "scopeA")).not.toBeNull();
-      expect(storage.getAllChunks(10, "scopeA")).toHaveLength(1);
+      store.deleteKbDocument("kbB", "docB.md");
+      expect(store.getKbDocument("kbB", "docB.md")).toBeNull();
+      expect(store.getKbDocument("kbA", "docA.md")).not.toBeNull();
+      expect(store.getKbChunks(["kbA"], 10)).toHaveLength(1);
 
-      storage.close();
+      store.close();
     });
   });
 
@@ -250,13 +252,16 @@ export class PaymentProcessor {
         storage,
       });
 
+      await ai.knowledge.kb.register({
+        id: "faq",
+        content: "# FAQ\nRefunds are processed within 3 days.",
+        mode: "full",
+      });
+
       const session = ai.session({
         userId: "user_kb_compact",
         sessionId: "sess_kb_compact",
-        system: {
-          content: "# FAQ\nRefunds are processed within 3 days.",
-          mode: "full",
-        },
+        knowledge: { kbs: ["faq"] },
       });
 
       // Pre-seed an existing summary

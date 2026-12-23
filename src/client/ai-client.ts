@@ -17,6 +17,19 @@ import type { IMemoryStorage } from "../storage/memory-storage-interface.js";
 import { SQLiteMemoryStorage } from "../storage/sqlite-memory-store.js";
 import { InMemoryMemoryStorage } from "../storage/memory-store-inmemory.js";
 import { MemoryManager } from "../memory/memory-manager.js";
+import type {
+  KnowledgeConfig,
+  ExternalContextOptions,
+  ExternalContextResult,
+} from "../types/knowledge.js";
+import type { IKnowledgeStore } from "../storage/knowledge-store-interface.js";
+import { SQLiteKnowledgeStore } from "../storage/sqlite-knowledge-store.js";
+import { InMemoryKnowledgeStore } from "../storage/knowledge-store-inmemory.js";
+import { KnowledgeService } from "../knowledge/knowledge-service.js";
+import { formatRetrievedMemories } from "../memory/memory-retriever.js";
+import { resolveSessionTags } from "../memory/tag-utils.js";
+import { defaultTokenEstimator } from "../context/token-estimator.js";
+import { DEFAULT_MEMORY_DEFAULTS } from "../types/memory.js";
 import { InvalidRequestError } from "../types/errors.js";
 
 export interface AIClientOptions {
@@ -55,6 +68,11 @@ export interface AIClientOptions {
    */
   memory?: boolean | MemoryConfig;
   /**
+   * Configure the unified dual-pool knowledge subsystem (`client.knowledge`).
+   * By default shares the same `node:sqlite` connection as `SQLiteStorage` using physically isolated tables.
+   */
+  knowledge?: boolean | KnowledgeConfig;
+  /**
    * Optional fail-open lifecycle hooks for observability, tracing, and metrics.
    */
   hooks?: AIClientHooks;
@@ -76,6 +94,7 @@ function composeHooks(a?: AIClientHooks, b?: AIClientHooks): AIClientHooks | und
     onCacheHit: (e) => { safeInvokeHook(a.onCacheHit, e); safeInvokeHook(b.onCacheHit, e); },
     onCompact: (e) => { safeInvokeHook(a.onCompact, e); safeInvokeHook(b.onCompact, e); },
     onToolCall: (e) => { safeInvokeHook(a.onToolCall, e); safeInvokeHook(b.onToolCall, e); },
+    onKnowledgeSearch: (e) => { safeInvokeHook(a.onKnowledgeSearch, e); safeInvokeHook(b.onKnowledgeSearch, e); },
   };
 }
 
@@ -87,11 +106,14 @@ export class AIClient {
   private readonly storage: IStorage;
   private readonly contextBuilder: SessionContextBuilder;
   private readonly memoryConfig?: MemoryConfig;
+  private readonly knowledgeConfig?: KnowledgeConfig;
   private readonly defaultReasoning?: ReasoningSetting;
   private readonly hooks?: AIClientHooks;
   private readonly logger?: Logger;
   private memoryManager?: MemoryManager;
+  private knowledgeService?: KnowledgeService;
   private ownsMemoryStorage = false;
+  private ownsKnowledgeStore = false;
 
   constructor(options: AIClientOptions) {
     if (!options || !options.provider) {
@@ -181,6 +203,13 @@ export class AIClient {
         this.memoryManager = this.createMemoryManager(this.memoryConfig);
       }
     }
+
+    if (options.knowledge) {
+      this.knowledgeConfig = options.knowledge === true ? { enabled: true } : options.knowledge;
+      if (this.knowledgeConfig.enabled !== false) {
+        this.knowledgeService = this.createKnowledgeService(this.knowledgeConfig);
+      }
+    }
   }
 
   private resolveSQLiteStorage(): SQLiteStorage | undefined {
@@ -234,6 +263,45 @@ export class AIClient {
     return new MemoryManager(memStorage, config);
   }
 
+  private createKnowledgeService(config: KnowledgeConfig): KnowledgeService {
+    let kbStore: IKnowledgeStore;
+
+    if (config.store) {
+      kbStore = config.store;
+      this.ownsKnowledgeStore = false;
+    } else if (config.knowledgeDbPath) {
+      try {
+        kbStore = new SQLiteKnowledgeStore({ dbPath: config.knowledgeDbPath, ownsConnection: true });
+        this.ownsKnowledgeStore = true;
+      } catch {
+        kbStore = new InMemoryKnowledgeStore();
+        this.ownsKnowledgeStore = true;
+      }
+    } else {
+      const sqlite = this.resolveSQLiteStorage();
+      if (sqlite && typeof sqlite.getRawDatabase === "function") {
+        try {
+          kbStore = new SQLiteKnowledgeStore({
+            db: sqlite.getRawDatabase(),
+            ownsConnection: false,
+          });
+          this.ownsKnowledgeStore = false;
+        } catch {
+          kbStore = new InMemoryKnowledgeStore();
+          this.ownsKnowledgeStore = true;
+        }
+      } else {
+        kbStore = new InMemoryKnowledgeStore();
+        this.ownsKnowledgeStore = true;
+      }
+    }
+
+    return new KnowledgeService(kbStore, {
+      ...config,
+      onSearch: (event) => safeInvokeHook(this.hooks?.onKnowledgeSearch, event),
+    });
+  }
+
   /**
    * Access the shared `MemoryManager` instance (lazily initialized on first access).
    */
@@ -242,6 +310,97 @@ export class AIClient {
       this.memoryManager = this.createMemoryManager(this.memoryConfig ?? { enabled: true });
     }
     return this.memoryManager;
+  }
+
+  /**
+   * Access the shared dual-pool `KnowledgeService` instance (lazily initialized on first access).
+   * Exposes isolated `client.knowledge.kb` and `client.knowledge.tag` pools plus `createTool()`.
+   */
+  get knowledge(): KnowledgeService {
+    if (!this.knowledgeService) {
+      this.knowledgeService = this.createKnowledgeService(this.knowledgeConfig ?? { enabled: true });
+    }
+    return this.knowledgeService;
+  }
+
+  /**
+   * Generic helper that retrieves grounded knowledge and/or persistent memories for any external
+   * conversation, streaming, voice, or agent loop outside `Session.chat()`.
+   */
+  async buildExternalContext(options: ExternalContextOptions): Promise<ExternalContextResult> {
+    const parts: string[] = [];
+    if (options.prompt && options.prompt.trim().length > 0) {
+      parts.push(options.prompt.trim());
+    }
+
+    let knowledgeResult: ExternalContextResult["knowledge"];
+    let memoryResult: ExternalContextResult["memory"];
+
+    const kbPromise = options.knowledge
+      ? this.knowledge.buildContext({
+          kbs: options.knowledge.kbs,
+          userId: options.userId,
+          readTags: options.knowledge.readTags ?? options.knowledge.tags,
+          query: options.query,
+          history: options.history,
+          limit: options.knowledge.limit,
+          maxTokens: options.knowledge.maxTokens,
+          includeTOC: options.knowledge.includeTOC,
+          fallbackOnNoMatch: options.knowledge.fallbackOnNoMatch,
+          vectorSearch: options.knowledge.vectorSearch,
+        })
+      : Promise.resolve(undefined);
+
+    const memPromise = options.memory
+      ? (async () => {
+          const mgr = this.memory;
+          const resolved = resolveSessionTags(options.userId, {
+            tags: options.memory?.tags,
+            readTags: options.memory?.readTags,
+            defaultTags: mgr.config.defaultTags,
+            allowSharedWrite: false,
+            maxTags: mgr.config.security?.maxTagsPerSession ?? DEFAULT_MEMORY_DEFAULTS.maxTagsPerSession,
+          });
+          const retrieved = await mgr.retriever.retrieve({
+            query: options.query,
+            readTags: resolved.readTags,
+            userId: options.userId,
+            options: {
+              ...mgr.config.retrieval,
+              topK: options.memory?.topK ?? mgr.config.retrieval?.topK,
+              maxMemoryTokens: options.memory?.maxTokens ?? mgr.config.retrieval?.maxMemoryTokens,
+              minScore: options.memory?.minScore ?? mgr.config.retrieval?.minScore,
+            },
+            hooks: mgr.config.hooks,
+            recordHits: false,
+          });
+          const formattedContext =
+            retrieved.formattedContext || formatRetrievedMemories(retrieved.memories);
+          return {
+            formattedContext,
+            memories: retrieved.memories,
+            tokens: defaultTokenEstimator(formattedContext),
+          };
+        })()
+      : Promise.resolve(undefined);
+
+    const [kbRes, memRes] = await Promise.all([kbPromise, memPromise]);
+    if (kbRes) {
+      knowledgeResult = kbRes;
+      if (kbRes.systemPrompt) parts.push(kbRes.systemPrompt);
+    }
+    if (memRes) {
+      memoryResult = memRes;
+      if (memRes.formattedContext) parts.push(memRes.formattedContext);
+    }
+
+    const systemPrompt = parts.join("\n\n");
+    return {
+      systemPrompt,
+      injectedTokens: defaultTokenEstimator(systemPrompt),
+      knowledge: knowledgeResult,
+      memory: memoryResult,
+    };
   }
 
   /**
@@ -259,11 +418,20 @@ export class AIClient {
   session(options: SessionOptions): Session {
     const wantsMemory = options.memory !== undefined && options.memory !== false;
     const manager = wantsMemory ? this.memory : this.memoryManager;
+    const wantsKnowledge = Boolean(
+      options.knowledge &&
+        ((options.knowledge.kbs && options.knowledge.kbs.length > 0) ||
+          (options.knowledge.readTags && options.knowledge.readTags.length > 0) ||
+          (options.knowledge.tags && options.knowledge.tags.length > 0))
+    );
+    const kbService = wantsKnowledge ? this.knowledge : this.knowledgeService;
 
     return new Session({
       userId: options.userId,
       sessionId: options.sessionId,
       system: options.system,
+      knowledge: options.knowledge,
+      knowledgeService: kbService,
       metadata: options.metadata,
       pinnedTarget: options.pinnedTarget,
       pinSession: options.pinSession,
@@ -306,7 +474,16 @@ export class AIClient {
 
     const sqlite = this.resolveSQLiteStorage();
     const isCachedStorage = this.storage instanceof CachedStorage;
-    const kbStats = sqlite?.getKnowledgeStats();
+
+    let knowledgeHealth: AIClientHealth["knowledge"] = { enabled: false };
+    if (this.knowledgeService) {
+      const kbStats = this.knowledgeService.getStats();
+      knowledgeHealth = {
+        enabled: true,
+        kb: kbStats.kb,
+        tag: kbStats.tag,
+      };
+    }
 
     let memoryHealth: AIClientHealth["memory"] = { enabled: false };
     if (this.memoryManager) {
@@ -335,11 +512,9 @@ export class AIClient {
       storage: {
         type: sqlite ? "sqlite" : this.storage.constructor?.name ?? "custom",
         cachedSessions: isCachedStorage ? (this.storage as CachedStorage).cachedCount : undefined,
-        hasFTS5: kbStats?.hasFTS5,
         schemaVersion: sqlite?.getSchemaVersion(),
-        indexedFiles: kbStats?.indexedFiles,
-        chunks: kbStats?.chunks,
       },
+      knowledge: knowledgeHealth,
       memory: memoryHealth,
       timestamp: Date.now(),
     };
@@ -353,7 +528,7 @@ export class AIClient {
     sessionId: string,
     options?: Pick<
       SessionOptions,
-      "reasoning" | "system" | "pinSession" | "tools" | "maxToolRounds" | "optimisticLocking" | "persistToolsOnError" | "hooks" | "logger"
+      "reasoning" | "system" | "knowledge" | "pinSession" | "tools" | "maxToolRounds" | "optimisticLocking" | "persistToolsOnError" | "hooks" | "logger"
     >
   ): Promise<Session | null> {
     const existing = await this.storage.loadSession(userId, sessionId);
@@ -376,6 +551,7 @@ export class AIClient {
       userId,
       sessionId,
       system: options?.system ?? existing.systemContext,
+      knowledge: options?.knowledge,
       metadata: existing.metadata,
       pinnedTarget: existing.pinnedTarget?.index ?? existing.pinnedTarget?.baseUrl,
       pinSession: options?.pinSession,
@@ -402,6 +578,16 @@ export class AIClient {
    * Prefer `closeAsync()` when you need to guarantee pending async memory writes flush first.
    */
   close(): void {
+    if (this.knowledgeService) {
+      this.knowledgeService.closeWatchers();
+      if (this.ownsKnowledgeStore) {
+        Promise.resolve(this.knowledgeService.store.close()).catch((err) => {
+          this.logger?.warn?.("Failed to close knowledge store", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
+    }
     if (this.memoryManager) {
       this.memoryManager.cancelPendingTimers();
       if (this.ownsMemoryStorage || this.memoryManager.storage instanceof SQLiteMemoryStorage) {

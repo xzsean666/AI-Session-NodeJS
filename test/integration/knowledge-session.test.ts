@@ -32,7 +32,7 @@ describe("Knowledge Base in Session Integration", () => {
     }
   });
 
-  it("supports passing a single markdown file path as system prompt", async () => {
+  it("supports registering a single markdown file and binding it to SessionOptions.knowledge", async () => {
     const mdPath = path.join(tempKnowledgeDir, "api-rules.md");
     fs.writeFileSync(
       mdPath,
@@ -62,22 +62,27 @@ All requests must include Bearer token in Authorization header.
       storage: new SQLiteStorage({ dbPath: path.join(tempDbDir, "test.db") }),
     });
 
+    await ai.knowledge.kb.register({
+      id: "api-rules",
+      description: "Authentication and API rules",
+      path: mdPath,
+    });
+
     const session = ai.session({
       userId: "u1",
       sessionId: "s_file_test",
-      system: { path: mdPath }, // Explicit KnowledgeConfig object
+      knowledge: { kbs: ["api-rules"] },
     });
 
     const reply = await session.chat("How do I authenticate?");
     expect(reply.content).toBe("Answer based on API rules");
     expect(lastSystemReceived).toContain("Authentication");
     expect(lastSystemReceived).toContain("Bearer token");
-
-    expect(session.getKnowledgeManager()).toBeDefined();
+    expect(session.getKnowledgeService()).toBe(ai.knowledge);
+    await ai.closeAsync();
   });
 
-  it("supports passing a directory with KnowledgeConfig as system prompt with RAG retrieval", async () => {
-    // Create multiple markdown files
+  it("supports registering a directory with RAG retrieval and pure string system prompt", async () => {
     fs.writeFileSync(
       path.join(tempKnowledgeDir, "01-order.md"),
       `# Order Module
@@ -113,27 +118,31 @@ Refunds must be processed within 24 hours.
       storage: new SQLiteStorage({ dbPath: path.join(tempDbDir, "test2.db") }),
     });
 
+    await ai.knowledge.kb.register({
+      id: "system-docs",
+      path: tempKnowledgeDir,
+      mode: "rag",
+    });
+
     const session = ai.session({
       userId: "u2",
       sessionId: "s_dir_test",
-      system: {
-        prompt: "You are the system architect.",
-        path: tempKnowledgeDir,
-        mode: "rag",
-        maxKnowledgeTokens: 1500,
+      system: "You are the system architect.",
+      knowledge: {
+        kbs: ["system-docs"],
+        maxTokens: 1500,
       },
     });
 
-    // Query refund
     await session.chat("What is the refund SLA?");
     expect(lastSystemReceived).toContain("You are the system architect.");
     expect(lastSystemReceived).toContain("Refund SLA");
     expect(lastSystemReceived).toContain("within 24 hours");
 
-    // Query order
     await session.chat("What is the order status transition?");
     expect(lastSystemReceived).toContain("Status Transition");
     expect(lastSystemReceived).toContain("PENDING -> PAID");
+    await ai.closeAsync();
   });
 
   it("supports multimodal input with image and extracts text query for RAG retrieval", async () => {
@@ -167,14 +176,17 @@ Life line circles around the thumb mount representing vitality and constitution.
       storage: new SQLiteStorage({ dbPath: path.join(tempDbDir, "test3.db") }),
     });
 
+    await ai.knowledge.kb.register({
+      id: "palm",
+      path: tempKnowledgeDir,
+      mode: "rag",
+    });
+
     const session = ai.session({
       userId: "u3",
       sessionId: "s_multimodal_test",
-      system: {
-        prompt: "You are a master palmist.",
-        path: tempKnowledgeDir,
-        mode: "rag",
-      },
+      system: "You are a master palmist.",
+      knowledge: { kbs: ["palm"] },
     });
 
     const reply = await session.chat({
@@ -190,9 +202,10 @@ Life line circles around the thumb mount representing vitality and constitution.
     expect(lastSystemReceived).toContain("vitality and constitution");
     expect(lastMessagesReceived.length).toBe(1);
     expect(Array.isArray(lastMessagesReceived[0].content)).toBe(true);
+    await ai.closeAsync();
   });
 
-  it("supports virtual files knowledge base with MemoryStorage in Worker mode", async () => {
+  it("supports virtual files knowledge base without disk", async () => {
     let lastSystemReceived = "";
     const mockProvider: IProvider = {
       protocol: "openai",
@@ -208,28 +221,27 @@ Life line circles around the thumb mount representing vitality and constitution.
       },
     };
 
-    const ai = new AIClient({
-      provider: mockProvider,
-      // No storage specified - safely falls back to MemoryStorage if SQLite unavailable,
-      // or here with MemoryStorage explicitly
+    const ai = new AIClient({ provider: mockProvider });
+    await ai.knowledge.kb.register({
+      id: "support",
+      files: {
+        "refund.md": "# Refund Policy\n## Processing Time\nRefunds take 3 to 5 business days.",
+        "shipping.md": "# Shipping\n## Express\nExpress takes 24 hours.",
+      },
+      mode: "rag",
     });
 
     const session = ai.session({
       userId: "u_worker",
       sessionId: "s_worker_1",
-      system: {
-        prompt: "You are a customer support agent.",
-        files: {
-          "refund.md": "# Refund Policy\n## Processing Time\nRefunds take 3 to 5 business days.",
-          "shipping.md": "# Shipping\n## Express\nExpress takes 24 hours.",
-        },
-        mode: "rag",
-      },
+      system: "You are a customer support agent.",
+      knowledge: { kbs: ["support"] },
     });
 
     const reply = await session.chat("How long does refund take?");
     expect(reply.content).toBe("Answer from memory knowledge");
     expect(lastSystemReceived).toContain("Refund Policy > Processing Time");
     expect(lastSystemReceived).toContain("Refunds take 3 to 5 business days.");
+    await ai.closeAsync();
   });
 });

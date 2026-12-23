@@ -33,14 +33,9 @@ import { LoadBalancedProvider } from "../provider/load-balanced-provider.js";
 import { ConflictError, InvalidRequestError } from "../types/errors.js";
 import { parseTolerantMemoryJson } from "../memory/memory-extractor.js";
 import { SessionStream } from "./session-stream.js";
-import type {
-  KnowledgeConfig,
-  KnowledgeManager,
-  SyncResult,
-} from "../knowledge/knowledge-manager.js";
+import type { SessionKnowledgeOptions } from "../types/knowledge.js";
+import type { KnowledgeService } from "../knowledge/knowledge-service.js";
 import type { ToolCall } from "../types/message.js";
-
-export type KnowledgeFactory = (config: KnowledgeConfig, storage: IStorage) => KnowledgeManager;
 import {
   DEFAULT_MEMORY_DEFAULTS,
   type MemoryKind,
@@ -83,16 +78,6 @@ export interface SessionContextBuilder {
  * Session manages conversational state, persistence, and interactions for a single user/session.
  */
 export class Session {
-  private static defaultKnowledgeFactory?: KnowledgeFactory;
-
-  /**
-   * Registers the default `KnowledgeManager` factory used when `system` is a `KnowledgeConfig`.
-   * Automatically called by the main `ai-session` entrypoint so `ai-session/core` stays free of `node:fs`.
-   */
-  static registerKnowledgeFactory(factory: KnowledgeFactory): void {
-    Session.defaultKnowledgeFactory = factory;
-  }
-
   /**
    * Clears the process-local committed-version marker for a deleted session so any retained
    * `Session` handles immediately recognize the deletion on next operation.
@@ -119,9 +104,8 @@ export class Session {
   private hooks?: AIClientHooks;
   private logger?: Logger;
   private data?: SessionData;
-  private knowledgeManager?: KnowledgeManager;
-  private initialKnowledgeConfig?: KnowledgeConfig;
-  private knowledgeFactory?: KnowledgeFactory;
+  private knowledgeService?: KnowledgeService;
+  private sessionKnowledgeOptions?: SessionKnowledgeOptions;
   private memoryManager?: MemoryManager;
   private sessionMemoryOptions?: SessionMemoryOptions;
   private resolvedMemoryTags?: ResolvedSessionTags;
@@ -170,7 +154,9 @@ export class Session {
   constructor(options: {
     userId: string;
     sessionId: string;
-    system?: string | KnowledgeConfig;
+    system?: string;
+    knowledge?: SessionKnowledgeOptions;
+    knowledgeService?: KnowledgeService;
     metadata?: Record<string, unknown>;
     pinnedTarget?: number | string | EndpointTarget;
     pinSession?: boolean;
@@ -186,7 +172,6 @@ export class Session {
     storage: IStorage;
     provider: IProvider;
     contextBuilder?: SessionContextBuilder;
-    knowledgeFactory?: KnowledgeFactory;
   }) {
     if (!options.userId || !options.sessionId) {
       throw new InvalidRequestError("Session requires non-empty userId and sessionId");
@@ -253,23 +238,10 @@ export class Session {
       }
     }
 
-    this.knowledgeFactory = options.knowledgeFactory;
-    const rawSystem = options.system;
-    if (
-      rawSystem &&
-      typeof rawSystem === "object" &&
-      ("path" in rawSystem || "files" in rawSystem || "content" in rawSystem)
-    ) {
-      const factory = this.knowledgeFactory ?? Session.defaultKnowledgeFactory;
-      if (!factory) {
-        throw new InvalidRequestError(
-          "KnowledgeConfig requires a registered KnowledgeManager factory; import from 'ai-session' or pass options.knowledgeFactory"
-        );
-      }
-      this.initialKnowledgeConfig = rawSystem;
-      this.knowledgeManager = factory(rawSystem, this.storage);
-    } else if (typeof rawSystem === "string") {
-      this.initialSystem = rawSystem;
+    this.knowledgeService = options.knowledgeService;
+    this.sessionKnowledgeOptions = options.knowledge;
+    if (typeof options.system === "string") {
+      this.initialSystem = options.system;
     }
   }
 
@@ -426,7 +398,8 @@ export class Session {
       sessionData,
       userMessage,
       provider: this.provider,
-      knowledgeManager: this.knowledgeManager,
+      knowledgeService: this.knowledgeService,
+      sessionKnowledgeOptions: this.sessionKnowledgeOptions,
       contextBuilder: this.contextBuilder,
       memoryManager: this.memoryManager,
       sessionMemoryOptions: this.sessionMemoryOptions,
@@ -1122,10 +1095,10 @@ export class Session {
   }
 
   /**
-   * Access attached KnowledgeManager instance, if configured.
+   * Access attached KnowledgeService instance, if configured.
    */
-  getKnowledgeManager(): KnowledgeManager | undefined {
-    return this.knowledgeManager;
+  getKnowledgeService(): KnowledgeService | undefined {
+    return this.knowledgeService;
   }
 
   /**
@@ -1203,16 +1176,6 @@ export class Session {
     if (this.memoryManager) {
       await this.memoryManager.flush();
     }
-  }
-
-  /**
-   * Explicitly trigger knowledge synchronization for this session's knowledge base.
-   */
-  async syncKnowledge(): Promise<SyncResult | undefined> {
-    if (this.knowledgeManager) {
-      return this.knowledgeManager.sync();
-    }
-    return undefined;
   }
 
   /**
@@ -1435,7 +1398,9 @@ export class Session {
     return new Session({
       userId: this.userId,
       sessionId: targetSessionId,
-      system: this.initialKnowledgeConfig ?? data.systemContext,
+      system: data.systemContext,
+      knowledge: this.sessionKnowledgeOptions,
+      knowledgeService: this.knowledgeService,
       metadata: forkedData.metadata,
       pinnedTarget: this.explicitPinnedTarget,
       pinSession: this.pinSessionOption,
@@ -1449,7 +1414,6 @@ export class Session {
       storage: this.storage,
       provider: this.provider,
       contextBuilder: this.contextBuilder,
-      knowledgeFactory: this.knowledgeFactory,
     });
   }
 
@@ -1469,9 +1433,6 @@ export class Session {
    * For guaranteed drain of pending async memory writes, await `flushMemory()` first.
    */
   close(): void {
-    if (this.knowledgeManager) {
-      this.knowledgeManager.close();
-    }
     this.unpinTarget();
   }
 }

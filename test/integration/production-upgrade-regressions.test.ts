@@ -107,7 +107,7 @@ describe("Production Upgrade Regressions", () => {
       });
 
       const session = client.session({ userId: "u1", sessionId: "s-plain", system: "docs" });
-      expect(session.getKnowledgeManager()).toBeUndefined();
+      expect(session.getKnowledgeService()).toBeUndefined();
       await session.chat("hello");
       expect(seenSystem).toBe("docs");
     });
@@ -212,11 +212,6 @@ describe("Production Upgrade Regressions", () => {
         { component: "persistent_memory", version: 2 },
         { component: "session_storage", version: 2 },
       ]);
-
-      // Punctuation-only query does not dump all chunks unless fallbackOnNoMatch is true
-      storage.saveChunks("a.md", [{ heading: "H", content: "secret chunk", tokens: 5 }]);
-      expect(storage.searchChunks("'''***")).toEqual([]);
-      expect(storage.searchChunks("'''***", 5, undefined, { fallbackOnNoMatch: true })).toHaveLength(1);
 
       memStorage.close();
       storage.close();

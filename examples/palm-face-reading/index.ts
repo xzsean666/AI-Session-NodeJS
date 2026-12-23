@@ -42,12 +42,11 @@ export function createReadingSession(options?: {
   const session = ai.session({
     userId: options?.userId || "palm_face_user_01",
     sessionId: options?.sessionId || `session_${Date.now()}`,
-    system: {
-      prompt: PALM_FACE_READING_SYSTEM_PROMPT,
-      path: knowledgePath,
-      mode: "rag",
-      maxKnowledgeTokens: 2800, // 知识库 RAG 注入上限，兼顾古籍深度与上下文经济
-      searchLimit: 10,
+    system: PALM_FACE_READING_SYSTEM_PROMPT,
+    knowledge: {
+      kbs: ["palm-face"],
+      maxTokens: 2800, // 知识库 RAG 注入上限，兼顾古籍深度与上下文经济
+      limit: 10,
     },
   });
 
@@ -168,11 +167,16 @@ async function main() {
   console.log(" 🔮 东方相学大宗师：面相与手相智能分析系统 (基于 RAG 知识库)");
   console.log("==================================================================");
 
-  const { session, knowledgePath } = createReadingSession();
+  const { ai, session, knowledgePath } = createReadingSession();
   console.log(`[1] 正在同步并索引相术核心知识库: ${knowledgePath}`);
 
-  // 显式触发知识库同步并打印统计
-  const syncResult = await session.syncKnowledge();
+  // 显式注册并同步应用知识库
+  const syncResult = await ai.knowledge.kb.register({
+    id: "palm-face",
+    description: "东方相学面相与手相知识库",
+    path: knowledgePath,
+    mode: "rag",
+  });
   console.log(
     `    ✓ 知识库同步完成: 共索引 ${syncResult.totalFiles} 个古籍与相法文档，解析为 ${syncResult.totalChunks} 个精细知识切片 (FTS5)。`
   );

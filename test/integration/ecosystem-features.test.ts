@@ -438,7 +438,7 @@ describe("Ecosystem Upgrade Features", () => {
       expect(health.cache?.misses).toBeGreaterThanOrEqual(1);
       expect(health.cache?.hitRate).toBeGreaterThan(0);
       expect(health.storage.type).toBe("sqlite");
-      expect(health.storage.hasFTS5).toBeTypeOf("boolean");
+      expect(health.knowledge?.enabled).toBe(false);
 
       client.close();
     });
@@ -448,8 +448,10 @@ describe("Ecosystem Upgrade Features", () => {
       expect(typeof CoreExports.MemoryStorage).toBe("function");
       expect(typeof CoreExports.LoadBalancedProvider).toBe("function");
       expect(typeof CoreExports.MemoryStreamFilter).toBe("function");
+      expect(typeof CoreExports.KnowledgeService).toBe("function");
+      expect(typeof CoreExports.InMemoryKnowledgeStore).toBe("function");
       expect((CoreExports as any).SQLiteStorage).toBeUndefined();
-      expect((CoreExports as any).KnowledgeManager).toBeUndefined();
+      expect((CoreExports as any).SQLiteKnowledgeStore).toBeUndefined();
     });
   });
 });

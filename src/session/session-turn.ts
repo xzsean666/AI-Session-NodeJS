@@ -1,6 +1,7 @@
 import type { IProvider } from "../provider/provider.js";
-import type { KnowledgeManager } from "../knowledge/knowledge-manager.js";
+import type { KnowledgeService } from "../knowledge/knowledge-service.js";
 import type { MemoryManager } from "../memory/memory-manager.js";
+import type { SessionKnowledgeOptions } from "../types/knowledge.js";
 import {
   DEFAULT_MEMORY_DEFAULTS,
   type MemoryRetrievalOptions,
@@ -62,7 +63,8 @@ export interface BuildTurnRequestParams {
   sessionData: SessionData;
   userMessage: Message;
   provider: IProvider;
-  knowledgeManager?: KnowledgeManager;
+  knowledgeService?: KnowledgeService;
+  sessionKnowledgeOptions?: SessionKnowledgeOptions;
   contextBuilder?: SessionContextBuilder;
   memoryManager?: MemoryManager;
   sessionMemoryOptions?: SessionMemoryOptions;
@@ -83,7 +85,8 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
     sessionData,
     userMessage,
     provider,
-    knowledgeManager,
+    knowledgeService,
+    sessionKnowledgeOptions,
     contextBuilder,
     memoryManager,
     sessionMemoryOptions,
@@ -97,21 +100,39 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
   let compacted = false;
   let customOptions = options?.customOptions;
 
-  if (knowledgeManager) {
-    const { systemPrompt: dynamicSystem } = await knowledgeManager.buildSystemContext(
-      extractTextFromContent(userMessage.content),
-      {
-        history: sessionData.messages,
-        summary: sessionData.summary,
-      }
-    );
-    systemPrompt = dynamicSystem;
+  const hasKnowledgeOpts =
+    knowledgeService &&
+    sessionKnowledgeOptions &&
+    ((sessionKnowledgeOptions.kbs && sessionKnowledgeOptions.kbs.length > 0) ||
+      (sessionKnowledgeOptions.readTags && sessionKnowledgeOptions.readTags.length > 0) ||
+      (sessionKnowledgeOptions.tags && sessionKnowledgeOptions.tags.length > 0));
+
+  if (hasKnowledgeOpts && knowledgeService && sessionKnowledgeOptions) {
+    const readTags = sessionKnowledgeOptions.readTags ?? sessionKnowledgeOptions.tags;
+    const kbContext = await knowledgeService.buildContext({
+      kbs: sessionKnowledgeOptions.kbs,
+      userId,
+      readTags,
+      query: extractTextFromContent(userMessage.content),
+      history: sessionData.messages,
+      limit: sessionKnowledgeOptions.limit,
+      maxTokens: sessionKnowledgeOptions.maxTokens,
+      prompt: sessionKnowledgeOptions.prompt ?? sessionData.systemContext,
+      includeTOC: sessionKnowledgeOptions.includeTOC,
+      fallbackOnNoMatch: sessionKnowledgeOptions.fallbackOnNoMatch,
+      vectorSearch: sessionKnowledgeOptions.vectorSearch,
+    });
+    systemPrompt = kbContext.systemPrompt;
+    // Prevent global ResponseCache from leaking tenant-scoped knowledge across users
+    if (readTags && readTags.length > 0) {
+      customOptions = { ...customOptions, noCache: true };
+    }
   }
 
   if (contextBuilder) {
     const context = await contextBuilder.buildContext(sessionData, provider);
     requestMessages = context.messages;
-    if (knowledgeManager) {
+    if (hasKnowledgeOpts) {
       if (sessionData.summary) {
         const summaryBlock = `[Previous Conversation Summary]\n${sessionData.summary}`;
         systemPrompt = systemPrompt ? `${systemPrompt}\n\n${summaryBlock}` : summaryBlock;
@@ -131,7 +152,7 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
     }
   } else {
     requestMessages = sessionData.messages.map((m) => toChatMessage(m));
-    if (knowledgeManager && sessionData.summary) {
+    if (hasKnowledgeOpts && sessionData.summary) {
       const summaryBlock = `[Previous Conversation Summary]\n${sessionData.summary}`;
       systemPrompt = systemPrompt ? `${systemPrompt}\n\n${summaryBlock}` : summaryBlock;
     }
