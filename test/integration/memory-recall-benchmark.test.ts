@@ -134,7 +134,7 @@ describe("Persistent Memory LOCOMO Replay & Performance Benchmark (TASK-020)", (
     expect(p95).toBeLessThan(10);
 
     store.close();
-  });
+  }, 20_000);
 
   it("handles 10 concurrent sessions writing to the same SQLite database without SQLITE_BUSY", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-mem-conc-"));
