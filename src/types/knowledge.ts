@@ -609,6 +609,8 @@ export interface KnowledgeConfig {
   store?: IKnowledgeStore;
   /** Optional dedicated SQLite database path for hard file-level isolation. */
   knowledgeDbPath?: string;
+  /** Optional SQLite FTS5 tokenizer (`"unicode61"` default, or `"trigram"` for CJK/code substring matching). */
+  tokenizer?: "unicode61" | "trigram";
   /** Default chunk limit per search. Defaults to `15`. */
   defaultLimit?: number;
   /** Default token cap for `buildContext()`. */

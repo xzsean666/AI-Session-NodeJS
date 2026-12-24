@@ -263,7 +263,11 @@ export class AIClient {
       this.ownsMemoryStorage = false;
     } else if (config.memoryDbPath) {
       try {
-        memStorage = new SQLiteMemoryStorage({ dbPath: config.memoryDbPath, ownsConnection: true });
+        memStorage = new SQLiteMemoryStorage({
+          dbPath: config.memoryDbPath,
+          ownsConnection: true,
+          tokenizer: config.tokenizer,
+        });
         this.ownsMemoryStorage = true;
       } catch (err) {
         this.logger?.warn?.("SQLiteMemoryStorage initialization failed; falling back to InMemoryMemoryStorage", {
@@ -280,6 +284,7 @@ export class AIClient {
           memStorage = new SQLiteMemoryStorage({
             db: sqlite.getRawDatabase(),
             ownsConnection: false,
+            tokenizer: config.tokenizer,
           });
           this.ownsMemoryStorage = false;
         } catch (err) {
@@ -312,7 +317,11 @@ export class AIClient {
       this.ownsKnowledgeStore = false;
     } else if (config.knowledgeDbPath) {
       try {
-        kbStore = new SQLiteKnowledgeStore({ dbPath: config.knowledgeDbPath, ownsConnection: true });
+        kbStore = new SQLiteKnowledgeStore({
+          dbPath: config.knowledgeDbPath,
+          ownsConnection: true,
+          tokenizer: config.tokenizer,
+        });
         this.ownsKnowledgeStore = true;
       } catch (err) {
         this.logger?.warn?.("SQLiteKnowledgeStore initialization failed; falling back to InMemoryKnowledgeStore", {
@@ -329,6 +338,7 @@ export class AIClient {
           kbStore = new SQLiteKnowledgeStore({
             db: sqlite.getRawDatabase(),
             ownsConnection: false,
+            tokenizer: config.tokenizer,
           });
           this.ownsKnowledgeStore = false;
         } catch (err) {

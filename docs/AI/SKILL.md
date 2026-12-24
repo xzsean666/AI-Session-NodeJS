@@ -66,7 +66,8 @@ pnpm add git+https://github.com/xzsean666/AI-Session-NodeJS.git
 | 流式输出到终端 / Web `Response` / Express | `session.stream(...)` → `for await` / `.text()` / `.toReadableStream("sse")` / `.pipeToResponse(res)` |
 | 挂载本地文档目录做 RAG | `ai.knowledge.kb.register({ id: "docs", path: "./docs" })` + `knowledge: { kbs: ["docs"] }`（Node 环境） |
 | 在 Worker / 无盘环境做 RAG | `knowledge.kb.register({ id: "docs", files: { "a.md": "..." } })` 或 `content: "..."` |
-| 多实体 `.md` 目录（餐厅/产品，支持二级嵌套防串店） | `ai.knowledge.kb.registerGroups({ path, prefix, depth: 2, watch: true })` + `autoRoute: true` |
+| 多实体/多对象独立 `.md` 目录（支持二级嵌套防串库） | `ai.knowledge.kb.registerGroups({ path, prefix, depth: 2, watch: true })` + `autoRoute: true` |
+| 命中单个小文档 KB 时直接注入全文（免切块、防漏召回） | `mode: "full"` + `autoRoute: true`（建议配 `includeTOC: false` 并留足 `maxTokens`） |
 | 弱模型（如 30B 关思考）不用预注入稳调知识库 Tool | `ai.knowledge.createTool({ autoRoute: true })`（内置拒答自动重试 1 次；必查场景可传首轮 `toolChoice: { name: "query_knowledge" }`） |
 | 全英文知识库 + 非英语提问一键配置 | `...createCrossLingualPreset({ provider, glossary })` |
 | 跨会话记住用户偏好/事实（默认后台 `async` 稳存 + 多租户隔离） | `ai.session({ ..., memory: true \| string[] \| SessionMemoryOptions })` |
@@ -100,6 +101,13 @@ pnpm add git+https://github.com/xzsean666/AI-Session-NodeJS.git
 12. **长会话注意调大 `maxContextTokens`**：默认 `4096` 偏小，使用 128k–200k 上下文模型时建议在 `contextOptions.maxContextTokens` 中显式调大。
 13. **`createTool()` 不重复返回正文 `chunks`**：返回结构为 `{ matchedKbs, matchedTags, injectedTokens, context, sources }`，其中 `sources` 仅含元数据（`pool` / `sourceId` / `docId` / `heading` / `score`），正文只在 `context` 中出现一次。
 14. **强制 `toolChoice` 不会死循环 + 弱模型拒答自动重试**：`session.chat()` / `stream()` 仅在第 0 轮应用强制 `toolChoice`（`"required"` 或 `{ name }`），第 1 轮起自动切回 `"auto"`；挂载单个只读 `ai.knowledge.createTool()` 且 `toolChoice` 为 `"auto"`/未传时，若模型在 `session.chat()` 未调工具却回复“无法查看/没有权限”等拒答话术，SDK 自动丢弃该拒答并强制重试 1 次调工具（流式 `stream()` 边吐字无法撤回，弱模型建议显式传首轮 `toolChoice: { name: "query_knowledge" }`）。
+15. **`mode: "full"`、预算跳过与路由规模边界**：
+    - `mode: "full"` **按单个已命中的 KB 生效**（不会加载未命中的其他 KB），跳过切块与 FTS5/词法检索，直接注入该 KB 全文；使用 `registerGroups` + `autoRoute` 时仅注入路由命中的那 1–2 个 KB。
+    - `buildContext()` 中若单个 chunk（尤其是 `mode: "full"` 整份文档）的 token 数超过 `maxTokens`，会被**整块跳过而非截断**，请确保预算大于目标文档体积（并同步调大 `contextOptions.maxContextTokens`）。
+    - `autoRoute` 的可选 `routerProvider`（LLM 兜底路由）仅在候选 KB 数量 `<= 40` 时生效；超过 40 个 KB 时返回空，请依赖规范的 `id` / `group` / `title` / `aliases` 确定性路由，或在业务层先缩小候选集再传入。
+16. **异步知识库适配器 & SQLite `trigram` 分词器**：
+    - `D1KnowledgeStore` / `PostgresKnowledgeStore` 实现的是异步接口 **`IAsyncKnowledgeStore`**，目前**不能**直接传入 `AIClientOptions.knowledge.store`（该字段与 `KnowledgeService` 要求同步 `IKnowledgeStore`）；在 D1/PostgreSQL 中使用知识库时请直接调用这两个 store 实例。
+    - `AIClient` 默认 SQLite 知识库/记忆存储使用 `tokenizer: "unicode61"`；可在 `knowledge: { tokenizer: "trigram" }` / `memory: { tokenizer: "trigram" }` 中显式开启（仅对新建表生效，增强 CJK / 代码子串匹配）。
 
 ---
 
@@ -272,6 +280,11 @@ const kbTool = ai.knowledge.createTool({
 
 无盘环境（Worker / R2 / KV / 内存）：把 `path: "./docs"` 替换为 `files: { "faq.md": "# FAQ\n..." }` 或 `content: "# 手册\n..."`。
 
+**`mode` 取值说明（粒度为单个 KB，不是全局加载）**：
+- `"rag"`（默认）：按 Markdown 标题切块并走 FTS5 / 词法（+ 可选 `vectorSearch`）检索，适合单 KB 文档较大或内容跨主题的场景。
+- `"full"`：不对该 KB 切块、跳过检索，一旦该 KB 被选中/路由命中，直接注入整份内容（配合 `autoRoute` 时不会加载其他未命中 KB）。通常可搭配 `includeTOC: false` 并确保 `maxTokens` 大于单文档体积。
+- `"skeleton"`：提取 JS/TS 代码签名与类型骨架并跳过检索，适合代码上下文注入。
+
 ### 4.6 跨会话持久记忆（Scoped Tags）
 
 ```ts
@@ -330,7 +343,7 @@ const ai = new AIClient({
 });
 
 const session = ai.session({ userId: "u1", sessionId: "s1", memory: true });
-await session.chat("我喜欢不辣的拉面，常去大阪店");
+await session.chat("我平时偏好深色主题，工作流里统一用 pnpm 和 TypeScript");
 await ai.flushMemory(); // 需要立刻查询记忆或退出进程前调用（closeAsync() 内部也会自动 flush）
 ```
 
@@ -402,6 +415,11 @@ await d1Storage.init();
 
 const pgStorage = new PostgresStorage(pgPool);
 await pgStorage.init();
+
+// 需启用 SQLite FTS5 trigram（增强 CJK / 代码子串匹配）时，可在 AIClient 中直接透传：
+// knowledge: { tokenizer: "trigram" }, memory: { tokenizer: "trigram" }
+// 注意：D1KnowledgeStore / PostgresKnowledgeStore 为异步 IAsyncKnowledgeStore，需直接调用，
+// 不能直接传给 AIClientOptions.knowledge.store（要求同步 IKnowledgeStore）。
 
 // 纯运行时无关用法（零 Node 内置模块导入）
 import { Session, OpenAICompatibleProvider, ContextManager, MemoryStorage } from "ai-session/core";
@@ -528,46 +546,56 @@ const ai = new AIClient({
 });
 ```
 
-### 4.12 多实体目录自动挂载 + 智能实体路由（如多餐厅 / 多产品 Markdown）
+### 4.12 多实体目录自动挂载 + 智能实体路由（独立隔离 KB）
 
-当目录下有很多结构相似的 `.md`（例如每家餐厅都有 `menu`、`phone`、`hours`），直接混在一个 KB 里会导致严重重叠误报。使用 `kb.registerGroups()` + `autoRoute` 可实现 3 行代码开箱即用、零串店隔离：
+当目录下有很多结构相似的 `.md`（例如多个产品、站点、租户手册、项目条目等，彼此包含相似的通用章节标题），直接混在同一个 KB 里容易出现词法误命中与跨对象串扰。使用 `kb.registerGroups()` + `autoRoute` 可将每个对象挂载为物理隔离的独立 KB，并在每轮对话中只加载命中的那 1–2 个 KB：
+
+#### `mode: "rag"` vs `mode: "full"` 怎么选（均仅作用于命中的 KB）
+
+| 单对象文档特征 | 推荐 `mode` | 特点与建议配置 |
+| :--- | :--- | :--- |
+| 单份 `.md` 较小（例如数百～数千字），希望完整理解上下文 | `"full"` | 命中目标 KB 后跳过切块与检索，直接注入该 KB 全文，规避同义词/口语问法及分词漏召回；建议 `includeTOC: false` 并确保 `maxTokens` ≥ 单份文档 token 数 |
+| 单份 `.md` 较大，或包含大量无关章节 | `"rag"`（默认） | 仅注入目标 KB 内检索命中的段落，控制 token 消耗；非英语/同义查询建议搭配 `transformQuery` 或 `vectorSearch` |
 
 ```ts
 import { AIClient, createCrossLingualPreset } from "ai-session";
 
-// 一键开启跨语言预设（知识库 + 持久记忆共享同一个 createQueryExpander）
+// 可选：一键开启跨语言预设（知识库 + 持久记忆共享同一个 createQueryExpander）
 const ai = new AIClient({
   provider,
   ...createCrossLingualPreset({
     provider: fastProvider, // 可复用同一个 provider（reasoning: false）
-    glossary: { "返金": ["refund", "return policy"], "メニュー": ["menu"] },
+    glossary: { "返金": ["refund", "return policy"], "退款": ["refund", "return policy"] },
   }),
 });
 
-// 自动发现子目录和/或独立 .md 文件，每个实体挂载为独立物理隔离 KB
+// 自动发现子目录和/或独立 .md 文件，每个对象挂载为独立物理隔离 KB
 // 自动读取 frontmatter（title / description / aliases）或首行 # 标题；watch: true 支持热增删改
 await ai.knowledge.kb.registerGroups({
-  path: "./data/restaurants",
-  prefix: "rest-",
+  path: "./data/entities",
+  prefix: "ent-",
   layout: "auto", // "auto" | "subdirs" | "files"
-  depth: 2, // 支持二级嵌套如 tokyo/sushi-zen/ 或 osaka/sushi-zen/（自动写入 [group: tokyo]）
+  depth: 2,       // 支持二级嵌套如 group-a/item-alpha/ 或 group-b/item-alpha/（自动写入 [group: group-a]）
+  mode: "full",   // "full"（命中后给该对象全文）| "rag"（命中后在该对象内切块检索，默认）
   watch: true,
 });
 
-// 方式 A：预注入 + 自动路由（1 次主模型调用，100% 不漏查、0 串店）
+// 方式 A：预注入 + 自动路由（1 次主模型调用，不漏查、只注入命中的 KB）
 const session = ai.session({
   userId: "u1",
   sessionId: "s1",
   system: "Always answer in the user's current language.",
   knowledge: {
-    autoRoute: true, // 也可传 { maxKbs: 2, routerProvider: fastProvider, fallbackToAll: false }
+    autoRoute: { maxKbs: 1 }, // 同名多分支/对比场景可设 maxKbs: 2；也支持 routerProvider 做兜底
+    includeTOC: false,        // mode: "full" 时通常无需额外目录摘要
+    maxTokens: 4000,          // 须大于单份目标文档 token 数，否则该文档会被整块跳过
   },
 });
 
-// 方式 B：弱模型稳定 Tool 调用（推荐不用预注入：隐藏大 enum + 工具内自动路由 + 强描述引导 + 拒答自动重试 1 次）
+// 方式 B：弱模型稳定 Tool 调用（按需查询：隐藏大 enum + 工具内自动路由 + 强描述引导 + 拒答自动重试 1 次）
 const smartTool = ai.knowledge.createTool({
   name: "query_knowledge",
-  autoRoute: { maxKbs: 2 }, // 有同名连锁分店时建议 maxKbs: 2，避免只猜错一家
+  autoRoute: { maxKbs: 2 },
 });
 const toolSession = ai.session({
   userId: "u1",
@@ -576,12 +604,15 @@ const toolSession = ai.session({
   tools: [smartTool],
 });
 // 未传 toolChoice 时遇拒答自动重试 1 次；必查场景也可显式强制首轮，第 2 轮自动切回 "auto" 防死循环
-await toolSession.chat("tokyo sushi zen phone?", {
+await toolSession.chat("group-a item-alpha specs?", {
   toolChoice: { name: "query_knowledge" },
 });
 ```
 
-> **多语言别名提示**：如果文件夹名是英文（如 `tokyo/`、`osaka/`），而用户会用中文/日文提问，请在对应 `.md` 的 frontmatter `aliases` 或 `description` 中补上中文/日文城市名和店名（如 `aliases: [寿司禅, すし禅, 东京寿司禅]`），即可 0ms 精确锁店。
+> **使用边界与最佳实践**：
+> - **多语言别名**：若目录名/文件名是英文（如 `region-a/`），而用户可能用其他语言提问，请在对应 `.md` 的 frontmatter `aliases` 或 `description` 中补充多语言名称/别名，确定性路由即可 0ms 精确命中。
+> - **规模边界**：确定性路由（`id` / `group` / `title` / `aliases`）在内存内匹配，不会把 KB 列表塞进模型；可选的 LLM 兜底路由 `routerProvider` 仅在候选 KB 数 `<= 40` 时生效（超过 40 直接返回空）。
+> - **职责划分**：`autoRoute` 负责“根据对话定位已知对象并隔离加载（含追问历史延续）”；若业务还需要“按多属性/条件从大量对象中筛选候选集”，建议额外挂载一个查询业务数据库/索引的独立 Tool，先筛选出目标 ID 再交由知识库加载详情。
 
 ---
 

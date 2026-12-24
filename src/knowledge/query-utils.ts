@@ -1,10 +1,26 @@
 import { extractTextFromContent } from "../types/message.js";
 import type { KnowledgeChunkRecord, ScoredKnowledgeChunk } from "../types/knowledge.js";
 
-const CJK_RE = /[\u4e00-\u9fa5]/;
+const HAN_RUN_RE = /[\u4e00-\u9fa5]+/g;
+const KATAKANA_RUN_RE = /[\u30a0-\u30ff]+/g;
+
+function addScriptNgrams(termSet: Set<string>, runs: string[] | null, keepWholeMaxLen: number): void {
+  if (!runs) return;
+  for (const run of runs) {
+    if (run.length >= 2 && run.length <= keepWholeMaxLen) {
+      termSet.add(run);
+    }
+    for (let i = 0; i < run.length - 1; i++) {
+      termSet.add(run.slice(i, i + 2));
+      if (i < run.length - 2) {
+        termSet.add(run.slice(i, i + 3));
+      }
+    }
+  }
+}
 
 /**
- * Extracts normalized lexical search terms from a query string, including CJK 2-grams/3-grams.
+ * Extracts normalized lexical search terms from a query string, including Han/Katakana runs and 2-grams/3-grams.
  */
 export function extractKnowledgeQueryTerms(rawQuery: string): string[] {
   const normalized = rawQuery.toLowerCase().trim();
@@ -20,17 +36,9 @@ export function extractKnowledgeQueryTerms(rawQuery: string): string[] {
   const termSet = new Set<string>(rawTerms);
 
   for (const term of rawTerms) {
-    if (CJK_RE.test(term)) {
-      if (term.length >= 2 && term.length <= 6) {
-        termSet.add(term);
-      }
-      for (let i = 0; i < term.length - 1; i++) {
-        termSet.add(term.slice(i, i + 2));
-        if (i < term.length - 2) {
-          termSet.add(term.slice(i, i + 3));
-        }
-      }
-    }
+    // Split Han and Katakana runs separately so Japanese hiragana particles do not pollute n-grams
+    addScriptNgrams(termSet, term.match(HAN_RUN_RE), 6);
+    addScriptNgrams(termSet, term.match(KATAKANA_RUN_RE), 12);
   }
 
   return Array.from(termSet);

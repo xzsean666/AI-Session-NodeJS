@@ -462,6 +462,8 @@ export interface MemoryConfig {
   enabled?: boolean;
   /** Optional standalone SQLite path for memories. When omitted, shares `SQLiteStorage` database. */
   memoryDbPath?: string;
+  /** Optional SQLite FTS5 tokenizer (`"unicode61"` default, or `"trigram"` for CJK/code substring matching). */
+  tokenizer?: "unicode61" | "trigram";
   /** Custom `IMemoryStorage` adapter (overrides default SQLite/InMemory storage). */
   storage?: import("../storage/memory-storage-interface.js").IMemoryStorage;
   /** Extraction mode (default: 'async'; automatically reuses client `provider` when `extractProvider` is omitted). */

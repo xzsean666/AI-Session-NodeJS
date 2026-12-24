@@ -613,5 +613,23 @@ export function calculateDiscount(price: number, role: UserRole): number {
 
       store.close();
     });
+
+    it("matches Japanese Han/Katakana queries with attached hiragana particles", async () => {
+      const store = new SQLiteKnowledgeStore({ dbPath: ":memory:" });
+      const svc = new KnowledgeService(store);
+      await svc.kb.register({
+        id: "ja-kb",
+        content: "# Guide\n## Menu\n醤油ラーメンと餃子セット 1200円\n## Hours\n11:00-22:00",
+      });
+
+      const hits = await svc.kb.search({
+        kbs: ["ja-kb"],
+        query: "ラーメンのメニューを教えてください",
+      });
+      expect(hits.length).toBeGreaterThan(0);
+      expect(hits[0].content).toContain("醤油ラーメン");
+
+      store.close();
+    });
   });
 });

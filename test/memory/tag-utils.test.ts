@@ -191,6 +191,15 @@ describe("tag-utils", () => {
       expect(extractQueryKeywords("我")).toEqual([]);
       expect(extractQueryKeywords("人工智能大模型检索增强生成系统优化架构设计方案", { maxCount: 6 })).toHaveLength(6);
 
+      // Japanese Han + Katakana runs & stopwords
+      expect(isStopword("です")).toBe(true);
+      expect(isStopword("お願いします")).toBe(true);
+      const jaKws = extractQueryKeywords("ラーメンのメニューを予約したいです");
+      expect(jaKws).toContain("ラーメン");
+      expect(jaKws).toContain("メニュー");
+      expect(jaKws).toContain("予約");
+      expect(jaKws).not.toContain("です");
+
       // Similarity edge cases
       expect(computeKeywordJaccard([], [])).toBe(1);
       expect(computeKeywordJaccard(["a"], [])).toBe(0);

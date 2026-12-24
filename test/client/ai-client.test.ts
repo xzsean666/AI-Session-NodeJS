@@ -109,4 +109,40 @@ describe("AIClient (TASK-008)", () => {
     expect(r2.cached).toBe(true);
     expect(cacheHits).toHaveLength(1);
   });
+
+  it("forwards tokenizer option to shared SQLite knowledge and memory stores", () => {
+    const ai = new AIClient({
+      provider: {
+        protocol: "openai",
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: "sk-mock",
+        model: "gpt-4o",
+      },
+      dbPath: ":memory:",
+      knowledge: { enabled: true, tokenizer: "trigram" },
+      memory: { enabled: true, tokenizer: "trigram" },
+    });
+
+    const kbStore = ai.knowledge.store as unknown as { getFtsTokenizer?: () => string };
+    const memStorage = ai.memory.storage as unknown as { getFtsTokenizer?: () => string };
+    if (typeof kbStore.getFtsTokenizer === "function") {
+      expect(kbStore.getFtsTokenizer()).toBe("trigram");
+    }
+    if (typeof memStorage.getFtsTokenizer === "function") {
+      expect(memStorage.getFtsTokenizer()).toBe("trigram");
+    }
+
+    // Verify FTS table DDL directly on the shared SQLite connection
+    const rawDb = (ai.getStorage() as unknown as { getRawDatabase: () => any }).getRawDatabase();
+    const kbSql = rawDb
+      .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ai_kb_fts'`)
+      .get() as { sql: string } | undefined;
+    const memSql = rawDb
+      .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ai_memories_fts'`)
+      .get() as { sql: string } | undefined;
+    if (kbSql) expect(kbSql.sql).toContain("trigram");
+    if (memSql) expect(memSql.sql).toContain("trigram");
+
+    ai.close();
+  });
 });

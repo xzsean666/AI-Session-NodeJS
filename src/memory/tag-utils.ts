@@ -28,6 +28,10 @@ const STOPWORDS = new Set<string>([
   "怎么", "为什么", "一下", "一点", "一些", "非常", "真的", "觉得", "可能", "应该",
   "需要", "知道", "告诉", "请问", "谢谢", "你好", "您好", "好的", "收到", "明白",
   "嗯嗯", "哈哈", "哦哦", "啊啊",
+  // Japanese common stopwords
+  "です", "ます", "した", "する", "いる", "ある", "これ", "それ", "あれ", "この",
+  "その", "あの", "ここ", "そこ", "こと", "もの", "ため", "から", "まで", "より",
+  "でも", "また", "とても", "ない", "ください", "お願いします", "ありがとう",
 ]);
 
 /**
@@ -266,10 +270,36 @@ export function normalizeKeywords(
   return result;
 }
 
-const CJK_RE = /[\u4e00-\u9fa5]/;
+const HAN_RUN_RE = /[\u4e00-\u9fa5]+/g;
+const KATAKANA_RUN_RE = /[\u30a0-\u30ff]+/g;
+
+function pushRunNgrams(
+  candidates: string[],
+  runs: string[] | null,
+  maxLength: number
+): void {
+  if (!runs) return;
+  for (const run of runs) {
+    if (run.length >= 2 && run.length <= maxLength && !STOPWORDS.has(run)) {
+      candidates.push(run);
+    }
+    for (let i = 0; i <= run.length - 2; i++) {
+      const bi = run.slice(i, i + 2);
+      if (!STOPWORDS.has(bi)) {
+        candidates.push(bi);
+      }
+      if (i <= run.length - 3) {
+        const tri = run.slice(i, i + 3);
+        if (!STOPWORDS.has(tri)) {
+          candidates.push(tri);
+        }
+      }
+    }
+  }
+}
 
 /**
- * Extracts normalized search keywords (including CJK 2-grams/3-grams and technical identifiers)
+ * Extracts normalized search keywords (including Han/Katakana runs, 2-grams/3-grams, and technical identifiers)
  * from a natural-language query string.
  */
 export function extractQueryKeywords(
@@ -299,27 +329,9 @@ export function extractQueryKeywords(
       candidates.push(tok);
     }
 
-    // Generate CJK n-grams for Chinese runs (solves 2-char word recall without external segmenters)
-    if (CJK_RE.test(tok)) {
-      const cjkRuns = tok.match(/[\u4e00-\u9fa5]+/g) ?? [];
-      for (const run of cjkRuns) {
-        if (run.length >= 2 && run.length <= maxLength && !STOPWORDS.has(run)) {
-          candidates.push(run);
-        }
-        for (let i = 0; i <= run.length - 2; i++) {
-          const bi = run.slice(i, i + 2);
-          if (!STOPWORDS.has(bi)) {
-            candidates.push(bi);
-          }
-          if (i <= run.length - 3) {
-            const tri = run.slice(i, i + 3);
-            if (!STOPWORDS.has(tri)) {
-              candidates.push(tri);
-            }
-          }
-        }
-      }
-    }
+    // Split Han and Katakana runs separately so Japanese hiragana particles do not pollute n-grams
+    pushRunNgrams(candidates, tok.match(HAN_RUN_RE), maxLength);
+    pushRunNgrams(candidates, tok.match(KATAKANA_RUN_RE), maxLength);
   }
 
   return normalizeKeywords(candidates, { minLength, maxLength, maxCount });
