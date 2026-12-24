@@ -411,6 +411,14 @@ console.log(reply.content, reply.toolRounds);
 await ai.closeAsync();
 ```
 
+**封装自定义 `ToolSpec` 的实用建议：**
+- **密钥放闭包里，不进 `parameters`**：API Key、Token 等凭证由工厂函数传入并在 `execute` 闭包内读取，绝不要暴露在 JSON Schema 中让模型传参。
+- **透传 `context.signal`**：内部调用 `fetch` 等异步 IO 时务必传入 `signal: context.signal`，确保 `toolTimeoutMs` 和请求取消能真正中断底层请求。
+- **裁剪返回体、控制 Token**：外部 API 返回往往很臃肿，只提取模型真正需要的字段（有 FieldMask 的接口尽量指定最小字段集以控费）。
+- **校验并钳制模型传参**：`execute` 入口校验必填字符串并限制分页/`limit` 上下限；失败时直接 `throw new Error(...)`，SDK 会自动序列化为 `{ error }` 回传给模型自恢复。
+- **写清 `description` 与多源 `prefix`**：清晰描述“何时调用、返回什么”能显著提升模型自主调用准确率；接入多个 MCP 且可能重名时，建议配置 `prefix` 区分来源。
+- **注意副作用边界**：含写操作/计费副作用的工具尽量挂在特定 `Session`（或配合 `inheritClientTools: false`），避免无意暴露给全部会话。
+
 ### 4.8 结构化 JSON 输出（`chatJson`）
 
 ```ts
