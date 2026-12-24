@@ -463,7 +463,10 @@ describe("Smart Knowledge Groups, Entity Routing & Cross-Lingual Preset", () => 
     });
 
     // Untranslated Japanese query misses raw group name "tokyo" -> fallback calls transformQuery ONCE and reuses result
-    const resJa = (await tool.execute!({ query: "東京 ichiran 営業時間" })) as {
+    const resJa = (await tool.execute!(
+      { query: "東京 ichiran 営業時間" },
+      { callId: "c-ja-1", toolName: "query_knowledge", userId: "u1", sessionId: "s1" }
+    )) as {
       matchedKbs: string[];
       context: string;
     };
@@ -472,7 +475,10 @@ describe("Smart Knowledge Groups, Entity Routing & Cross-Lingual Preset", () => 
     expect(transformCalls).toBe(1);
 
     // Already-English query from model hits immediately without extra routing fallback call
-    const resEn = (await tool.execute!({ query: "osaka ichiran hours" })) as {
+    const resEn = (await tool.execute!(
+      { query: "osaka ichiran hours" },
+      { callId: "c-en-1", toolName: "query_knowledge", userId: "u1", sessionId: "s1" }
+    )) as {
       matchedKbs: string[];
       context: string;
     };

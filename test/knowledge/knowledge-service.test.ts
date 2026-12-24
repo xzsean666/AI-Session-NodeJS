@@ -503,7 +503,10 @@ export function calculateDiscount(price: number, role: UserRole): number {
       });
       expect(tool.description).toContain("cross-lingual");
       expect(tool.description).toContain("retry once");
-      const toolRes = (await tool.execute({ query: "返金" })) as {
+      const toolRes = (await tool.execute!(
+        { query: "返金" },
+        { callId: "c-xl-1", toolName: "query_knowledge", userId: "u1", sessionId: "s1" }
+      )) as {
         context: string;
         sources: Array<{ docId: string; content?: string }>;
       };
