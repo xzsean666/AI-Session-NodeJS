@@ -11,8 +11,8 @@
 
 | Entrypoint | Source | Node Built-ins | Key Exports |
 | --- | --- | --- | --- |
-| `ai-session` | `src/index.ts` | `node:sqlite`, `node:fs`, `node:path`, `node:module`, `node:crypto` | Everything below + `AIClient`, `SQLiteStorage`, `SQLiteKnowledgeStore`, `SQLiteMemoryStorage`, `nodeKnowledgeFsAdapter`, `nodeMemoryFsMirrorAdapter` (auto-registers both Node FS adapters) |
-| `ai-session/core` | `src/core.ts` | **NONE** | `VERSION`, all types/errors (incl. `types/knowledge`), `MemoryStorage`, `CachedStorage`, `RedisStorage`, `D1Storage`, `D1MemoryStorage`, `D1KnowledgeStore`, `PostgresStorage`, `PostgresMemoryStorage`, `PostgresKnowledgeStore`, `IAsyncKnowledgeStore`, `InMemoryMemoryStorage`, `InMemoryKnowledgeStore`, `IKnowledgeStore`, `KnowledgeService`, `MemoryManager` + `computeMemoryContentHash` + `MemoryFsMirrorAdapter` type + pure memory modules (`tag-utils`, `memory-stream-filter`, `memory-extractor`, `memory-retriever`), pure knowledge helpers (`chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`, `query-utils`), all providers (`OpenAICompatibleProvider` incl. `apiMode: "responses"`, `AnthropicProvider`, `GeminiProvider`, `LoadBalancedProvider`, `normalizeEndpointTargets`) + multimodal helpers (`parseDataUrl`, `bytesToBase64`, `createImagePart`, `createDocumentPart`, `createAudioPart`), zero-dependency MCP adapter (`fromMcpClient`), `ResponseCache` + `CachedProvider`, `ContextManager` + `pruneHistoricalImages` + `defaultTokenEstimator` + `summarizeConversation`, `Session`, `session-helpers`, `SessionStream` |
+| `ai-session` | `src/index.ts` | `node:sqlite`, `node:fs`, `node:path`, `node:module`, `node:crypto`, `node:child_process` | Everything below + `AIClient`, `SQLiteStorage`, `SQLiteKnowledgeStore`, `SQLiteMemoryStorage`, `nodeKnowledgeFsAdapter`, `nodeMemoryFsMirrorAdapter` (auto-registers both Node FS adapters), `createStdioMcpClient` |
+| `ai-session/core` | `src/core.ts` | **NONE** | `VERSION`, all types/errors (incl. `types/knowledge`), `MemoryStorage`, `CachedStorage`, `RedisStorage`, `D1Storage`, `D1MemoryStorage`, `D1KnowledgeStore`, `PostgresStorage`, `PostgresMemoryStorage`, `PostgresKnowledgeStore`, `IAsyncKnowledgeStore`, `InMemoryMemoryStorage`, `InMemoryKnowledgeStore`, `IKnowledgeStore`, `KnowledgeService`, `MemoryManager` + `computeMemoryContentHash` + `MemoryFsMirrorAdapter` type + pure memory modules (`tag-utils`, `memory-stream-filter`, `memory-extractor`, `memory-retriever`), pure knowledge helpers (`chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`, `query-utils`), all providers (`OpenAICompatibleProvider` incl. `apiMode: "responses"`, `AnthropicProvider`, `GeminiProvider`, `LoadBalancedProvider`, `normalizeEndpointTargets`) + multimodal helpers (`parseDataUrl`, `bytesToBase64`, `createImagePart`, `createDocumentPart`, `createAudioPart`), zero-dependency MCP adapter & registry (`fromMcpClient`, `createHttpMcpClient`, `ToolRegistry`, `mergeToolSpecs`), `ResponseCache` + `CachedProvider`, `ContextManager` + `pruneHistoricalImages` + `defaultTokenEstimator` + `summarizeConversation`, `Session`, `session-helpers`, `SessionStream` |
 
 Constraints:
 - `engines.node`: `>=20.0.0`
@@ -20,7 +20,7 @@ Constraints:
 - Zero runtime dependencies.
 - `AIClient` logs a warning (`logger.warn`) and falls back to `MemoryStorage` / `InMemoryKnowledgeStore` / `InMemoryMemoryStorage` if `SQLiteStorage` initialization fails (e.g. Edge runtimes).
 - npm package excludes `dist/**/*.map` (`"files": ["dist", "!dist/**/*.map"]`) to keep install size minimal.
-- `ai-session/core` does **not** export `AIClient`, `SQLiteStorage`, `SQLiteKnowledgeStore`, `SQLiteMemoryStorage`, `nodeKnowledgeFsAdapter`, or `nodeMemoryFsMirrorAdapter`.
+- `ai-session/core` does **not** export `AIClient`, `SQLiteStorage`, `SQLiteKnowledgeStore`, `SQLiteMemoryStorage`, `nodeKnowledgeFsAdapter`, `nodeMemoryFsMirrorAdapter`, or `createStdioMcpClient`.
 
 ---
 
@@ -59,6 +59,9 @@ interface AIClientOptions {
   cacheControl?: boolean;                  // default explicit prompt caching breakpoints (system + tools)
   memory?: boolean | MemoryConfig;         // default: disabled until enabled or ai.memory accessed
   knowledge?: boolean | KnowledgeConfig;   // default: lazy dual-pool KnowledgeService sharing SQLite DB
+  tools?: ToolSpec[];                      // registered immediately on client.tools
+  mcp?: McpRegistration[];                 // queued for lazy connect on first turn (or await client.tools.ready())
+  mcpInitPolicy?: "throw" | "warn";        // default: "throw" ("warn" degrades gracefully; retry via retryFailedMcp())
   hooks?: AIClientHooks;                   // fail-open
   logger?: Logger;                         // silent by default
 }
@@ -66,11 +69,12 @@ interface AIClientOptions {
 
 Methods:
 - `session(options: SessionOptions): Session`
-- `loadSession(userId, sessionId, options?: Pick<SessionOptions, "reasoning" | "system" | "knowledge" | "memory" | "pinSession" | "tools" | "maxToolRounds" | "optimisticLocking" | "persistToolsOnError" | "hooks" | "logger">): Promise<Session | null>` (pre-hydrates loaded `SessionData` to avoid a duplicate read)
+- `loadSession(userId, sessionId, options?: Pick<SessionOptions, "reasoning" | "system" | "knowledge" | "memory" | "pinSession" | "tools" | "inheritClientTools" | "maxToolRounds" | "optimisticLocking" | "persistToolsOnError" | "hooks" | "logger">): Promise<Session | null>` (pre-hydrates loaded `SessionData` to avoid a duplicate read)
 - `listSessions(userId, options?: ListSessionsOptions): Promise<SessionData[]>`
 - `deleteSession(userId, sessionId): Promise<boolean>` (also unpins session in `LoadBalancedProvider`)
 - `get memory(): MemoryManager` (lazy init; shares `SQLiteStorage` DB when available)
 - `get knowledge(): KnowledgeService` (lazy init; unwraps `CachedStorage`, shares `SQLiteStorage` DB via physically isolated `ai_kb_*` / `ai_tag_kb_*` tables)
+- `get tools(): ToolRegistry` (client-wide registry for custom `ToolSpec`s and remote Streamable HTTP MCP servers; inherited by sessions unless `inheritClientTools: false`; closed automatically by `close()` / `closeAsync()`)
 - `buildExternalContext(options: ExternalContextOptions): Promise<ExternalContextResult>` (generic helper combining knowledge + memory for any external loop)
 - `flushMemory(): Promise<void>`
 - `getHealth(): Promise<AIClientHealth>`
@@ -96,6 +100,7 @@ interface SessionOptions {
   reasoning?: ReasoningSetting;
   memory?: boolean | string[] | SessionMemoryOptions;
   tools?: ToolSpec[];                      // ToolDefinition & { execute?: ToolHandler }
+  inheritClientTools?: boolean;            // default: true (merges client.tools + session tools by name)
   maxToolRounds?: number;                  // default: 5
   parallelToolCalls?: boolean;             // default: true (results always appended in call order)
   toolTimeoutMs?: number;                  // optional per-tool execution timeout
@@ -335,7 +340,7 @@ Custom persistence: implement `IMemoryStorage` (`src/storage/memory-storage-inte
 - `tokenEstimator`: `defaultTokenEstimator`
 - `compactPrompt`: optional custom summary template
 - `keepRecentImageMessages`: optional cap preserving full image payloads only on the most recent N image-bearing messages in projected requests (older images replaced with `omittedImagePlaceholder`, default `"[image omitted from earlier turn]"`, without mutating persisted history).
-- Standalone helpers (both `ai-session` and `ai-session/core`): `pruneHistoricalImages`, `fromMcpClient` (zero-dependency duck-typed MCP client adapter), `parseDataUrl`, `bytesToBase64`, `createImagePart`, `createDocumentPart`, `createAudioPart`.
+- Standalone helpers (both `ai-session` and `ai-session/core`): `pruneHistoricalImages`, `fromMcpClient` (zero-dependency duck-typed MCP client adapter; forwards optional `{ signal }` as 2nd arg to `callTool` when present), `createHttpMcpClient` (zero-dep universal MCP Streamable HTTP client with `initialize`, `Mcp-Session-Id` tracking + 404 re-init, `closeEpoch` race guard, SSE + JSON responses with full-body timeout/signal enforcement & UTF-8 flush, `nextCursor` pagination, `apiKey`/`apiKeyHeader`/`headers`, `DELETE` close), `ToolRegistry` (`add`, `addMany`, `addMcp` with atomic swap & orphaned-source auto-close, `queueMcp`, `ready`, `retryFailedMcp`, `mcpInitPolicy: "throw" | "warn"`, `has`, `get`, `remove`, `removeSource`, `list`, `getSourceIds`, `getStats`, `getTools`, `clear`, `close`), `mergeToolSpecs`, `parseDataUrl`, `bytesToBase64`, `createImagePart`, `createDocumentPart`, `createAudioPart`. Node-only (`ai-session`): `createStdioMcpClient` (zero-dep line-delimited JSON-RPC 2.0 subprocess MCP client).
 - `SessionContextBuilder.buildContext(session, provider, options?: { signal?: AbortSignal; reservedSystemTokens?: number })` deducts reserved system tokens (KB + inline instruction + retrieved memory) and forwards `AbortSignal` to `summarizeConversation()` (with input truncation & default `maxTokens: 1024`).
 - Incremental cursor fields on `SessionData`: `compactedMessageCount`, `lastCompactedMessageId`. Never splits `assistant(toolCalls)` / `role: "tool"` pairs during **both** compaction cursor selection and backwards token-budget truncation (drops oversized leading tool groups rather than exceeding `availableTokenBudget`, and strips leading corrupted orphan `role: "tool"` messages).
 
@@ -355,7 +360,7 @@ Custom persistence: implement `IMemoryStorage` (`src/storage/memory-storage-inte
 
 `Logger`: `{ debug?, info?, warn?, error? }` (compatible with `console`, `pino`, `winston`).
 
-`AIClientHealth`: `{ ok, provider: { protocol, loadBalancer? }, cache?, storage: { type, cachedSessions?, schemaVersion? }, knowledge?: { enabled, kb?, tag? }, memory?: { enabled, totalMemories?, activeMemories?, tagCount? }, timestamp }`.
+`AIClientHealth`: `{ ok, provider: { protocol, loadBalancer? }, cache?, storage: { type, cachedSessions?, schemaVersion? }, knowledge?: { enabled, kb?, tag? }, memory?: { enabled, totalMemories?, activeMemories?, tagCount? }, tools?: { count, sources, pendingMcp, failedMcp }, timestamp }`.
 
 ### 8.2 Error Hierarchy (`src/types/errors.ts`)
 ```text

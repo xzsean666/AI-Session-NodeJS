@@ -25,7 +25,10 @@ export interface McpToolCallResult {
  */
 export interface McpLikeClient {
   listTools(): Promise<{ tools: McpToolDefinition[] }>;
-  callTool(params: { name: string; arguments?: Record<string, unknown> }): Promise<McpToolCallResult>;
+  callTool(
+    params: { name: string; arguments?: Record<string, unknown> },
+    options?: { signal?: AbortSignal }
+  ): Promise<McpToolCallResult>;
 }
 
 export interface McpAdapterOptions {
@@ -149,8 +152,11 @@ export async function fromMcpClient(
       description: tool.description,
       parameters: tool.inputSchema,
       execute: async (args, context) => {
+        const callPromise = context.signal
+          ? client.callTool({ name: originalName, arguments: args }, { signal: context.signal })
+          : client.callTool({ name: originalName, arguments: args });
         const result = await callWithTimeout(
-          client.callTool({ name: originalName, arguments: args }),
+          callPromise,
           options?.timeoutMs,
           originalName,
           context.signal

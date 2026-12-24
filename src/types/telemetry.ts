@@ -204,6 +204,12 @@ export interface AIClientHealth {
     activeMemories?: number;
     tagCount?: number;
   };
+  tools?: {
+    count: number;
+    sources: string[];
+    pendingMcp: number;
+    failedMcp: number;
+  };
   timestamp: number;
 }
 

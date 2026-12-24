@@ -73,6 +73,7 @@ pnpm add git+https://github.com/xzsean666/AI-Session-NodeJS.git
 | 跨会话记住用户偏好/事实（默认后台 `async` 稳存 + 多租户隔离） | `ai.session({ ..., memory: true \| string[] \| SessionMemoryOptions })` |
 | 强模型想省掉后台提取调用（单次调用内联提取） | `memory: { enabled: true, extractMode: "inline" }` |
 | 让模型自动调用本地函数 | `tools: [{ name, description, parameters, execute }]` + `session.chat(...)` |
+| 跨多个会话/项目统一挂载本地工具、任意远程 HTTP MCP 或本地 stdio MCP | `new AIClient({ tools, mcp: [{ id, url, apiKey, apiKeyHeader, headers }], mcpInitPolicy })` 或 `await ai.tools.addMcp(...)`（Node 本地子进程可用 `createStdioMcpClient`） |
 | 稳定拿到结构化 JSON 对象 | `session.chatJson<T>(prompt, { schema, validate, maxParseRetries })` |
 | 接 Redis / Cloudflare D1 / PostgreSQL | 注入 `new RedisStorage(...)` / `new D1Storage(...)` / `new PostgresStorage(...)` |
 | 热点会话提速 / 重复问答省 Token | `storageCache: true`（L1 会话缓存）、`cache: true`（响应缓存） |
@@ -90,7 +91,7 @@ pnpm add git+https://github.com/xzsean666/AI-Session-NodeJS.git
    - 用 `loadBalance.sessionAffinity`（不是 `loadBalance.pinSession`；但 `SessionOptions.pinSession` 和 `ProviderChatRequest.pinSession` 仍有效，用于单会话/单请求覆盖）
    - 用 `SessionOptions.system`（不是 `SessionOptions.systemContext`；`SessionData.systemContext` 仍是持久化数据结构里的字段名）
 3. **知识库必须通过 `client.knowledge` 与 `SessionOptions.knowledge` 配置**：`SessionOptions.system` 仅接受纯字符串系统提示词，不再接受对象形式的知识库配置。
-4. **`chatStream()` / `stream()` 默认不自动执行工具循环**：默认只有 `session.chat()` 会在工具含 `execute` 函数时自动执行多轮（默认最多 `maxToolRounds: 5`）；流式场景如需“边吐字边执行工具”，请显式传 `autoExecuteTools: true` 并监听 `chunk.toolEvent`（`type: "call" | "result"`）。另外，多轮工具调用后续轮次失败时，默认 `persistToolsOnError: true` 会保留已执行工具记录以防副作用历史丢失（纯查询场景可设 `false` 回滚）。接入 MCP 可使用零依赖适配器 `fromMcpClient(mcpClient, { include, exclude, prefix, timeoutMs })`。
+4. **`chatStream()` / `stream()` 默认不自动执行工具循环**：默认只有 `session.chat()` 会在工具含 `execute` 函数时自动执行多轮（默认最多 `maxToolRounds: 5`）；流式场景如需“边吐字边执行工具”，请显式传 `autoExecuteTools: true` 并监听 `chunk.toolEvent`（`type: "call" | "result"`）。另外，多轮工具调用后续轮次失败时，默认 `persistToolsOnError: true` 会保留已执行工具记录以防副作用历史丢失（纯查询场景可设 `false` 回滚）。接入 MCP 可使用零依赖适配器 `fromMcpClient(mcpClient, { include, exclude, prefix, timeoutMs })`、通用远程 Streamable HTTP 客户端 `createHttpMcpClient({ url, apiKey, apiKeyHeader, headers })` 或 Node 专用本地子进程客户端 `createStdioMcpClient({ command, args, env })`（仅从 `"ai-session"` 导出），统一通过 `client.tools` 管理（不内置特定厂商预设，任何远程 MCP 都只需传 URL + 认证头/API Key）；非关键 MCP 可设 `mcpInitPolicy: "warn"` 实现首轮优雅降级（后续可调用 `await ai.tools.retryFailedMcp()` 手动重试）。默认情况下 Session 会继承 `client.tools` 并与 session 级 `tools` 按名合并（如需隔离可设 `inheritClientTools: false`；单轮 `chat(msg, { tools })` 仍会覆盖当轮工具列表）。
 5. **启用持久记忆时，退出前优先 `await ai.closeAsync()`**：异步记忆提取在后台串行队列写入；同步 `ai.close()` 会取消待处理的镜像导出定时器，不会等待队列排空。单次测试/断言前可 `await session.flushMemory()` 或 `await ai.flushMemory()`。
 6. **共享记忆默认禁止写入**：`shared:*` / `org:*` / `project:*` / `team:*` 标签默认可按需读，但 `allowSharedWrite` 默认 `false`。需要写入共享记忆时必须显式设置 `allowSharedWrite: true`。
 7. **`async`（默认）与 `inline` 记忆提取取舍**：SDK 默认使用 **`extractMode: "async"`**（`AIClient` 会自动复用现有 `provider` 作为 `extractProvider`，主回复更快更干净、可命中响应缓存、对 30B 关思考模型稳定得多）。若使用 GPT / Claude / Gemini 等强模型想省掉后台那次小调用，可显式设置 `extractMode: "inline"`（`inline` 会强制 `noCache: true`）。
@@ -347,13 +348,15 @@ await session.chat("我平时偏好深色主题，工作流里统一用 pnpm 和
 await ai.flushMemory(); // 需要立刻查询记忆或退出进程前调用（closeAsync() 内部也会自动 flush）
 ```
 
-### 4.7 工具调用（Tool / Function Calling）
+### 4.7 工具调用（Tool / Function Calling）与通用 MCP 注册表
 
 ```ts
-const agent = ai.session({
-  userId: "u1",
-  sessionId: "agent_1",
-  maxToolRounds: 5,
+import { AIClient } from "ai-session";
+
+// 在 AIClient 层统一注册：本地自定义工具 + 任意远程 HTTP MCP + 自定义 MCP client（零依赖，Node 与 Worker 通用）
+const ai = new AIClient({
+  provider: { protocol: "openai", baseUrl: "...", apiKey: "...", model: "..." },
+  // 1. 本地自定义工具（同步挂载，适合任意项目自己的本地函数）
   tools: [
     {
       name: "get_weather",
@@ -366,11 +369,46 @@ const agent = ai.session({
       execute: async ({ city }) => ({ city, tempC: 22, condition: "sunny" }),
     },
   ],
+  // 2. 任意远程 Streamable HTTP MCP（首次对话自动连接；不写死任何厂商，只填 URL + 认证即可）
+  mcp: [
+    // 示例 A：Google Maps 官方远程 MCP（https://mapstools.googleapis.com/mcp）
+    {
+      id: "google-maps",
+      url: "https://mapstools.googleapis.com/mcp",
+      apiKey: process.env.GOOGLE_MAPS_API_KEY!,
+      apiKeyHeader: "X-Goog-Api-Key",
+      include: ["search_places"], // 可选：只暴露需要的工具
+    },
+    // 示例 B：任意其他远程 MCP（默认使用 Authorization: Bearer <apiKey>，也可直接传 headers）
+    // { id: "crm", url: "https://crm.example.com/mcp", apiKey: process.env.CRM_KEY, prefix: "crm_" },
+    // { id: "custom", url: "https://my-mcp.example.com/mcp", headers: { "X-Custom-Token": "..." } },
+  ],
+  // 3. 可选：非关键 MCP 失败时降级放行（默认 "throw" 快速暴露配置错误）
+  // mcpInitPolicy: "warn",
 });
 
-// chat() 自动完成：模型发起调用 → 执行 execute → 回传 role: "tool" → 返回最终答复
-const reply = await agent.chat("东京今天天气怎么样？");
+// 4. 也可以随时动态添加 / 移除（已创建的 session 下轮自动生效）
+// ai.tools.add({ name: "my_local_tool", description: "...", execute: async (args) => ({ ok: true }) });
+// await ai.tools.addMcp({ id: "my-mcp", client: existingMcpClient, prefix: "my_" });
+// Node 本地 stdio MCP 子进程（仅从 "ai-session" 导出）：
+// const stdio = createStdioMcpClient({ command: "npx", args: ["-y", "your-mcp-server"] });
+// await ai.tools.addMcp({ id: "local-stdio", client: stdio, close: () => stdio.close() });
+// await ai.tools.retryFailedMcp(); // 若开启 mcpInitPolicy: "warn"，可按需重试失败服务
+// await ai.tools.removeSource("my-mcp");
+
+const agent = ai.session({
+  userId: "u1",
+  sessionId: "agent_1",
+  maxToolRounds: 5,
+  // 默认继承 ai.tools 并与 session.tools 按名合并；不需要全局工具时传 inheritClientTools: false
+});
+
+// chat() 自动完成：模型按需发起调用 → 执行本地工具 / 远程 MCP → 回传 role: "tool" → 返回最终答复
+const reply = await agent.chat("帮我找东京涩谷评分高的拉面店，顺便查一下东京天气。");
 console.log(reply.content, reply.toolRounds);
+
+// 退出时关闭已连接的远程 MCP 会话
+await ai.closeAsync();
 ```
 
 ### 4.8 结构化 JSON 输出（`chatJson`）

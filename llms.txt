@@ -1,6 +1,6 @@
 # ai-session
 
-> Zero-dependency Node.js/TypeScript AI Session SDK with multi-provider adapters (OpenAI-compatible, Anthropic, Gemini), load balancing & session pinning, SQLite/Redis/D1/Postgres persistence, FTS5 knowledge base RAG, scoped persistent cross-session memory, tool calling, structured JSON output (`chatJson`), automatic context compaction, and a zero-Node-import `ai-session/core` entrypoint.
+> Zero-dependency Node.js/TypeScript AI Session SDK with multi-provider adapters (OpenAI-compatible, Anthropic, Gemini), load balancing & session pinning, SQLite/Redis/D1/Postgres persistence, FTS5 knowledge base RAG, scoped persistent cross-session memory, tool calling, universal ToolRegistry & MCP clients (Streamable HTTP + Node stdio + duck-typed adapter), structured JSON output (`chatJson`), automatic context compaction, and a zero-Node-import `ai-session/core` entrypoint.
 
 ## AI & Developer Documentation
 

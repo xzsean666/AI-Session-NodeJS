@@ -106,6 +106,12 @@ export interface SessionOptions {
    */
   tools?: ToolSpec[];
   /**
+   * Inherit tools registered on the parent `AIClient.tools` registry (default: `true`).
+   * Session-level `tools` are merged on top (overriding client tools with the same name).
+   * Set to `false` to isolate this session from client-wide tools/MCP servers.
+   */
+  inheritClientTools?: boolean;
+  /**
    * Maximum number of automatic tool execution rounds per `chat()` call (default: 5).
    */
   maxToolRounds?: number;

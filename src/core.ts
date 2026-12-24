@@ -60,8 +60,10 @@ export * from "./provider/gemini.js";
 export * from "./provider/load-balanced-provider.js";
 export * from "./provider/multimodal.js";
 
-// Tools (zero-dependency adapters)
+// Tools (zero-dependency adapters & registry)
 export * from "./tools/mcp-adapter.js";
+export * from "./tools/mcp-http-client.js";
+export * from "./tools/tool-registry.js";
 
 // Cache & Context
 export * from "./cache/response-cache.js";

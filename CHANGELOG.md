@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Universal `ToolRegistry` & Client-Wide Tools (`client.tools`)**: Added `AIClientOptions.tools`, `AIClientOptions.mcp`, `AIClientOptions.mcpInitPolicy` (`"throw" | "warn"`), `SessionOptions.inheritClientTools` (default `true`), `AIClientHealth.tools` (`{ count, sources, pendingMcp, failedMcp }`), and `mergeToolSpecs()`. Supports atomic source replacement, automatic cleanup of overwritten orphaned MCP sources, cross-source name-collision warnings, and `retryFailedMcp()`.
+- **Zero-Dependency Universal HTTP MCP Client (`createHttpMcpClient`)**: Vendor-neutral MCP Streamable HTTP client (exported from both `ai-session` and `ai-session/core`) with `initialize`, `Mcp-Session-Id` tracking + 404 re-init, `closeEpoch` race guard, JSON + SSE streaming responses with full-body timeout/abort enforcement and UTF-8 flush, `nextCursor` pagination, `apiKey`/`apiKeyHeader`/`headers`, redacted errors, and `DELETE` teardown.
+- **Node-Only Stdio MCP Client (`createStdioMcpClient`)**: Zero-dependency line-delimited JSON-RPC 2.0 subprocess client exported exclusively from `ai-session` (keeping `ai-session/core` free of `node:child_process`).
+- Updated `McpLikeClient.callTool` with optional `{ signal?: AbortSignal }` second parameter forwarded by `fromMcpClient()` only when present.
+
 ## 1.0.0 (2026-12-22)
 
 ### Breaking Changes (Legacy Baggage Removed)

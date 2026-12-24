@@ -16,7 +16,7 @@
 - **默认零依赖 SQLite 持久化**：基于 Node.js 原生 `node:sqlite`（Node >= 22.5），WAL 模式 + 独立 `version` 列 CAS + 级联外键 + 规范化 `ai_session_messages` + 外部内容表 FTS5 触发器（可选 `trigram` 分词）及运维辅助方法（`checkpoint`、`optimize`、`vacuum`、`pruneInactiveSessions`）。
 - **双池物理隔离知识库（`.kb` & `.tag`）**：通过 `client.knowledge` 与 `SessionOptions.knowledge` 统一管理应用级知识库（`ai_kb_*`）与多租户 Scoped Tag 知识库（`ai_tag_kb_*`），支持标题分块、代码骨架、增量同步与真 BM25 FTS5 检索。
 - **跨会话持久记忆（Scoped Tags）**：支持 `MemoryStreamFilter` 零泄漏内联提取、关键词倒排 + FTS5 BM25 双索引 RRF 融合检索、分层 Ebbinghaus 遗忘曲线、`readTags`/`writeTags` 读写隔离（默认 `allowSharedWrite: false`）与 OWASP ASI06 容器标签逃逸防护。
-- **跨 Provider 工具调用**：统一 OpenAI / Anthropic / Gemini 的 `tools`、`toolChoice`、`toolCalls`、`role: "tool"` 与 `stopReason`；支持并行保序执行（`parallelToolCalls`）、带独立 `AbortController` 的 `toolTimeoutMs`、`chatStream({ autoExecuteTools: true })` 流式工具循环与零依赖 `fromMcpClient()` 适配器。
+- **跨 Provider 工具调用与通用 MCP 注册表**：统一 OpenAI / Anthropic / Gemini 的 `tools`、`toolChoice`、`toolCalls`、`role: "tool"` 与 `stopReason`；支持并行保序执行（`parallelToolCalls`）、带独立 `AbortController` 的 `toolTimeoutMs`、`chatStream({ autoExecuteTools: true })` 流式工具循环、全局 `client.tools`（`ToolRegistry`），以及零依赖 `createHttpMcpClient()`（通用远程 Streamable HTTP MCP）、`fromMcpClient()` 和 Node 专用 `createStdioMcpClient()`。
 - **结构化 JSON 输出（`chatJson`）**：自动下发原生 `responseFormat`（OpenAI 兼容 `json_schema` / `json_object`，Gemini 自动展开 `$ref` 并清理后的 `responseSchema`），配合宽容 JSON 提取、运行时校验（兼容 Zod/Valibot）、无污染临时指令与失败自动回滚。
 - **自动上下文压缩**：基于游标的增量摘要，支持基于真实 `usage.promptTokens` 的动态 EMA 校准、历史大图自动瘦身（`keepRecentImageMessages`），完整保留工具调用配对边界。
 - **可插拔存储与纯净 Edge 入口**：内置 `SQLiteStorage`、`MemoryStorage`、`CachedStorage`、`RedisStorage`、`D1Storage`、`D1MemoryStorage` 与 `PostgresStorage`（SQLite/D1/Postgres 均已对齐独立 `version` 列 + 规范化 `*_messages`）；`ai-session/core` 零 Node 内置依赖，已直接导出 `Session`、`MemoryManager`、`KnowledgeService` 与 `D1MemoryStorage`。
@@ -179,6 +179,14 @@ const session = ai.session({
 
 const reply = await session.chat("东京天气怎么样？");
 console.log(reply.content, reply.toolRounds);
+
+// 跨项目/多会话复用：在 AIClient 层统一挂载本地工具和任意远程 HTTP MCP（或自定义 MCP client / Node 本地 stdio MCP）
+// const ai = new AIClient({
+//   provider,
+//   tools: [myLocalTool],
+//   mcp: [{ id: "remote-mcp", url: "https://example.com/mcp", apiKey: process.env.MCP_API_KEY }],
+//   mcpInitPolicy: "warn", // 可选：非关键 MCP 失败时降级放行（默认 "throw"）
+// });
 
 // chatJson：Schema 提示与失败重试不会污染持久化历史，全部失败会自动回滚
 const jsonRes = await session.chatJson<{ name: string; score: number }>(

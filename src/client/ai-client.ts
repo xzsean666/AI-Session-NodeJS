@@ -32,6 +32,8 @@ import { resolveSessionTags } from "../memory/tag-utils.js";
 import { defaultTokenEstimator } from "../context/token-estimator.js";
 import { DEFAULT_MEMORY_DEFAULTS } from "../types/memory.js";
 import { InvalidRequestError } from "../types/errors.js";
+import type { ToolSpec } from "../types/session.js";
+import { ToolRegistry, type McpInitPolicy, type McpRegistration } from "../tools/tool-registry.js";
 
 export interface AIClientOptions {
   provider: ProviderConfig | LoadBalancedProviderOptions | IProvider;
@@ -79,6 +81,22 @@ export interface AIClientOptions {
    */
   knowledge?: boolean | KnowledgeConfig;
   /**
+   * Client-wide custom tools registered immediately on `client.tools` and inherited by sessions
+   * (unless a session sets `inheritClientTools: false`).
+   */
+  tools?: ToolSpec[];
+  /**
+   * Declarative MCP server configurations (any remote Streamable HTTP `{ url, apiKey?, apiKeyHeader?, headers? }`
+   * or existing `McpLikeClient` instance).
+   * Connected lazily on first session turn (or explicitly via `await client.tools.ready()`).
+   */
+  mcp?: McpRegistration[];
+  /**
+   * Behavior when lazy initialization of declarative `mcp` servers fails on first turn.
+   * Defaults to `"throw"` (fail fast). Set `"warn"` to degrade gracefully and keep local tools/chat working.
+   */
+  mcpInitPolicy?: McpInitPolicy;
+  /**
    * Optional fail-open lifecycle hooks for observability, tracing, and metrics.
    */
   hooks?: AIClientHooks;
@@ -120,6 +138,7 @@ export class AIClient {
   private readonly logger?: Logger;
   private memoryManager?: MemoryManager;
   private knowledgeService?: KnowledgeService;
+  private readonly toolRegistry: ToolRegistry;
   private ownsMemoryStorage = false;
   private ownsKnowledgeStore = false;
 
@@ -237,6 +256,13 @@ export class AIClient {
         this.knowledgeService = this.createKnowledgeService(this.knowledgeConfig);
       }
     }
+
+    this.toolRegistry = new ToolRegistry({
+      logger: this.logger,
+      tools: options.tools,
+      mcp: options.mcp,
+      mcpInitPolicy: options.mcpInitPolicy,
+    });
   }
 
   private resolveSQLiteStorage(): SQLiteStorage | undefined {
@@ -382,6 +408,15 @@ export class AIClient {
   }
 
   /**
+   * Access the client-wide `ToolRegistry` for registering local custom `ToolSpec` tools or
+   * connecting any remote Streamable HTTP MCP server / `McpLikeClient`.
+   * Registered tools are automatically available to sessions unless `inheritClientTools: false`.
+   */
+  get tools(): ToolRegistry {
+    return this.toolRegistry;
+  }
+
+  /**
    * Generic helper that retrieves grounded knowledge and/or persistent memories for any external
    * conversation, streaming, voice, or agent loop outside `Session.chat()`.
    */
@@ -500,6 +535,8 @@ export class AIClient {
       memory: options.memory,
       memoryManager: manager,
       tools: options.tools,
+      toolRegistry: this.toolRegistry,
+      inheritClientTools: options.inheritClientTools,
       maxToolRounds: options.maxToolRounds,
       parallelToolCalls: options.parallelToolCalls,
       toolTimeoutMs: options.toolTimeoutMs,
@@ -580,6 +617,7 @@ export class AIClient {
       },
       knowledge: knowledgeHealth,
       memory: memoryHealth,
+      tools: this.toolRegistry.getStats(),
       timestamp: Date.now(),
     };
   }
@@ -592,7 +630,7 @@ export class AIClient {
     sessionId: string,
     options?: Pick<
       SessionOptions,
-      "reasoning" | "system" | "knowledge" | "memory" | "pinSession" | "tools" | "maxToolRounds" | "optimisticLocking" | "persistToolsOnError" | "hooks" | "logger"
+      "reasoning" | "system" | "knowledge" | "memory" | "pinSession" | "tools" | "inheritClientTools" | "maxToolRounds" | "optimisticLocking" | "persistToolsOnError" | "hooks" | "logger"
     >
   ): Promise<Session | null> {
     const existing = await this.storage.loadSession(userId, sessionId);
@@ -636,6 +674,8 @@ export class AIClient {
       memory: effectiveMemory,
       memoryManager: manager,
       tools: options?.tools,
+      toolRegistry: this.toolRegistry,
+      inheritClientTools: options?.inheritClientTools,
       maxToolRounds: options?.maxToolRounds,
       optimisticLocking: options?.optimisticLocking,
       persistToolsOnError: options?.persistToolsOnError,
@@ -680,6 +720,11 @@ export class AIClient {
         });
       }
     }
+    Promise.resolve(this.toolRegistry.close()).catch((err) => {
+      this.logger?.warn?.("Failed to close MCP tool sources", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
     const closable = this.storage as { close?: () => void };
     if (typeof closable.close === "function") {
       closable.close();
@@ -693,6 +738,7 @@ export class AIClient {
     if (this.memoryManager) {
       await this.memoryManager.flush();
     }
+    await this.toolRegistry.close();
     this.close();
   }
 

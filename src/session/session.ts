@@ -19,6 +19,7 @@ import {
 import type { MemoryManager } from "../memory/memory-manager.js";
 import { stripMemoryBlock } from "../memory/memory-stream-filter.js";
 import { resolveSessionTags } from "../memory/tag-utils.js";
+import { mergeToolSpecs, type ToolRegistry } from "../tools/tool-registry.js";
 import {
   estimatePromptTokens,
   executeToolCallsBatch,
@@ -93,6 +94,8 @@ export class Session {
   private defaultReasoning?: ReasoningSetting;
   private defaultCacheControl?: boolean;
   private defaultTools?: ToolSpec[];
+  private toolRegistry?: ToolRegistry;
+  private inheritClientTools: boolean;
   private defaultMaxToolRounds: number;
   private defaultParallelToolCalls: boolean;
   private defaultToolTimeoutMs?: number;
@@ -177,6 +180,8 @@ export class Session {
     memory?: boolean | string[] | SessionMemoryOptions;
     memoryManager?: MemoryManager;
     tools?: ToolSpec[];
+    toolRegistry?: ToolRegistry;
+    inheritClientTools?: boolean;
     maxToolRounds?: number;
     parallelToolCalls?: boolean;
     toolTimeoutMs?: number;
@@ -200,6 +205,8 @@ export class Session {
     this.defaultReasoning = options.reasoning;
     this.defaultCacheControl = options.cacheControl;
     this.defaultTools = options.tools;
+    this.toolRegistry = options.toolRegistry;
+    this.inheritClientTools = options.inheritClientTools ?? true;
     this.defaultMaxToolRounds = options.maxToolRounds ?? 5;
     this.defaultParallelToolCalls = options.parallelToolCalls ?? true;
     this.defaultToolTimeoutMs = options.toolTimeoutMs;
@@ -389,6 +396,19 @@ export class Session {
     });
   }
 
+  private async resolveEffectiveTools(overrideTools?: ToolSpec[]): Promise<ToolSpec[] | undefined> {
+    if (overrideTools !== undefined) {
+      return overrideTools;
+    }
+    if (!this.inheritClientTools || !this.toolRegistry) {
+      return this.defaultTools;
+    }
+    if (this.toolRegistry.hasPendingMcp) {
+      await this.toolRegistry.ready();
+    }
+    return mergeToolSpecs(this.toolRegistry.getTools(), this.defaultTools);
+  }
+
   private getExecutionDeps() {
     return {
       userId: this.userId,
@@ -402,6 +422,7 @@ export class Session {
       defaultReasoning: this.defaultReasoning,
       defaultCacheControl: this.defaultCacheControl,
       defaultTools: this.defaultTools,
+      resolveTools: (overrideTools?: ToolSpec[]) => this.resolveEffectiveTools(overrideTools),
       defaultMaxToolRounds: this.defaultMaxToolRounds,
       defaultParallelToolCalls: this.defaultParallelToolCalls,
       defaultToolTimeoutMs: this.defaultToolTimeoutMs,
@@ -440,7 +461,8 @@ export class Session {
       const sessionData = await this.ensureLoaded();
       const snapshot = this.snapshotState(sessionData);
 
-      const { toolDefs, toolMap } = prepareTools(options?.tools ?? this.defaultTools);
+      const effectiveTools = await this.resolveEffectiveTools(options?.tools);
+      const { toolDefs, toolMap } = prepareTools(effectiveTools);
       const maxToolRounds = Math.max(0, options?.maxToolRounds ?? this.defaultMaxToolRounds);
       const parallelToolCalls = options?.parallelToolCalls ?? this.defaultParallelToolCalls;
       const toolTimeoutMs = options?.toolTimeoutMs ?? this.defaultToolTimeoutMs;

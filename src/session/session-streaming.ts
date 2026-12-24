@@ -33,6 +33,7 @@ export interface OpenChatStreamDeps {
   defaultReasoning?: ReasoningSetting;
   defaultCacheControl?: boolean;
   defaultTools?: ToolSpec[];
+  resolveTools?: (overrideTools?: ToolSpec[]) => Promise<ToolSpec[] | undefined>;
   defaultMaxToolRounds?: number;
   defaultParallelToolCalls?: boolean;
   defaultToolTimeoutMs?: number;
@@ -113,7 +114,9 @@ export async function openChatStream(
     let compacted = false;
     let stream: AsyncIterable<ProviderChunkResponse>;
 
-    const effectiveTools = options?.tools ?? deps.defaultTools;
+    const effectiveTools = deps.resolveTools
+      ? await deps.resolveTools(options?.tools)
+      : (options?.tools ?? deps.defaultTools);
     const { toolDefs, toolMap } = prepareTools(effectiveTools);
     const effectiveReasoning = options?.reasoning ?? deps.defaultReasoning;
     const effectiveCacheControl = options?.cacheControl ?? deps.defaultCacheControl;
