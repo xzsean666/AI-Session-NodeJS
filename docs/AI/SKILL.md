@@ -418,6 +418,7 @@ await ai.closeAsync();
 - **校验并钳制模型传参**：`execute` 入口校验必填字符串并限制分页/`limit` 上下限；失败时直接 `throw new Error(...)`，SDK 会自动序列化为 `{ error }` 回传给模型自恢复。
 - **写清 `description` 与多源 `prefix`**：清晰描述“何时调用、返回什么”能显著提升模型自主调用准确率；接入多个 MCP 且可能重名时，建议配置 `prefix` 区分来源。
 - **注意副作用边界**：含写操作/计费副作用的工具尽量挂在特定 `Session`（或配合 `inheritClientTools: false`），避免无意暴露给全部会话。
+- **与 OpenAI Responses API 原生内置工具混用**：设置 `apiMode: "responses"` 后，可在单轮 `chat(msg, { customOptions: { tools: [{ type: "web_search" }] } })` 或 `stream(...)` 中传入 `{ type: "web_search" }` 等官方内置工具；SDK 会自动将其与 `request.tools` 函数工具合并进 `payload.tools`（同名函数以显式传入为准，建议挂在会话单轮而非 `AIClient` 全局 `provider.customOptions`，避免 `chatJson()` / 后台异步记忆提取误触搜索）。
 
 ### 4.8 结构化 JSON 输出（`chatJson`）
 

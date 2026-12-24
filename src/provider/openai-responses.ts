@@ -176,13 +176,38 @@ export function buildResponsesPayload(params: {
     };
   }
 
-  if (request.tools && request.tools.length > 0 && payload.tools === undefined) {
-    payload.tools = request.tools.map((t) => ({
-      type: "function",
-      name: t.name,
-      description: t.description,
-      parameters: t.parameters ?? { type: "object", properties: {} },
-    }));
+  const mappedFunctionTools =
+    request.tools && request.tools.length > 0
+      ? request.tools.map((t) => ({
+          type: "function",
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters ?? { type: "object", properties: {} },
+        }))
+      : [];
+
+  if (mappedFunctionTools.length > 0) {
+    if (payload.tools === undefined) {
+      payload.tools = mappedFunctionTools;
+    } else if (Array.isArray(payload.tools)) {
+      // Preserve provider-native built-in tools (e.g. web_search, file_search, code_interpreter)
+      // alongside request.tools function definitions; explicit payload.tools entries win on name clash.
+      const existingFunctionNames = new Set<string>();
+      for (const entry of payload.tools) {
+        if (entry && typeof entry === "object") {
+          const obj = entry as { type?: unknown; name?: unknown };
+          if (obj.type === "function" && typeof obj.name === "string") {
+            existingFunctionNames.add(obj.name);
+          }
+        }
+      }
+      const additions = mappedFunctionTools.filter(
+        (fnTool) => !existingFunctionNames.has(fnTool.name)
+      );
+      if (additions.length > 0) {
+        payload.tools = [...payload.tools, ...additions];
+      }
+    }
   }
   if (request.toolChoice && payload.tool_choice === undefined) {
     payload.tool_choice =
