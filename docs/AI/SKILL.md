@@ -715,6 +715,38 @@ await toolSession.chat("group-a item-alpha specs?", {
 > - **规模边界**：确定性路由（`id` / `group` / `title` / `aliases`）在内存内匹配，不会把 KB 列表塞进模型；可选的 LLM 兜底路由 `routerProvider` 仅在候选 KB 数 `<= 40` 时生效（超过 40 直接返回空）。
 > - **职责划分**：`autoRoute` 负责“根据对话定位已知对象并隔离加载（含追问历史延续）”；若业务还需要“按多属性/条件从大量对象中筛选候选集”，建议额外挂载一个查询业务数据库/索引的独立 Tool，先筛选出目标 ID 再交由知识库加载详情。
 
+### 4.x 可选外置语义扩展服务（`keyword-semantic-service`）vs 内置零服务模式
+
+`ai-session` 主包始终保持 **0 运行时依赖、Node & Edge 兼容**。实例化 `AIClient` 时只要传入 `keywordExpand: { baseUrl }` 即自动开启外置语义服务（不传则 0 请求、0 开销；服务超时或宕机时严格 **fail-open** 回退到本地词法检索）。
+
+#### 使用外置 Docker API vs 不使用
+
+| 维度 | 不使用（纯内置 `ai-session`） | 使用 `keywordExpand: { baseUrl }` |
+| :--- | :--- | :--- |
+| SDK 依赖 / Edge 兼容 | 0 依赖 / 原生支持 | **0 依赖 / 原生支持**（仅用原生 `fetch`） |
+| 运维与资源 | 无需额外容器 | 1 个纯 CPU Docker 容器（默认 ~241 MB 磁盘 / ~680 MiB 内存） |
+| 精确词 / ID / 错误码 | 强（FTS5 / BM25 / n-gram） | 更强（保留原 query 词法路） |
+| 近义词 / 跨语种触发 | 靠手写 `glossary` 或调 LLM `createQueryExpander` | **自动跨语种扩词**（`POST /v1/expand`，实测 `Expand P@5 = 0.900`） |
+| 整句口语零词重合触发 | 容易漏触发（除非单文档用 `mode: "full"`） | **直接向量召回**（`POST /v1/kb/search`，仅对原始 query 执行防扩词误触） |
+| KB 关键词自增长 | 手动维护 `aliases` / `glossary` | `pool="kb"` 写入时服务端**自动提取 `heading` / frontmatter `title`/`aliases`/`tags`/`keywords`** 入词库（`tag` 私有池默认跳过防串词） |
+| 单次检索延迟 | `< 1–3 ms`（纯本地） | 约 `15–60 ms`（含 HTTP + CPU ONNX 推理；重复扩词命中 LRU 缓存） |
+| 持续 API 费用 | 0（或 LLM 扩词按 Token 计费） | **0（自托管 CPU，数据不出内网）** |
+
+#### 默认甜品区与推荐模型（服务端 `.env` 热切换）
+
+- **默认推荐（甜品区）**：`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`（`fastembed` 原生 Q8 ONNX，384 维，241 MB，CPU p50 `~3.6 ms`），校准默认阈值：`DEFAULT_MIN_SCORE=0.55`、`vectorMinScore=0.3`。
+- **纯 ONNX 语义上限**：`sentence-transformers/paraphrase-multilingual-mpnet-base-v2`（768 维，1.1 GB，CPU p50 `~9.7 ms`，建议 `DEFAULT_MIN_SCORE=0.62`）。
+- **绝对效果天花板**：`BAAI/bge-m3`（`EMBED_BACKEND=sentence-transformers`，需 `uv sync --extra st`，适合有 GPU 或大内存多核机器）。
+- **大词表极速短词粗筛**：`minishlab/potion-multilingual-128M`（256 维，CPU `~0.14 ms`，不建议单独做整句召回）。
+- **极限小 VPS 备选**：`intfloat/multilingual-e5-small`（384 维，130 MB，建议 `DEFAULT_MIN_SCORE=0.85`）。
+
+> **实践清单**：
+> 1. 生产环境给服务端设置 `API_KEY`，并在 SDK 中传 `keywordExpand.apiKey`。
+> 2. 保持 `autoIngest: false`（默认），优先依赖 `kb.upsert` / `kb.sync` 自动沉淀高质量 KB 关键词，避免用户随意输入污染共享词库。
+> 3. `vectorSearch` 仅对**原始 query** 执行一次，扩词结果只增强本地 BM25/FTS，再做 RRF 融合。
+> 4. 服务端切换 `MODEL_NAME` 后，调用 `POST /v1/terms/reindex` 重算旧模型词条；每条向量按 `(namespace, model_version)` 隔离，不会混算。
+> 5. 独立服务仓库：`https://github.com/xzsean666/keyword-semantic-service`；如需单独使用不挂载 `AIClient`，可从 `ai-session` / `ai-session/core` 直接导入 `createRemoteKeywordExpander(config)`。
+
 ---
 
 ## 5. 开发与文档同步约定
