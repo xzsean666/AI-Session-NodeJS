@@ -629,3 +629,72 @@ export interface KnowledgeConfig {
   /** Optional configuration for the unified public external knowledge cache (`client.knowledge.cache`). */
   cache?: boolean | ExternalCacheConfig;
 }
+
+/**
+ * Single multilingual semantic neighbor returned by an external keyword expansion service.
+ */
+export interface KeywordExpandTerm {
+  term: string;
+  lang: string;
+  score: number;
+  source?: string;
+  namespace?: string;
+}
+
+/**
+ * Response payload from `POST /v1/expand` on the external keyword semantic service.
+ */
+export interface KeywordExpandResponse {
+  modelVersion?: string;
+  terms: KeywordExpandTerm[];
+  expandedQuery: string;
+  ingested?: number;
+}
+
+/**
+ * Opt-in remote keyword semantic expansion configuration (`AIClientOptions.keywordExpand`).
+ * Supplying `baseUrl` automatically enables fail-open multilingual query expansion across
+ * `client.knowledge` (and optionally `client.memory`) with zero runtime dependencies.
+ */
+export interface KeywordExpandConfig {
+  /** Explicitly toggle expansion when the config object is present. Defaults to `true`. */
+  enabled?: boolean;
+  /** Base URL of the external keyword-semantic-service (e.g. `"http://127.0.0.1:8787"`). */
+  baseUrl: string;
+  /** Optional bearer token sent as `Authorization: Bearer <apiKey>`. */
+  apiKey?: string;
+  /** Tenant / project namespace sent to the service. Defaults to `"default"`. */
+  namespace?: string;
+  /** Include the service's `shared` seed namespace alongside `namespace`. Defaults to `true`. */
+  includeShared?: boolean;
+  /** Restrict returned neighbors to specific language codes (e.g. `["zh", "en", "ja"]`). */
+  langs?: string[];
+  /** Max expanded terms returned per request. Defaults to `6`. */
+  topK?: number;
+  /** Max expanded terms returned per language. Defaults to `3`. */
+  perLang?: number;
+  /** Minimum cosine similarity threshold forwarded to the service. */
+  minScore?: number;
+  /** Ask the service to ingest novel query terms into `namespace`. Defaults to `false`. */
+  autoIngest?: boolean;
+  /** Request timeout in milliseconds before fail-open fallback. Defaults to `600`. */
+  timeoutMs?: number;
+  /** Maximum entries retained in the in-memory LRU cache. Defaults to `512`. */
+  cacheSize?: number;
+  /** TTL for cached query expansions in milliseconds. Defaults to `600000` (10 min). */
+  cacheTtlMs?: number;
+  /** Minimum trimmed query length eligible for remote expansion. Defaults to `2`. */
+  minLength?: number;
+  /** Automatically apply the expander to `memory.retrieval.transformQuery` too. Defaults to `true`. */
+  applyToMemory?: boolean;
+  /** Automatically wire hybrid semantic `vectorSearch` (`POST /v1/kb/search`) into `client.knowledge`. Defaults to `true`. */
+  vectorSearch?: boolean;
+  /** Minimum cosine similarity score forwarded to `POST /v1/kb/search`. Defaults to `0.3` (calibrated for `paraphrase-multilingual-MiniLM-L12-v2`). */
+  vectorMinScore?: number;
+  /** Automatically sync KB chunk writes/deletes to the remote service (`POST /v1/kb/upsert|delete`, fail-open). Defaults to `vectorSearch` (`true`). */
+  syncVectors?: boolean;
+  /** Optional custom `fetch` implementation (for tests or custom edge transports). */
+  fetch?: typeof fetch;
+  /** Optional fail-open error callback. */
+  onError?: (error: unknown) => void;
+}

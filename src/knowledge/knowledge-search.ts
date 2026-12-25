@@ -326,6 +326,9 @@ export async function searchKnowledge(
   for (let qi = 0; qi < effectiveQueries.length; qi++) {
     const effectiveQuery = effectiveQueries[qi];
     const includeNonRag = qi === 0;
+    // Run semantic vectorSearch on the original query only so expanded synonym bags
+    // boost BM25/FTS without triggering duplicate or false-positive vector matches.
+    const queryVectorSearch = qi === 0 ? vectorSearch : undefined;
     if (kbIds.length > 0) {
       rankedLists.push(
         ...(await retrieveKbRankedLists(
@@ -334,7 +337,7 @@ export async function searchKnowledge(
           effectiveQuery,
           limit,
           queryFallback,
-          vectorSearch,
+          queryVectorSearch,
           includeNonRag
         ))
       );
@@ -348,7 +351,7 @@ export async function searchKnowledge(
           effectiveQuery,
           limit,
           queryFallback,
-          vectorSearch,
+          queryVectorSearch,
           includeNonRag
         ))
       );

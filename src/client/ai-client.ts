@@ -20,9 +20,16 @@ import { InMemoryMemoryStorage } from "../storage/memory-store-inmemory.js";
 import { MemoryManager } from "../memory/memory-manager.js";
 import type {
   KnowledgeConfig,
+  KeywordExpandConfig,
   ExternalContextOptions,
   ExternalContextResult,
 } from "../types/knowledge.js";
+import {
+  composeKnowledgeTransformQuery,
+  composeMemoryTransformQuery,
+  createRemoteKeywordExpander,
+  type RemoteKeywordExpander,
+} from "../knowledge/keyword-expand-client.js";
 import type { IKnowledgeStore } from "../storage/knowledge-store-interface.js";
 import { SQLiteKnowledgeStore } from "../storage/sqlite-knowledge-store.js";
 import { InMemoryKnowledgeStore } from "../storage/knowledge-store-inmemory.js";
@@ -91,6 +98,12 @@ export interface AIClientOptions {
    */
   externalCache?: boolean | ExternalCacheConfig;
   /**
+   * Opt-in remote multilingual keyword semantic expansion (`keyword-semantic-service`).
+   * Simply supplying `{ baseUrl }` automatically enables fail-open query expansion on
+   * `client.knowledge` (and `client.memory` unless `applyToMemory: false`).
+   */
+  keywordExpand?: KeywordExpandConfig;
+  /**
    * Client-wide custom tools registered immediately on `client.tools` and inherited by sessions
    * (unless a session sets `inheritClientTools: false`).
    */
@@ -143,6 +156,8 @@ export class AIClient {
   private readonly memoryConfig?: MemoryConfig;
   private readonly knowledgeConfig?: KnowledgeConfig;
   private readonly externalCacheConfig?: ExternalCacheConfig;
+  private readonly keywordExpandConfig?: KeywordExpandConfig;
+  private readonly keywordExpander?: RemoteKeywordExpander;
   private readonly defaultReasoning?: ReasoningSetting;
   private readonly defaultCacheControl?: boolean;
   private readonly hooks?: AIClientHooks;
@@ -256,6 +271,19 @@ export class AIClient {
     this.contextBuilder =
       options.contextBuilder ?? new ContextManager(options.contextOptions);
 
+    if (options.keywordExpand && options.keywordExpand.enabled !== false) {
+      this.keywordExpandConfig = options.keywordExpand;
+      this.keywordExpander = createRemoteKeywordExpander({
+        ...options.keywordExpand,
+        onError:
+          options.keywordExpand.onError ??
+          ((err) =>
+            this.logger?.warn?.("keywordExpand request failed (fail-open)", {
+              error: err instanceof Error ? err.message : String(err),
+            })),
+      });
+    }
+
     if (options.memory) {
       this.memoryConfig = options.memory === true ? { enabled: true } : options.memory;
       if (this.memoryConfig.enabled !== false) {
@@ -351,10 +379,23 @@ export class AIClient {
     }
 
     const effectiveMode = config.extractMode ?? DEFAULT_MEMORY_DEFAULTS.extractMode;
-    const effectiveConfig: MemoryConfig =
+    let effectiveConfig: MemoryConfig =
       effectiveMode === "async" && !config.extractProvider && !config.extractor
         ? { ...config, extractMode: "async", extractProvider: this.provider }
         : config;
+
+    if (this.keywordExpander && this.keywordExpandConfig?.applyToMemory !== false) {
+      effectiveConfig = {
+        ...effectiveConfig,
+        retrieval: {
+          ...effectiveConfig.retrieval,
+          transformQuery: composeMemoryTransformQuery(
+            effectiveConfig.retrieval?.transformQuery,
+            this.keywordExpander
+          ),
+        },
+      };
+    }
 
     return new MemoryManager(memStorage, effectiveConfig);
   }
@@ -404,8 +445,24 @@ export class AIClient {
       }
     }
 
+    const effectiveTransformQuery = this.keywordExpander
+      ? composeKnowledgeTransformQuery(config.transformQuery, this.keywordExpander)
+      : config.transformQuery;
+    const enableRemoteVector =
+      Boolean(this.keywordExpander) && this.keywordExpandConfig?.vectorSearch !== false;
+    const enableVectorSync =
+      enableRemoteVector && this.keywordExpandConfig?.syncVectors !== false;
+
     return new KnowledgeService(kbStore, {
       ...config,
+      transformQuery: effectiveTransformQuery,
+      vectorSearch: config.vectorSearch ?? (enableRemoteVector ? this.keywordExpander!.vectorSearch : undefined),
+      vectorSync: enableVectorSync
+        ? {
+            upsert: (input) => this.keywordExpander!.upsertKbChunks(input),
+            remove: (input) => this.keywordExpander!.deleteKbChunks(input),
+          }
+        : undefined,
       externalCache: this.externalCacheService,
       onSearch: (event) => safeInvokeHook(this.hooks?.onKnowledgeSearch, event),
     });

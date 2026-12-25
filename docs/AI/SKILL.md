@@ -653,6 +653,23 @@ const ai = new AIClient({
   }),
 });
 
+// 可选：接入外部 keyword-semantic-service（传 baseUrl 即自动开启：扩词 + 整句向量检索 + KB 切块自动同步，零依赖 fail-open）
+const aiWithRemoteExpand = new AIClient({
+  provider,
+  keywordExpand: {
+    baseUrl: "http://127.0.0.1:8787",
+    apiKey: process.env.KEYWORD_API_KEY,
+    langs: ["zh", "en", "ja"],
+    topK: 6,
+    minScore: 0.55,       // MiniLM-L12-v2 校准默认 0.55
+    namespace: "my-app",
+    autoIngest: false,    // 默认 false，避免私有查询词污染共享词库
+    vectorSearch: true,   // 默认 true：自动接入 POST /v1/kb/search 做 BM25 + 向量 RRF 融合
+    vectorMinScore: 0.3,  // MiniLM-L12-v2 校准默认 0.3
+    syncVectors: true,    // 默认 true：KB/tag 增删改时 fail-open 同步向量切片
+  },
+});
+
 // 自动发现子目录和/或独立 .md 文件，每个对象挂载为独立物理隔离 KB
 // 自动读取 frontmatter（title / description / aliases）或首行 # 标题；watch: true 支持热增删改
 await ai.knowledge.kb.registerGroups({

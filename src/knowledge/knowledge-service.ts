@@ -105,6 +105,25 @@ function groupParsedTagsByScope(tags: ParsedScopedTag[]): Map<string, string[]> 
   return map;
 }
 
+export interface KnowledgeVectorSyncHooks {
+  /** Called fail-open whenever chunks are upserted for a document. */
+  upsert(input: {
+    pool: "kb" | "tag";
+    sourceId: string;
+    docId: string;
+    scope?: string;
+    tags?: string[];
+    chunks: KnowledgeChunkInput[];
+  }): Promise<unknown> | unknown;
+  /** Called fail-open whenever a document or source is deleted. */
+  remove(input: {
+    pool: "kb" | "tag";
+    sourceId?: string;
+    docId?: string;
+    scope?: string;
+  }): Promise<unknown> | unknown;
+}
+
 export interface KnowledgeServiceOptions extends KnowledgeConfig {
   /** Optional Node.js filesystem adapter (automatically injected by `ai-session`). */
   fsAdapter?: KnowledgeFsAdapter;
@@ -112,6 +131,8 @@ export interface KnowledgeServiceOptions extends KnowledgeConfig {
   onSearch?: (event: KnowledgeSearchEvent) => void;
   /** Optional shared public external knowledge cache service (`client.knowledge.cache`). */
   externalCache?: ExternalCacheService;
+  /** Optional fail-open vector index synchronization hooks (used by `AIClientOptions.keywordExpand`). */
+  vectorSync?: KnowledgeVectorSyncHooks;
 }
 
 /**
@@ -143,6 +164,7 @@ export class KnowledgeService {
   private readonly defaultAllowSharedWrite: boolean;
   private readonly maxTagsPerSession: number;
   private readonly searchDeps: KnowledgeSearchDeps;
+  private readonly vectorSync?: KnowledgeVectorSyncHooks;
 
   private readonly watchers = new Map<string, KnowledgeFsWatcherHandle>();
   private readonly kbRegistrations = new Map<string, KbRegisterInput>();
@@ -194,6 +216,7 @@ export class KnowledgeService {
     this.store = store;
     this.config = options;
     this.cache = options.externalCache;
+    this.vectorSync = options.vectorSync;
     this.fsAdapter = options.fsAdapter ?? KnowledgeService.defaultFsAdapter;
     this.tokenEstimator = options.tokenEstimator ?? defaultTokenEstimator;
     this.defaultAllowSharedWrite =
@@ -217,7 +240,12 @@ export class KnowledgeService {
       route: (opts) => this.routeKbs(opts),
       upsert: (input) => this.upsertKbDoc(input),
       sync: (kbId) => this.syncKb(kbId),
-      deleteDoc: (kbId, docId) => this.store.deleteKbDocument(normalizeKbId(kbId), docId),
+      deleteDoc: (kbId, docId) => {
+        const normalized = normalizeKbId(kbId);
+        const deleted = this.store.deleteKbDocument(normalized, docId);
+        if (deleted) this.notifyVectorRemove({ pool: "kb", sourceId: normalized, docId });
+        return deleted;
+      },
       delete: (kbId) => this.deleteKb(kbId),
       getSource: (kbId) => this.store.getKbSource(normalizeKbId(kbId)),
       listSources: (kbIds) =>
@@ -346,6 +374,7 @@ export class KnowledgeService {
       if (!input.forceReindex && prev && prev.contentHash === hash) continue;
       const { chunks, totalTokens } = buildChunksForContent(vf.docId, vf.content, chunkOpts);
       this.store.upsertKbDocument({ kbId, docId: vf.docId, contentHash: hash, tokens: totalTokens, chunks });
+      this.notifyVectorUpsert({ pool: "kb", sourceId: kbId, docId: vf.docId, chunks });
       updatedFiles++;
     }
 
@@ -353,6 +382,7 @@ export class KnowledgeService {
     for (const existing of existingDocs) {
       if (!nextDocIds.has(existing.docId)) {
         this.store.deleteKbDocument(kbId, existing.docId);
+        this.notifyVectorRemove({ pool: "kb", sourceId: kbId, docId: existing.docId });
         deletedFiles++;
       }
     }
@@ -399,6 +429,7 @@ export class KnowledgeService {
         tokens: totalTokens,
         chunks,
       });
+      this.notifyVectorUpsert({ pool: "kb", sourceId: kbId, docId: file.relPath, chunks });
       updatedFiles++;
     }
 
@@ -406,6 +437,7 @@ export class KnowledgeService {
     for (const docId of existingDocs.keys()) {
       if (!currentSet.has(docId)) {
         this.store.deleteKbDocument(kbId, docId);
+        this.notifyVectorRemove({ pool: "kb", sourceId: kbId, docId });
         deletedFiles++;
       }
     }
@@ -450,6 +482,7 @@ export class KnowledgeService {
       metadata: input.metadata,
       chunks,
     });
+    this.notifyVectorUpsert({ pool: "kb", sourceId: kbId, docId: input.docId, chunks });
     return this.store.getKbDocument(kbId, input.docId)!;
   }
 
@@ -492,7 +525,45 @@ export class KnowledgeService {
     this.detachWatcher(`kb:${normalized}`);
     this.kbRegistrations.delete(normalized);
     this.kbAliases.delete(normalized);
-    return this.store.deleteKb(normalized);
+    const deleted = this.store.deleteKb(normalized);
+    if (deleted) this.notifyVectorRemove({ pool: "kb", sourceId: normalized });
+    return deleted;
+  }
+
+  private notifyVectorUpsert(input: {
+    pool: "kb" | "tag";
+    sourceId: string;
+    docId: string;
+    scope?: string;
+    tags?: string[];
+    chunks: KnowledgeChunkInput[];
+  }): void {
+    if (!this.vectorSync) return;
+    try {
+      const res = this.vectorSync.upsert(input);
+      if (res && typeof (res as Promise<unknown>).catch === "function") {
+        (res as Promise<unknown>).catch(() => {});
+      }
+    } catch {
+      // fail-open
+    }
+  }
+
+  private notifyVectorRemove(input: {
+    pool: "kb" | "tag";
+    sourceId?: string;
+    docId?: string;
+    scope?: string;
+  }): void {
+    if (!this.vectorSync) return;
+    try {
+      const res = this.vectorSync.remove(input);
+      if (res && typeof (res as Promise<unknown>).catch === "function") {
+        (res as Promise<unknown>).catch(() => {});
+      }
+    } catch {
+      // fail-open
+    }
   }
 
   // =========================================================================
@@ -536,6 +607,14 @@ export class KnowledgeService {
         contentHash,
         tokens: totalTokens,
         metadata: input.metadata,
+        chunks,
+      });
+      this.notifyVectorUpsert({
+        pool: "tag",
+        sourceId: `${scope}:${tags[0]}`,
+        scope,
+        tags: tags.map((tag) => `${scope}:${tag}`),
+        docId: input.docId,
         chunks,
       });
       const saved = this.store.getTagDocument(scope, input.docId);
@@ -600,12 +679,21 @@ export class KnowledgeService {
           tokens: totalTokens,
           chunks,
         });
+        this.notifyVectorUpsert({
+          pool: "tag",
+          sourceId: `${scope}:${tags[0]}`,
+          scope,
+          tags: tags.map((tag) => `${scope}:${tag}`),
+          docId: file.relPath,
+          chunks,
+        });
         updatedFiles++;
       }
 
       for (const docId of existingDocs.keys()) {
         if (!currentSet.has(docId)) {
           this.store.deleteTagDocument(scope, docId, tags);
+          this.notifyVectorRemove({ pool: "tag", scope, docId });
           deletedFiles++;
         }
       }
@@ -645,7 +733,9 @@ export class KnowledgeService {
     if (input.tags !== undefined && input.tags.length === 0) return false;
     if (input.tags === undefined) {
       const userScope = parseScopedTag("default", input.userId).scope;
-      return this.store.deleteTagDocument(userScope, input.docId);
+      const deleted = this.store.deleteTagDocument(userScope, input.docId);
+      if (deleted) this.notifyVectorRemove({ pool: "tag", scope: userScope, docId: input.docId });
+      return deleted;
     }
     const parsed = resolveAuthorizedTags(input.userId, input.tags, {
       allowSharedWrite: input.allowSharedWrite ?? this.defaultAllowSharedWrite,
@@ -655,7 +745,10 @@ export class KnowledgeService {
     const byScope = groupParsedTagsByScope(parsed);
     let deleted = false;
     for (const [scope, tags] of byScope.entries()) {
-      if (this.store.deleteTagDocument(scope, input.docId, tags)) deleted = true;
+      if (this.store.deleteTagDocument(scope, input.docId, tags)) {
+        deleted = true;
+        this.notifyVectorRemove({ pool: "tag", scope, docId: input.docId });
+      }
     }
     return deleted;
   }
@@ -676,7 +769,11 @@ export class KnowledgeService {
         this.detachWatcher(key);
       }
     }
-    return this.store.deleteTagSource(parsed.scope, parsed.tag);
+    const deleted = this.store.deleteTagSource(parsed.scope, parsed.tag);
+    if (deleted) {
+      this.notifyVectorRemove({ pool: "tag", sourceId: canonical, scope: parsed.scope });
+    }
+    return deleted;
   }
 
   private listTagSources(input: { userId: string; readTags: string[] }): TagSourceInfo[] {
