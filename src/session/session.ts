@@ -686,6 +686,8 @@ export class Session {
           toolCalls: response.toolCalls,
           toolRounds: toolRounds > 0 ? toolRounds : undefined,
           stopReason: response.stopReason,
+          ...(response.searchEvents?.length ? { searchEvents: response.searchEvents } : {}),
+          ...(response.citations?.length ? { citations: response.citations } : {}),
           usage: response.usage,
           compacted,
           cached,

@@ -272,35 +272,55 @@ export function normalizeKeywords(
 
 const HAN_RUN_RE = /[\u4e00-\u9fa5]+/g;
 const KATAKANA_RUN_RE = /[\u30a0-\u30ff]+/g;
+// High-frequency single-char Chinese/Japanese particles/connectors that separate content phrases
+// inside long unspaced Han runs (splitting prevents noisy cross-boundary n-grams and starvation).
+const HAN_SEPARATOR_RE = /[的了和与或在是把被让给到要会能就都也不只很之着过吗呢吧啊呀]+/g;
 
-function pushRunNgrams(
-  candidates: string[],
+function collectRunNgrams(
   runs: string[] | null,
-  maxLength: number
-): void {
-  if (!runs) return;
+  maxLength: number,
+  splitHanParticles: boolean
+): { primary: string[]; secondary: string[] } {
+  const primary: string[] = [];
+  const secondary: string[] = [];
+  if (!runs) return { primary, secondary };
+
+  const expanded: string[] = [];
   for (const run of runs) {
+    if (splitHanParticles && run.length > 4) {
+      const parts = run.split(HAN_SEPARATOR_RE).filter((p) => p.length >= 2);
+      if (parts.length > 0) {
+        expanded.push(...parts);
+        continue;
+      }
+    }
+    expanded.push(run);
+  }
+
+  for (const run of expanded) {
     if (run.length >= 2 && run.length <= maxLength && !STOPWORDS.has(run)) {
-      candidates.push(run);
+      primary.push(run);
     }
     for (let i = 0; i <= run.length - 2; i++) {
       const bi = run.slice(i, i + 2);
       if (!STOPWORDS.has(bi)) {
-        candidates.push(bi);
+        primary.push(bi);
       }
       if (i <= run.length - 3) {
         const tri = run.slice(i, i + 3);
         if (!STOPWORDS.has(tri)) {
-          candidates.push(tri);
+          secondary.push(tri);
         }
       }
     }
   }
+  return { primary, secondary };
 }
 
 /**
  * Extracts normalized search keywords (including Han/Katakana runs, 2-grams/3-grams, and technical identifiers)
- * from a natural-language query string.
+ * from a natural-language query string. Uses round-robin allocation across clauses/tokens so long
+ * multi-clause CJK queries never starve keywords from later clauses.
  */
 export function extractQueryKeywords(
   query: string,
@@ -323,16 +343,64 @@ export function extractQueryKeywords(
     .map((t) => cleanKeywordToken(t))
     .filter((t) => t.length > 0);
 
-  const candidates: string[] = [];
+  // Build ordered per-phrase buckets so every phrase gets fair representation before budget truncation.
+  const primaryBuckets: string[][] = [];
+  const secondaryBuckets: string[][] = [];
+  const pushBucket = (target: string[][], items: string[]) => {
+    if (items.length > 0) target.push(items);
+  };
   for (const tok of rawTokens) {
-    if (tok.length >= minLength && tok.length <= maxLength && !STOPWORDS.has(tok)) {
-      candidates.push(tok);
+    const hanRuns = tok.match(HAN_RUN_RE);
+    const kataRuns = tok.match(KATAKANA_RUN_RE);
+    if (!hanRuns && !kataRuns) {
+      if (tok.length >= minLength && tok.length <= maxLength && !STOPWORDS.has(tok)) {
+        pushBucket(primaryBuckets, [tok]);
+      }
+      continue;
+    }
+    if (tok.length >= minLength && tok.length <= maxLength && !STOPWORDS.has(tok) && !hanRuns) {
+      pushBucket(primaryBuckets, [tok]);
     }
 
-    // Split Han and Katakana runs separately so Japanese hiragana particles do not pollute n-grams
-    pushRunNgrams(candidates, tok.match(HAN_RUN_RE), maxLength);
-    pushRunNgrams(candidates, tok.match(KATAKANA_RUN_RE), maxLength);
+    // Split Han runs on common single-char particles into independent phrase buckets
+    // so later nouns (e.g. 餐厅 / 座位) are never starved by earlier long clauses.
+    if (hanRuns) {
+      for (const run of hanRuns) {
+        const parts = run.length > 4 ? run.split(HAN_SEPARATOR_RE).filter((p) => p.length >= 2) : [run];
+        const phrases = parts.length > 0 ? parts : [run];
+        for (const phrase of phrases) {
+          const { primary, secondary } = collectRunNgrams([phrase], maxLength, false);
+          pushBucket(primaryBuckets, primary);
+          pushBucket(secondaryBuckets, secondary);
+        }
+      }
+    }
+    if (kataRuns) {
+      const { primary, secondary } = collectRunNgrams(kataRuns, maxLength, false);
+      pushBucket(primaryBuckets, primary);
+      pushBucket(secondaryBuckets, secondary);
+    }
   }
+
+  // Round-robin interleave across buckets, deduplicating along the way.
+  // First pass emits 2-grams/full-runs from every clause; second pass adds 3-grams if budget remains.
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const drainRoundRobin = (buckets: string[][]) => {
+    const maxLen = buckets.reduce((acc, b) => Math.max(acc, b.length), 0);
+    for (let i = 0; i < maxLen && seen.size < maxCount * 2; i++) {
+      for (const bucket of buckets) {
+        if (i >= bucket.length) continue;
+        const tok = bucket[i];
+        if (!seen.has(tok)) {
+          seen.add(tok);
+          candidates.push(tok);
+        }
+      }
+    }
+  };
+  drainRoundRobin(primaryBuckets);
+  drainRoundRobin(secondaryBuckets);
 
   return normalizeKeywords(candidates, { minLength, maxLength, maxCount });
 }

@@ -221,6 +221,7 @@ export async function openChatStream(
       let finalToolCalls: ToolCall[] | undefined;
       let finalStopReason: string | undefined;
       let finalTarget: TargetInfo | undefined;
+      const accumulatedCitations = new Map<string, NonNullable<ProviderChunkResponse["citations"]>[number]>();
       let lastRaw: unknown;
       let wasCached = false;
       let completed = false;
@@ -252,6 +253,13 @@ export async function openChatStream(
             if (chunk.target) {
               finalTarget = chunk.target;
             }
+            if (chunk.citations?.length) {
+              for (const cit of chunk.citations) {
+                if (cit?.url && !accumulatedCitations.has(cit.url)) {
+                  accumulatedCitations.set(cit.url, cit);
+                }
+              }
+            }
             if (chunk.raw !== undefined) {
               lastRaw = chunk.raw;
             }
@@ -276,7 +284,9 @@ export async function openChatStream(
                 chunk.reasoning ||
                 chunk.done ||
                 chunk.usage ||
-                chunk.toolCalls?.length
+                chunk.toolCalls?.length ||
+                chunk.searchEvent ||
+                chunk.citations?.length
               ) {
                 yield {
                   ...chunk,
@@ -300,10 +310,15 @@ export async function openChatStream(
 
           if (!canExecuteNextRound) {
             if (autoExecuteTools && roundDoneChunk) {
+              const finalCitations =
+                accumulatedCitations.size > 0
+                  ? Array.from(accumulatedCitations.values())
+                  : roundDoneChunk.citations;
               yield {
                 ...roundDoneChunk,
                 usage: finalUsage ?? roundDoneChunk.usage,
                 toolCalls: finalToolCalls ?? roundDoneChunk.toolCalls,
+                ...(finalCitations ? { citations: finalCitations } : {}),
                 stopReason: roundStopReason ?? finalStopReason ?? roundDoneChunk.stopReason,
                 target: finalTarget ?? roundDoneChunk.target,
               };

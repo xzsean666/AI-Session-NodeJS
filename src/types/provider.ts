@@ -195,6 +195,21 @@ export interface ProviderChatRequest {
   responseFormat?: ResponseFormat;
 }
 
+export interface SourceCitation {
+  url: string;
+  title?: string;
+  startIndex?: number;
+  endIndex?: number;
+}
+
+export interface StreamSearchEvent {
+  type: "web_search";
+  callId: string;
+  status: "in_progress" | "searching" | "completed" | "failed";
+  query?: string;
+  sources?: Array<{ url: string; title?: string }>;
+}
+
 export interface ProviderChatResponse {
   content: string;
   role: "assistant";
@@ -204,6 +219,10 @@ export interface ProviderChatResponse {
   toolCalls?: ToolCall[];
   /** Optional provider stop reason (e.g. "stop", "tool_calls", "length"). */
   stopReason?: string;
+  /** Optional built-in search lifecycle events recorded during the call (e.g. Responses API `web_search`). */
+  searchEvents?: StreamSearchEvent[];
+  /** Optional deduplicated source citations returned by provider built-in tools (e.g. `url_citation`). */
+  citations?: SourceCitation[];
   /** True when served from `ResponseCache` / `CachedProvider`. */
   cached?: boolean;
   usage?: Usage;
@@ -229,6 +248,10 @@ export interface ProviderChunkResponse {
   toolCalls?: ToolCall[];
   /** Emitted by `Session.chatStream()` / `Session.stream()` when `autoExecuteTools: true`. */
   toolEvent?: StreamToolEvent;
+  /** Emitted by providers supporting built-in search lifecycle events (e.g. OpenAI Responses `web_search`). */
+  searchEvent?: StreamSearchEvent;
+  /** Deduplicated source citations extracted from provider built-in tool annotations. */
+  citations?: SourceCitation[];
   stopReason?: string;
   role?: "assistant";
   done: boolean;

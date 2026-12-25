@@ -209,5 +209,14 @@ describe("tag-utils", () => {
       expect(computeTextBigramOverlap("a", "b")).toBe(0);
       expect(computeTextBigramOverlap("Hello  World", "hello world")).toBe(1);
     });
+
+    it("distributes keyword budget across multi-clause CJK queries without starving later clauses", () => {
+      const longQuery =
+        "我明天要去东京吃饭，帮我用日语写一句简短的餐厅留言，包含用餐时希望店家注意的事项和座位要求。不要编造个人信息，也不要实际发送。";
+      const kws = extractQueryKeywords(longQuery, { maxCount: 32 });
+      expect(kws).toContain("东京");
+      expect(kws).toContain("座位");
+      expect(kws).toContain("餐厅");
+    });
   });
 });

@@ -389,6 +389,17 @@ export interface MemoryRetrievalOptions {
   reranker?: MemoryRerankerFn;
   /** Optional query rewriter/expander invoked fail-open before retrieval (e.g., cross-lingual keywords). */
   transformQuery?: MemoryQueryTransformFn;
+  /**
+   * Optional list of durable memory kinds (e.g. `["preference", "rule"]`) to surface on
+   * non-greeting turns even when lexical overlap with the current query is low or zero.
+   * Disabled (`undefined`) by default.
+   */
+  alwaysIncludeKinds?: MemoryKind[];
+  /**
+   * Maximum number of memories added via `alwaysIncludeKinds` per retrieval (default: 2).
+   * Still strictly bounded by `maxMemoryTokens`.
+   */
+  alwaysIncludeLimit?: number;
 }
 
 /**

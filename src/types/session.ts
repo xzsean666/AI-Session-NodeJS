@@ -3,6 +3,8 @@ import type { SessionKnowledgeOptions } from "./knowledge.js";
 import type {
   EndpointTarget,
   ReasoningSetting,
+  SourceCitation,
+  StreamSearchEvent,
   TargetInfo,
   ToolChoice,
   ToolDefinition,
@@ -205,6 +207,10 @@ export interface SessionChatResult {
   toolRounds?: number;
   /** Stop reason reported by the provider. */
   stopReason?: string;
+  /** Built-in search lifecycle events recorded during this turn (e.g. Responses API `web_search`). */
+  searchEvents?: StreamSearchEvent[];
+  /** Deduplicated source citations returned by provider built-in tools (e.g. `url_citation`). */
+  citations?: SourceCitation[];
   usage?: {
     promptTokens?: number;
     completionTokens?: number;

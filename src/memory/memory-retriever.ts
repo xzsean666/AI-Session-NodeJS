@@ -454,22 +454,88 @@ export class MemoryRetriever {
 
     // Enforce topN, maxMemoryTokens hard caps, and cross-scope summary deduplication
     const selected: ScoredMemory[] = [];
+    const seenIds = new Set<string>();
     const seenNormalizedSummaries = new Set<string>();
     let tokenSum = 40; // container header/footer overhead
-    for (const item of finalList) {
-      if (selected.length >= effectiveTopN) break;
+
+    const trySelect = (item: ScoredMemory, ignoreTopN = false): boolean => {
+      if (!ignoreTopN && selected.length >= effectiveTopN) return false;
+      if (seenIds.has(item.memory.id)) return false;
       const summaryKey = item.memory.summary.trim().toLowerCase().replace(/\s+/g, " ");
-      if (seenNormalizedSummaries.has(summaryKey)) {
-        continue;
-      }
+      if (seenNormalizedSummaries.has(summaryKey)) return false;
       const lineEstimate = defaultTokenEstimator(item.memory.summary) + 16;
-      if (tokenSum + lineEstimate > maxMemoryTokens) {
-        // Skip oversized entry and keep checking smaller, relevant memories that still fit budget
-        continue;
-      }
+      if (tokenSum + lineEstimate > maxMemoryTokens) return false;
+      seenIds.add(item.memory.id);
       seenNormalizedSummaries.add(summaryKey);
       selected.push(item);
       tokenSum += lineEstimate;
+      return true;
+    };
+
+    // Optionally surface core durable memories (e.g. preference/rule) even when lexical overlap is zero
+    const alwaysKinds = opts.alwaysIncludeKinds;
+    const alwaysLimit = Math.max(0, opts.alwaysIncludeLimit ?? 2);
+    if (alwaysKinds && alwaysKinds.length > 0 && alwaysLimit > 0) {
+      const coreCandidates: MemoryRecord[] = [];
+      for (const [scope, tags] of scopeMap.entries()) {
+        try {
+          const listed = await Promise.resolve(
+            this.storage.list({
+              scope,
+              tags,
+              status: "active",
+              kind: alwaysKinds,
+              limit: Math.max(alwaysLimit * 4, 10),
+            })
+          );
+          for (const rec of listed) {
+            if (rec.expiresAt !== undefined && rec.expiresAt <= now) continue;
+            coreCandidates.push(rec);
+          }
+        } catch (err) {
+          try {
+            hooks?.onMemoryError?.({
+              stage: "retrieve",
+              error: err,
+              detail: `Failed listing alwaysIncludeKinds for scope=${scope}`,
+            });
+          } catch {
+            // fail-open
+          }
+        }
+      }
+
+      coreCandidates.sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        if (b.importance !== a.importance) return b.importance - a.importance;
+        return (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt);
+      });
+
+      let addedCore = 0;
+      for (const mem of coreCandidates) {
+        if (addedCore >= alwaysLimit) break;
+        const matched = finalList.find((s) => s.memory.id === mem.id);
+        const coreItem: ScoredMemory = matched ?? {
+          memory: mem,
+          score: 0.7 + 0.3 * mem.importance,
+          rrfScore: 0,
+          decayFactor: computeDecayFactor(mem, {
+            now,
+            floor: recencyFloor,
+            halfLifeDays: opts.halfLifeDays,
+          }),
+          importanceBoost: 0.7 + 0.6 * mem.importance,
+          matchedBy: [],
+        };
+        if (trySelect(coreItem, true)) {
+          addedCore++;
+        }
+      }
+    }
+
+    for (const item of finalList) {
+      if (selected.length >= effectiveTopN) break;
+      trySelect(item);
     }
 
     const formattedContext = formatRetrievedMemories(selected);

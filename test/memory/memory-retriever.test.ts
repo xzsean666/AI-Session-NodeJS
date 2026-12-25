@@ -417,4 +417,57 @@ describe("MemoryRetriever", () => {
 
     store.close();
   });
+
+  it("supports opt-in alwaysIncludeKinds to surface durable preferences with zero lexical overlap", async () => {
+    const store = new SQLiteMemoryStorage({ dbPath: ":memory:" });
+    const retriever = new MemoryRetriever(store, {
+      topK: 2,
+      maxMemoryTokens: 600,
+      alwaysIncludeKinds: ["preference", "rule"],
+      alwaysIncludeLimit: 2,
+    });
+    const readTags = [parseScopedTag("default", "u1")];
+    const now = Date.now();
+
+    store.save({
+      scope: "user:u1",
+      tags: ["default"],
+      kind: "preference",
+      summary: "User prefers window seating and no cilantro.",
+      importance: 0.9,
+      contentHash: "pref_1",
+      tokens: 12,
+      keywords: ["cilantro", "window"],
+      createdAt: now - 10_000,
+    });
+    store.save({
+      scope: "user:u1",
+      tags: ["default"],
+      kind: "episode",
+      summary: "Checked weather in Osaka yesterday.",
+      importance: 0.5,
+      contentHash: "ep_1",
+      tokens: 10,
+      keywords: ["weather", "osaka"],
+      createdAt: now - 1_000,
+    });
+
+    // Zero lexical overlap query still surfaces durable preference
+    const hit = await retriever.retrieve({
+      query: "Draft a brief reservation note for tomorrow evening",
+      readTags,
+      now,
+    });
+    expect(hit.memories.some((m) => m.memory.id && m.memory.summary.includes("cilantro"))).toBe(true);
+
+    // Pure greeting / stopword-only query still injects nothing
+    const greeting = await retriever.retrieve({
+      query: "你好",
+      readTags,
+      now,
+    });
+    expect(greeting.memories).toHaveLength(0);
+
+    store.close();
+  });
 });

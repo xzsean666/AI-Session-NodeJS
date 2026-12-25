@@ -325,7 +325,19 @@ export function initMemorySchema(
   `);
 
   let hasFTS5 = false;
+  let needsFtsRebuild = false;
   try {
+    const existing = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ai_memories_fts'")
+      .get() as { sql?: string } | undefined;
+    if (existing?.sql) {
+      const match = /tokenize\s*=\s*['"]?([a-z0-9_]+)['"]?/i.exec(existing.sql);
+      const existingTokenizer = match?.[1]?.toLowerCase() ?? "unicode61";
+      if (existingTokenizer !== ftsTokenizer) {
+        db.exec("DROP TABLE IF EXISTS ai_memories_fts;");
+        needsFtsRebuild = true;
+      }
+    }
     db.exec(`
       CREATE VIRTUAL TABLE IF NOT EXISTS ai_memories_fts USING fts5(
         summary,
@@ -336,6 +348,26 @@ export function initMemorySchema(
       );
     `);
     hasFTS5 = true;
+    if (needsFtsRebuild) {
+      const rows = db
+        .prepare("SELECT rowid AS rid, id, scope, summary, keywords_json FROM ai_memories WHERE status = 'active'")
+        .all() as Array<{ rid: number; id: string; scope: string; summary: string; keywords_json: string }>;
+      if (rows.length > 0) {
+        const insertFts = db.prepare(
+          "INSERT INTO ai_memories_fts (rowid, summary, keywords_text, memory_id, scope) VALUES (?, ?, ?, ?, ?)"
+        );
+        for (const r of rows) {
+          let keywords: string[] = [];
+          try {
+            const parsed = JSON.parse(r.keywords_json);
+            if (Array.isArray(parsed)) keywords = parsed;
+          } catch {
+            keywords = [];
+          }
+          insertFts.run(r.rid, r.summary, buildFtsKeywordsText(r.summary, keywords), r.id, r.scope);
+        }
+      }
+    }
   } catch {
     hasFTS5 = false;
   }

@@ -438,4 +438,27 @@ describe("SQLiteMemoryStorage connection modes", () => {
     expect(hits[0].memory.summary).toBe("Bulk entry 449");
     store.close();
   });
+
+  it("rebuilds ai_memories_fts when reopening with a different tokenizer", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-mem-fts-mig-"));
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, "memories.db");
+
+    const s1 = new SQLiteMemoryStorage({ dbPath, tokenizer: "unicode61" });
+    s1.save({
+      scope: "user:u1",
+      tags: ["default"],
+      summary: "用户偏好靠窗双人桌且不吃香菜。",
+      contentHash: "cjk_1",
+      tokens: 12,
+      keywords: ["香菜"],
+    });
+    s1.close();
+
+    const s2 = new SQLiteMemoryStorage({ dbPath, tokenizer: "trigram" });
+    const hits = s2.queryByFTS({ scope: "user:u1", tags: ["default"], query: "靠窗双人桌" });
+    expect(hits).toHaveLength(1);
+    expect(hits[0].memory.summary).toContain("靠窗双人桌");
+    s2.close();
+  });
 });

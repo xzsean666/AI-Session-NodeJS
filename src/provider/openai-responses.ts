@@ -2,11 +2,109 @@ import type {
   ProviderChatRequest,
   ProviderChatResponse,
   ProviderChunkResponse,
+  SourceCitation,
+  StreamSearchEvent,
   Usage,
 } from "../types/provider.js";
 import type { ToolCall } from "../types/message.js";
 import { parseDataUrl } from "./multimodal.js";
 import { iterateSSEEvents, resolveReasoningSetting } from "./utils.js";
+
+function parseWebSearchSources(raw: unknown): Array<{ url: string; title?: string }> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: Array<{ url: string; title?: string }> = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry as Record<string, unknown>;
+    const url = typeof obj.url === "string" ? obj.url.trim() : "";
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    const title = typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : undefined;
+    out.push({ url, ...(title ? { title } : {}) });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function parseWebSearchEvent(
+  item: Record<string, unknown>,
+  statusOverride?: StreamSearchEvent["status"],
+  fallbackId?: string
+): StreamSearchEvent | undefined {
+  const callId =
+    (typeof item.id === "string" && item.id) ||
+    (typeof item.item_id === "string" && item.item_id) ||
+    fallbackId ||
+    "";
+  if (!callId) return undefined;
+
+  const rawStatus = statusOverride ?? (typeof item.status === "string" ? item.status : "in_progress");
+  const status: StreamSearchEvent["status"] =
+    rawStatus === "searching" || rawStatus === "completed" || rawStatus === "failed"
+      ? rawStatus
+      : "in_progress";
+
+  const action =
+    item.action && typeof item.action === "object"
+      ? (item.action as Record<string, unknown>)
+      : undefined;
+  const query =
+    typeof action?.query === "string" && action.query.trim()
+      ? action.query.trim()
+      : Array.isArray(action?.queries) && typeof action.queries[0] === "string"
+        ? String(action.queries[0]).trim() || undefined
+        : undefined;
+  const sources = parseWebSearchSources(action?.sources);
+
+  return {
+    type: "web_search",
+    callId,
+    status,
+    ...(query ? { query } : {}),
+    ...(sources ? { sources } : {}),
+  };
+}
+
+function collectUrlCitation(
+  raw: unknown,
+  seenUrls: Map<string, SourceCitation>
+): void {
+  if (!raw || typeof raw !== "object") return;
+  const ann = raw as Record<string, unknown>;
+  if (ann.type !== "url_citation") return;
+  const url = typeof ann.url === "string" ? ann.url.trim() : "";
+  if (!url) return;
+  const existing = seenUrls.get(url);
+  const title = typeof ann.title === "string" && ann.title.trim() ? ann.title.trim() : undefined;
+  const startIndex = typeof ann.start_index === "number" ? ann.start_index : undefined;
+  const endIndex = typeof ann.end_index === "number" ? ann.end_index : undefined;
+  if (!existing) {
+    seenUrls.set(url, {
+      url,
+      ...(title ? { title } : {}),
+      ...(startIndex !== undefined ? { startIndex } : {}),
+      ...(endIndex !== undefined ? { endIndex } : {}),
+    });
+  } else if (!existing.title && title) {
+    existing.title = title;
+  }
+}
+
+function collectCitationsFromMessageContent(
+  content: unknown,
+  seenUrls: Map<string, SourceCitation>
+): void {
+  if (!Array.isArray(content)) return;
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    const pObj = part as Record<string, unknown>;
+    if (Array.isArray(pObj.annotations)) {
+      for (const ann of pObj.annotations) {
+        collectUrlCitation(ann, seenUrls);
+      }
+    }
+  }
+}
 
 function parseJsonObjectSafe(raw: string): {
   args: Record<string, unknown>;
@@ -240,6 +338,8 @@ export function parseResponsesResponse(data: Record<string, unknown>): ProviderC
   let content = typeof data.output_text === "string" ? data.output_text : "";
   let reasoning = "";
   const toolCalls: ToolCall[] = [];
+  const searchEvents: StreamSearchEvent[] = [];
+  const seenCitations = new Map<string, SourceCitation>();
 
   const output = Array.isArray(data.output) ? data.output : [];
   for (let i = 0; i < output.length; i++) {
@@ -255,26 +355,36 @@ export function parseResponsesResponse(data: Record<string, unknown>): ProviderC
         rawArguments: rawArgs,
         ...(parseError !== undefined ? { argumentsParseError: parseError } : {}),
       });
+    } else if (item.type === "web_search_call") {
+      const ev = parseWebSearchEvent(item, undefined, `ws_${i}`);
+      if (ev) searchEvents.push(ev);
     } else if (item.type === "reasoning" && Array.isArray(item.summary)) {
       for (const s of item.summary) {
         const sObj = s as Record<string, unknown> | null;
         if (typeof sObj?.text === "string") reasoning += sObj.text;
       }
-    } else if (!content && item.type === "message" && Array.isArray(item.content)) {
-      for (const part of item.content) {
-        const pObj = part as Record<string, unknown> | null;
-        if (pObj?.type === "output_text" && typeof pObj.text === "string") {
-          content += pObj.text;
+    } else if (item.type === "message" && Array.isArray(item.content)) {
+      collectCitationsFromMessageContent(item.content, seenCitations);
+      if (!content) {
+        for (const part of item.content) {
+          const pObj = part as Record<string, unknown> | null;
+          if (pObj?.type === "output_text" && typeof pObj.text === "string") {
+            content += pObj.text;
+          }
         }
       }
     }
   }
+
+  const citations = seenCitations.size > 0 ? Array.from(seenCitations.values()) : undefined;
 
   return {
     role: "assistant",
     content,
     reasoning: reasoning || undefined,
     toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+    ...(searchEvents.length > 0 ? { searchEvents } : {}),
+    ...(citations ? { citations } : {}),
     stopReason:
       typeof data.status === "string"
         ? data.status === "completed" && toolCalls.length > 0
@@ -299,6 +409,7 @@ export async function* iterateResponsesStream(
   let accumulatedUsage: Usage | undefined;
   let lastStopReason: string | undefined;
   const toolCalls: ToolCall[] = [];
+  const seenCitations = new Map<string, SourceCitation>();
 
   for await (const event of iterateSSEEvents(body)) {
     const dataStr = event.data?.trim();
@@ -324,6 +435,21 @@ export async function* iterateResponsesStream(
       typeof parsed.delta === "string"
     ) {
       yield { delta: "", reasoning: parsed.delta, role: "assistant", done: false, raw: parsed };
+    } else if (type === "response.web_search_call.in_progress") {
+      const ev = parseWebSearchEvent(parsed, "in_progress");
+      if (ev) yield { delta: "", role: "assistant", done: false, searchEvent: ev, raw: parsed };
+    } else if (type === "response.web_search_call.searching") {
+      const ev = parseWebSearchEvent(parsed, "searching");
+      if (ev) yield { delta: "", role: "assistant", done: false, searchEvent: ev, raw: parsed };
+    } else if (type === "response.web_search_call.completed") {
+      const ev = parseWebSearchEvent(parsed, "completed");
+      if (ev) yield { delta: "", role: "assistant", done: false, searchEvent: ev, raw: parsed };
+    } else if (
+      type === "response.output_text.annotation.added" &&
+      parsed.annotation &&
+      typeof parsed.annotation === "object"
+    ) {
+      collectUrlCitation(parsed.annotation, seenCitations);
     } else if (
       type === "response.output_item.done" &&
       parsed.item &&
@@ -340,9 +466,24 @@ export async function* iterateResponsesStream(
           rawArguments: rawArgs,
           ...(parseError !== undefined ? { argumentsParseError: parseError } : {}),
         });
+      } else if (item.type === "web_search_call") {
+        const ev = parseWebSearchEvent(item, "completed");
+        if (ev) yield { delta: "", role: "assistant", done: false, searchEvent: ev, raw: parsed };
+      } else if (item.type === "message" && Array.isArray(item.content)) {
+        collectCitationsFromMessageContent(item.content, seenCitations);
       }
     } else if (type === "response.completed" && parsed.response && typeof parsed.response === "object") {
       const resp = parsed.response as Record<string, unknown>;
+      if (Array.isArray(resp.output)) {
+        for (const outItem of resp.output) {
+          if (outItem && typeof outItem === "object") {
+            const obj = outItem as Record<string, unknown>;
+            if (obj.type === "message" && Array.isArray(obj.content)) {
+              collectCitationsFromMessageContent(obj.content, seenCitations);
+            }
+          }
+        }
+      }
       accumulatedUsage = parseResponsesUsage(resp.usage) ?? accumulatedUsage;
       lastStopReason =
         toolCalls.length > 0
@@ -350,11 +491,13 @@ export async function* iterateResponsesStream(
           : typeof resp.status === "string"
             ? resp.status
             : "completed";
+      const citations = seenCitations.size > 0 ? Array.from(seenCitations.values()) : undefined;
       yield {
         delta: "",
         role: "assistant",
         done: true,
         toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+        ...(citations ? { citations } : {}),
         stopReason: lastStopReason,
         usage: accumulatedUsage,
         raw: parsed,
@@ -363,11 +506,13 @@ export async function* iterateResponsesStream(
     }
   }
 
+  const citations = seenCitations.size > 0 ? Array.from(seenCitations.values()) : undefined;
   yield {
     delta: "",
     role: "assistant",
     done: true,
     toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+    ...(citations ? { citations } : {}),
     stopReason: lastStopReason,
     usage: accumulatedUsage,
   };
