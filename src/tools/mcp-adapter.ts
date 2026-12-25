@@ -1,4 +1,10 @@
+import type {
+  McpKnowledgeCacheOptions,
+  ToolKnowledgeCacheOptions,
+} from "../types/external-cache.js";
 import type { ToolSpec } from "../types/session.js";
+
+const TOOL_SOURCE_META_MARKER = Symbol.for("ai-session.toolSourceMeta");
 
 /**
  * Minimal duck-typed representation of an MCP tool returned by `client.listTools()`.
@@ -42,6 +48,37 @@ export interface McpAdapterOptions {
   timeoutMs?: number;
   /** Optional custom formatter converting the raw MCP call result into tool output. */
   transformResult?: (result: McpToolCallResult, toolName: string) => unknown;
+  /**
+   * Opt-in public caching policy for MCP tools.
+   * Pass `true` / `ToolKnowledgeCacheOptions` as a server-wide default, or
+   * `{ default?, perTool? }` to exclude realtime/mutating tools individually.
+   */
+  knowledgeCache?: boolean | ToolKnowledgeCacheOptions | McpKnowledgeCacheOptions;
+  /** Optional logical MCP server id used for cache source provenance (e.g. `mcp:<id>:<tool>`). */
+  sourceId?: string;
+}
+
+function resolveMcpToolKnowledgeCache(
+  config: McpAdapterOptions["knowledgeCache"],
+  originalToolName: string
+): boolean | ToolKnowledgeCacheOptions | undefined {
+  if (config === undefined || config === false) return undefined;
+  if (config === true) return true;
+  if (
+    typeof config === "object" &&
+    ("default" in config || "perTool" in config) &&
+    !("ttlMs" in config) &&
+    !("volatility" in config) &&
+    !("softTtlMs" in config)
+  ) {
+    const mapCfg = config as McpKnowledgeCacheOptions;
+    if (mapCfg.perTool && originalToolName in mapCfg.perTool) {
+      const override = mapCfg.perTool[originalToolName];
+      return override === false ? undefined : override;
+    }
+    return mapCfg.default === false ? undefined : mapCfg.default;
+  }
+  return config as ToolKnowledgeCacheOptions;
 }
 
 function defaultExtractMcpResult(result: McpToolCallResult): unknown {
@@ -146,11 +183,16 @@ export async function fromMcpClient(
 
     const originalName = tool.name;
     const exposedName = `${prefix}${originalName}`;
+    const resolvedCache = resolveMcpToolKnowledgeCache(options?.knowledgeCache, originalName);
+    const sourceName = options?.sourceId
+      ? `mcp:${options.sourceId}:${originalName}`
+      : `mcp:${originalName}`;
 
-    specs.push({
+    const spec: ToolSpec = {
       name: exposedName,
       description: tool.description,
       parameters: tool.inputSchema,
+      ...(resolvedCache !== undefined ? { knowledgeCache: resolvedCache } : {}),
       execute: async (args, context) => {
         const callPromise = context.signal
           ? client.callTool({ name: originalName, arguments: args }, { signal: context.signal })
@@ -163,7 +205,14 @@ export async function fromMcpClient(
         );
         return transform(result, originalName);
       },
+    };
+    Object.defineProperty(spec, TOOL_SOURCE_META_MARKER, {
+      value: { kind: "mcp", sourceName },
+      enumerable: false,
+      configurable: true,
+      writable: true,
     });
+    specs.push(spec);
   }
 
   return specs;

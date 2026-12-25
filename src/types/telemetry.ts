@@ -197,6 +197,16 @@ export interface AIClientHealth {
       tags: number;
       hasFTS5: boolean;
     };
+    cache?: {
+      entries: number;
+      fresh: number;
+      stale: number;
+      expired: number;
+      webSearchEntries: number;
+      toolEntries: number;
+      mcpEntries: number;
+      hasFTS5: boolean;
+    };
   };
   memory?: {
     enabled: boolean;

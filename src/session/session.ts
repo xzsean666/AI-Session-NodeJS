@@ -10,7 +10,10 @@ import { safeInvokeHook, type AIClientHooks, type Logger } from "../types/teleme
 import { LoadBalancedProvider } from "../provider/load-balanced-provider.js";
 import { ConflictError, InvalidRequestError } from "../types/errors.js";
 import type { SessionKnowledgeOptions } from "../types/knowledge.js";
+import type { SessionExternalCacheOptions } from "../types/external-cache.js";
 import type { KnowledgeService } from "../knowledge/knowledge-service.js";
+import type { ExternalCacheService } from "../knowledge/external-cache-service.js";
+import { stripWebCacheBlock } from "../knowledge/external-cache-extractor.js";
 import {
   DEFAULT_MEMORY_DEFAULTS, type MemoryKind, type MemoryRecord,
   type MemoryRetrievalOptions, type ResolvedSessionTags,
@@ -107,6 +110,8 @@ export class Session {
   private data?: SessionData;
   private knowledgeService?: KnowledgeService;
   private sessionKnowledgeOptions?: SessionKnowledgeOptions;
+  private externalCache?: ExternalCacheService;
+  private sessionWebCacheOptions?: SessionExternalCacheOptions;
   private memoryManager?: MemoryManager;
   private sessionMemoryOptions?: SessionMemoryOptions;
   private resolvedMemoryTags?: ResolvedSessionTags;
@@ -172,6 +177,8 @@ export class Session {
     system?: string;
     knowledge?: SessionKnowledgeOptions;
     knowledgeService?: KnowledgeService;
+    webCache?: boolean | SessionExternalCacheOptions;
+    externalCache?: ExternalCacheService;
     metadata?: Record<string, unknown>;
     pinnedTarget?: number | string | EndpointTarget;
     pinSession?: boolean;
@@ -219,6 +226,16 @@ export class Session {
     this.contextBuilder = options.contextBuilder;
     this.knowledgeService = options.knowledgeService;
     this.sessionKnowledgeOptions = options.knowledge;
+    this.externalCache = options.externalCache ?? options.knowledgeService?.cache;
+    if (options.webCache) {
+      const normalizedWebCache: SessionExternalCacheOptions =
+        options.webCache === true
+          ? { enabled: true }
+          : { enabled: options.webCache.enabled !== false, ...options.webCache };
+      if (normalizedWebCache.enabled !== false) {
+        this.sessionWebCacheOptions = normalizedWebCache;
+      }
+    }
     if (typeof options.system === "string") {
       this.initialSystem = options.system;
     }
@@ -389,7 +406,10 @@ export class Session {
     return buildTurnRequest({
       userId: this.userId, sessionId: this.sessionId, sessionData, userMessage,
       provider: this.provider, knowledgeService: this.knowledgeService,
-      sessionKnowledgeOptions: this.sessionKnowledgeOptions, contextBuilder: this.contextBuilder,
+      sessionKnowledgeOptions: this.sessionKnowledgeOptions,
+      externalCache: this.externalCache,
+      sessionWebCacheOptions: this.sessionWebCacheOptions,
+      contextBuilder: this.contextBuilder,
       memoryManager: this.memoryManager, sessionMemoryOptions: this.sessionMemoryOptions,
       resolvedMemoryTags: this.resolvedMemoryTags, hooks: this.hooks, options,
       skipInlineMemoryPrompt: extra?.skipInlineMemoryPrompt,
@@ -430,6 +450,8 @@ export class Session {
       memoryManager: this.memoryManager,
       sessionMemoryOptions: this.sessionMemoryOptions,
       resolvedMemoryTags: this.resolvedMemoryTags,
+      externalCache: this.externalCache,
+      sessionWebCacheOptions: this.sessionWebCacheOptions,
       acquireLock: <T>(fn: () => Promise<T>) => this.acquireLock(fn),
       generateId: this.generateId.bind(this),
       ensureLoaded: this.ensureLoaded.bind(this),
@@ -577,6 +599,7 @@ export class Session {
             parallel: parallelToolCalls,
             timeoutMs: toolTimeoutMs,
             signal: options?.signal,
+            externalCache: this.externalCache,
             hooks: this.hooks,
             logger: this.logger,
           });
@@ -607,12 +630,30 @@ export class Session {
           getEffectiveExtractMode(this.memoryManager, this.sessionMemoryOptions) === "inline"
         ) {
           const stripped = stripMemoryBlock(
-            response.content,
+            cleanContent,
             getEffectiveBoundaryTags(this.memoryManager, this.sessionMemoryOptions)
           );
           cleanContent = stripped.cleanText;
           extractedJson = stripped.capturedJson;
           truncated = stripped.truncated;
+        }
+
+        let webCacheJson: string | null = null;
+        let webCacheTruncated = false;
+        const useWebCacheExtract = Boolean(
+          this.externalCache &&
+            this.sessionWebCacheOptions &&
+            this.sessionWebCacheOptions.enabled !== false &&
+            this.sessionWebCacheOptions.inlineExtract !== false
+        );
+        if (useWebCacheExtract) {
+          const strippedWeb = stripWebCacheBlock(
+            cleanContent,
+            this.sessionWebCacheOptions?.boundaryTags
+          );
+          cleanContent = strippedWeb.cleanText;
+          webCacheJson = strippedWeb.capturedJson;
+          webCacheTruncated = strippedWeb.truncated;
         }
 
         // If auto-execution exited because maxToolRounds was reached while the model still
@@ -661,6 +702,20 @@ export class Session {
             assistantRawText: cleanContent,
             extractedJsonText: extractedJson,
             truncated,
+          });
+        }
+
+        if (this.externalCache && useWebCacheExtract && webCacheJson && !webCacheTruncated) {
+          this.externalCache.saveWebSearchResult({
+            capturedJson: webCacheJson,
+            truncated: false,
+            userQuery:
+              typeof userMessage.content === "string"
+                ? userMessage.content
+                : JSON.stringify(userMessage.content),
+            searchEvents: response.searchEvents,
+            citations: response.citations,
+            ttlOverrides: this.sessionWebCacheOptions?.ttlOverrides,
           });
         }
 

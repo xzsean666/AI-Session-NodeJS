@@ -131,7 +131,7 @@ interface CacheEntry {
   expiresAt: number;
 }
 
-function stableStringify(value: unknown, seen: WeakSet<object> = new WeakSet()): string {
+export function stableStringify(value: unknown, seen: WeakSet<object> = new WeakSet()): string {
   if (value === null) {
     return "null";
   }

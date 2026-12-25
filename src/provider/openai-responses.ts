@@ -48,12 +48,18 @@ function parseWebSearchEvent(
     item.action && typeof item.action === "object"
       ? (item.action as Record<string, unknown>)
       : undefined;
-  const query =
-    typeof action?.query === "string" && action.query.trim()
-      ? action.query.trim()
-      : Array.isArray(action?.queries) && typeof action.queries[0] === "string"
-        ? String(action.queries[0]).trim() || undefined
-        : undefined;
+  const queries: string[] = [];
+  if (typeof action?.query === "string" && action.query.trim()) {
+    queries.push(action.query.trim());
+  }
+  if (Array.isArray(action?.queries)) {
+    for (const q of action.queries) {
+      if (typeof q === "string" && q.trim() && !queries.includes(q.trim())) {
+        queries.push(q.trim());
+      }
+    }
+  }
+  const query = queries[0];
   const sources = parseWebSearchSources(action?.sources);
 
   return {
@@ -61,6 +67,7 @@ function parseWebSearchEvent(
     callId,
     status,
     ...(query ? { query } : {}),
+    ...(queries.length > 1 || Array.isArray(action?.queries) ? { queries } : {}),
     ...(sources ? { sources } : {}),
   };
 }

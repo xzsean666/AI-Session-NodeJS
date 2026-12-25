@@ -1,6 +1,7 @@
 import type { TokenEstimatorFn } from "../context/token-estimator.js";
 import type { IProvider } from "../provider/provider.js";
 import type { IKnowledgeStore } from "../storage/knowledge-store-interface.js";
+import type { ExternalCacheConfig } from "./external-cache.js";
 import type { ScoredMemory } from "./memory.js";
 
 /**
@@ -625,4 +626,6 @@ export interface KnowledgeConfig {
   transformQuery?: KnowledgeQueryTransformFn;
   /** Custom token estimator. */
   tokenEstimator?: TokenEstimatorFn;
+  /** Optional configuration for the unified public external knowledge cache (`client.knowledge.cache`). */
+  cache?: boolean | ExternalCacheConfig;
 }

@@ -3,6 +3,7 @@ import type { ToolDefinition } from "../types/provider.js";
 import type { SessionData, ToolSpec } from "../types/session.js";
 import type { AIClientHooks, Logger } from "../types/telemetry.js";
 import { safeInvokeHook } from "../types/telemetry.js";
+import type { ExternalCacheService } from "../knowledge/external-cache-service.js";
 
 export interface PreparedTools {
   toolDefs?: ToolDefinition[];
@@ -174,10 +175,22 @@ export async function executeToolCall(params: {
   sessionId: string;
   signal?: AbortSignal;
   timeoutMs?: number;
+  externalCache?: ExternalCacheService;
   hooks?: AIClientHooks;
   logger?: Logger;
 }): Promise<string> {
-  const { call, toolMap, round, userId, sessionId, signal, timeoutMs, hooks, logger } = params;
+  const {
+    call,
+    toolMap,
+    round,
+    userId,
+    sessionId,
+    signal,
+    timeoutMs,
+    externalCache,
+    hooks,
+    logger,
+  } = params;
   if (signal?.aborted) {
     const reason = signal.reason;
     if (reason instanceof Error) {
@@ -208,39 +221,56 @@ export async function executeToolCall(params: {
     toolErr = new Error(`Tool "${call.name}" is not executable`);
     serializedResult = JSON.stringify({ error: (toolErr as Error).message });
   } else {
-    try {
-      const rawResult = await runWithOptionalTimeout(
-        (effectiveSignal) =>
-          Promise.resolve(
-            spec.execute!(call.arguments ?? {}, {
-              callId: call.id,
-              toolName: call.name,
-              userId,
-              sessionId,
-              signal: effectiveSignal,
-            })
-          ),
-        timeoutMs,
-        call.name,
-        signal
-      );
-      serializedResult =
-        typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult ?? null);
-    } catch (err) {
-      if ((err instanceof Error && err.name === "AbortError") || signal?.aborted) {
-        throw err;
+    const callArgs = call.arguments ?? {};
+    const cachedHit =
+      externalCache && spec.knowledgeCache
+        ? externalCache.lookupToolResult({ spec, args: callArgs })
+        : null;
+    if (cachedHit) {
+      serializedResult = cachedHit.serialized;
+    } else {
+      try {
+        const rawResult = await runWithOptionalTimeout(
+          (effectiveSignal) =>
+            Promise.resolve(
+              spec.execute!(callArgs, {
+                callId: call.id,
+                toolName: call.name,
+                userId,
+                sessionId,
+                signal: effectiveSignal,
+              })
+            ),
+          timeoutMs,
+          call.name,
+          signal
+        );
+        serializedResult =
+          typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult ?? null);
+        if (externalCache && spec.knowledgeCache) {
+          externalCache.saveToolResult({
+            spec,
+            args: callArgs,
+            rawResult,
+            serializedResult,
+          });
+        }
+      } catch (err) {
+        if ((err instanceof Error && err.name === "AbortError") || signal?.aborted) {
+          throw err;
+        }
+        toolOk = false;
+        toolErr = err;
+        serializedResult = JSON.stringify({
+          error: err instanceof Error ? err.message : String(err),
+        });
+        logger?.warn?.("Tool execution failed", {
+          toolName: call.name,
+          callId: call.id,
+          sessionId,
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
-      toolOk = false;
-      toolErr = err;
-      serializedResult = JSON.stringify({
-        error: err instanceof Error ? err.message : String(err),
-      });
-      logger?.warn?.("Tool execution failed", {
-        toolName: call.name,
-        callId: call.id,
-        sessionId,
-        error: err instanceof Error ? err.message : String(err),
-      });
     }
   }
 
@@ -278,6 +308,7 @@ export async function executeToolCallsBatch<
   parallel?: boolean;
   timeoutMs?: number;
   signal?: AbortSignal;
+  externalCache?: ExternalCacheService;
   hooks?: AIClientHooks;
   logger?: Logger;
 }): Promise<Array<ToolExecutionBatchResult<TCall>>> {

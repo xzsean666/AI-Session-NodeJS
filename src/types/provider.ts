@@ -207,6 +207,8 @@ export interface StreamSearchEvent {
   callId: string;
   status: "in_progress" | "searching" | "completed" | "failed";
   query?: string;
+  /** All queries issued by the search call when the provider supplies a list (e.g. `action.queries`). */
+  queries?: string[];
   sources?: Array<{ url: string; title?: string }>;
 }
 

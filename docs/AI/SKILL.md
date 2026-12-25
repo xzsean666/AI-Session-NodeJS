@@ -73,6 +73,7 @@ pnpm add git+https://github.com/xzsean666/AI-Session-NodeJS.git
 | 跨会话记住用户偏好/事实（默认后台 `async` 稳存 + 多租户隔离） | `ai.session({ ..., memory: true \| string[] \| SessionMemoryOptions })` |
 | 强模型想省掉后台提取调用（单次调用内联提取） | `memory: { enabled: true, extractMode: "inline" }` |
 | 让模型自动调用本地函数 | `tools: [{ name, description, parameters, execute }]` + `session.chat(...)` |
+| 缓存公共 Tool/MCP 调用与自带 `web_search` 结果（TTL 软硬过期 + Pre-put RAG） | `externalCache: true` + `ToolSpec.knowledgeCache` / `McpAdapterOptions.knowledgeCache` + `SessionOptions.webCache: true` |
 | 跨多个会话/项目统一挂载本地工具、任意远程 HTTP MCP 或本地 stdio MCP | `new AIClient({ tools, mcp: [{ id, url, apiKey, apiKeyHeader, headers }], mcpInitPolicy })` 或 `await ai.tools.addMcp(...)`（Node 本地子进程可用 `createStdioMcpClient`） |
 | 稳定拿到结构化 JSON 对象 | `session.chatJson<T>(prompt, { schema, validate, maxParseRetries })` |
 | 接 Redis / Cloudflare D1 / PostgreSQL | 注入 `new RedisStorage(...)` / `new D1Storage(...)` / `new PostgresStorage(...)` |
@@ -446,6 +447,42 @@ const result = await session.chatJson<{ name: string; score: number }>(
   }
 );
 console.log(result.data);
+```
+
+### 4.8.1 公共外部知识缓存（Tool/MCP 结果 + 模型自带 `web_search`）
+
+```ts
+import { AIClient } from "ai-session";
+
+const ai = new AIClient({
+  provider: { protocol: "openai", apiMode: "responses", baseUrl: "...", apiKey: "...", model: "gpt-4o" },
+  externalCache: true, // 共享 SQLite 连接，独立表族 ai_ext_cache_entries + ai_ext_cache_fts
+  mcp: [
+    {
+      id: "docs",
+      url: "https://example.com/mcp",
+      knowledgeCache: {
+        default: { volatility: "medium" }, // 软 14d / 硬 90d
+        perTool: { get_live_price: false }, // 排除实时工具
+      },
+    },
+  ],
+  tools: [
+    {
+      name: "lookup_spec",
+      description: "查询公开规范文档",
+      knowledgeCache: true, // 默认 short: 软 1d / 硬 7d；Fresh 命中 0ms 返回，Stale 自动重跑刷新
+      execute: async (args) => ({ spec: `spec for ${args.name}` }),
+    },
+  ],
+});
+
+// 保守模式 Pre-put RAG + inline <<<AI_WEB_CACHE>>> 零泄漏提取（不推流、不落历史）
+const session = ai.session({ userId: "u1", sessionId: "s1", webCache: true });
+await session.chat("Node.js 22 LTS 发布时间？");
+
+// 可选：向 Agent 暴露独立只读缓存查询工具（与权威 query_knowledge 隔离）
+const cacheTool = ai.knowledge.cache!.createTool(); // 默认工具名: "query_external_cache"
 ```
 
 ### 4.9 存储适配器与 `ai-session/core`（Edge / 外部数据库）

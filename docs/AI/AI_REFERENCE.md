@@ -11,8 +11,8 @@
 
 | Entrypoint | Source | Node Built-ins | Key Exports |
 | --- | --- | --- | --- |
-| `ai-session` | `src/index.ts` | `node:sqlite`, `node:fs`, `node:path`, `node:module`, `node:crypto`, `node:child_process` | Everything below + `AIClient`, `SQLiteStorage`, `SQLiteKnowledgeStore`, `SQLiteMemoryStorage`, `nodeKnowledgeFsAdapter`, `nodeMemoryFsMirrorAdapter` (auto-registers both Node FS adapters), `createStdioMcpClient` |
-| `ai-session/core` | `src/core.ts` | **NONE** | `VERSION`, all types/errors (incl. `types/knowledge`), `MemoryStorage`, `CachedStorage`, `RedisStorage`, `D1Storage`, `D1MemoryStorage`, `D1KnowledgeStore`, `PostgresStorage`, `PostgresMemoryStorage`, `PostgresKnowledgeStore`, `IAsyncKnowledgeStore`, `InMemoryMemoryStorage`, `InMemoryKnowledgeStore`, `IKnowledgeStore`, `KnowledgeService`, `MemoryManager` + `computeMemoryContentHash` + `MemoryFsMirrorAdapter` type + pure memory modules (`tag-utils`, `memory-stream-filter`, `memory-extractor`, `memory-retriever`), pure knowledge helpers (`chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`, `query-utils`), all providers (`OpenAICompatibleProvider` incl. `apiMode: "responses"`, `AnthropicProvider`, `GeminiProvider`, `LoadBalancedProvider`, `normalizeEndpointTargets`) + multimodal helpers (`parseDataUrl`, `bytesToBase64`, `createImagePart`, `createDocumentPart`, `createAudioPart`), zero-dependency MCP adapter & registry (`fromMcpClient`, `createHttpMcpClient`, `ToolRegistry`, `mergeToolSpecs`), `ResponseCache` + `CachedProvider`, `ContextManager` + `pruneHistoricalImages` + `defaultTokenEstimator` + `summarizeConversation`, `Session`, `session-helpers`, `SessionStream` |
+| `ai-session` | `src/index.ts` | `node:sqlite`, `node:fs`, `node:path`, `node:module`, `node:crypto`, `node:child_process` | Everything below + `AIClient`, `SQLiteStorage`, `SQLiteKnowledgeStore`, `SQLiteExternalCacheStore`, `SQLiteMemoryStorage`, `nodeKnowledgeFsAdapter`, `nodeMemoryFsMirrorAdapter` (auto-registers both Node FS adapters), `createStdioMcpClient` |
+| `ai-session/core` | `src/core.ts` | **NONE** | `VERSION`, all types/errors (incl. `types/knowledge`, `types/external-cache`), `MemoryStorage`, `CachedStorage`, `RedisStorage`, `D1Storage`, `D1MemoryStorage`, `D1KnowledgeStore`, `PostgresStorage`, `PostgresMemoryStorage`, `PostgresKnowledgeStore`, `IAsyncKnowledgeStore`, `InMemoryMemoryStorage`, `InMemoryKnowledgeStore`, `InMemoryExternalCacheStore`, `IExternalCacheStore`, `IKnowledgeStore`, `KnowledgeService`, `ExternalCacheService`, `MemoryManager` + `computeMemoryContentHash` + `MemoryFsMirrorAdapter` type + pure memory modules (`tag-utils`, `memory-stream-filter`, `memory-extractor`, `memory-retriever`), pure knowledge helpers (`chunkMarkdown`, `extractMarkdownTOC`, `extractCodeSkeleton`, `query-utils`, `external-cache-utils`, `external-cache-extractor`), all providers (`OpenAICompatibleProvider` incl. `apiMode: "responses"`, `AnthropicProvider`, `GeminiProvider`, `LoadBalancedProvider`, `normalizeEndpointTargets`) + multimodal helpers (`parseDataUrl`, `bytesToBase64`, `createImagePart`, `createDocumentPart`, `createAudioPart`), zero-dependency MCP adapter & registry (`fromMcpClient`, `createHttpMcpClient`, `ToolRegistry`, `mergeToolSpecs`), `ResponseCache` + `CachedProvider`, `ContextManager` + `pruneHistoricalImages` + `defaultTokenEstimator` + `summarizeConversation`, `Session`, `session-helpers`, `SessionStream` |
 
 Constraints:
 - `engines.node`: `>=20.0.0`
@@ -59,6 +59,7 @@ interface AIClientOptions {
   cacheControl?: boolean;                  // default explicit prompt caching breakpoints (system + tools)
   memory?: boolean | MemoryConfig;         // default: disabled until enabled or ai.memory accessed
   knowledge?: boolean | KnowledgeConfig;   // default: lazy dual-pool KnowledgeService sharing SQLite DB
+  externalCache?: boolean | ExternalCacheConfig; // unified public external cache (`client.knowledge.cache`, `ai_ext_cache_*`)
   tools?: ToolSpec[];                      // registered immediately on client.tools
   mcp?: McpRegistration[];                 // queued for lazy connect on first turn (or await client.tools.ready())
   mcpInitPolicy?: "throw" | "warn";        // default: "throw" ("warn" degrades gracefully; retry via retryFailedMcp())
@@ -94,6 +95,7 @@ interface SessionOptions {
   sessionId: string;                       // required, non-empty
   system?: string;
   knowledge?: SessionKnowledgeOptions;
+  webCache?: boolean | SessionExternalCacheOptions; // conservative pre-put RAG + inline `<<<AI_WEB_CACHE>>>` extraction
   metadata?: Record<string, unknown>;
   pinnedTarget?: number | string | EndpointTarget;
   pinSession?: boolean;                    // per-session override for session pinning
@@ -320,6 +322,8 @@ Custom persistence: implement `IMemoryStorage` (`src/storage/memory-storage-inte
 | --- | --- | --- |
 | `SQLiteStorage` | `{ dbPath?: string }` (default `"./data/ai-session.db"`, or `":memory:"`) | Node >= 22.5, WAL + `mmap_size=256MB`; `session_storage` v3: dedicated `version` column, cascading FK on `ai_session_messages` (single source of truth, no legacy fallback), prefix-fingerprint fast-path sync; helpers: `pruneInactiveSessions()`, `getStorageStats()`, `checkpoint()`, `optimize()`, `vacuum()` |
 | `SQLiteKnowledgeStore` | `{ db?, dbPath?, ownsConnection?, tokenizer?: "unicode61" \| "trigram" }` | Dual-pool isolated tables with cascading FKs & **external-content FTS5 + triggers**: `ai_kb_*` (+ `ai_kb_fts`) and `ai_tag_kb_*` (+ `ai_tag_kb_fts`), `ai_schema_migrations` (`knowledge_storage` v2); helpers: `rebuildFTS()`, `optimize()`. Configurable via `AIClientOptions.knowledge.tokenizer` |
+| `SQLiteExternalCacheStore` | `{ db?, dbPath?, ownsConnection?, tokenizer?: "unicode61" \| "trigram" }` | Physically isolated public external cache (`ai_ext_cache_entries` + external-content FTS5 `ai_ext_cache_fts` + triggers), `ai_schema_migrations` (`external_cache_storage` v1); fresh/stale/expired TTL windows, URL-overlap/topic/query merge, `prune()`, `rebuildFTS()`, `optimize()` |
+| `InMemoryExternalCacheStore` | none | Runtime-agnostic in-memory `IExternalCacheStore` (`ai-session/core`) |
 | `SQLiteMemoryStorage` | `{ db?, dbPath?, ownsConnection?, tokenizer?: "unicode61" \| "trigram" }` | Dual-index (`ai_memory_keywords` + `rowid`-aligned `ai_memories_fts`), `ai_schema_migrations` (`persistent_memory` v3); helpers: `pruneEvents({ olderThanMs?, maxEvents? })`, `optimize()`, `rebuildFTS()`. Configurable via `AIClientOptions.memory.tokenizer` |
 | `InMemoryKnowledgeStore` | none | Runtime-agnostic dual-pool in-memory store (`ai-session/core`) |
 | `MemoryStorage` | none | In-memory Map |
@@ -361,7 +365,7 @@ Custom persistence: implement `IMemoryStorage` (`src/storage/memory-storage-inte
 
 `Logger`: `{ debug?, info?, warn?, error? }` (compatible with `console`, `pino`, `winston`).
 
-`AIClientHealth`: `{ ok, provider: { protocol, loadBalancer? }, cache?, storage: { type, cachedSessions?, schemaVersion? }, knowledge?: { enabled, kb?, tag? }, memory?: { enabled, totalMemories?, activeMemories?, tagCount? }, tools?: { count, sources, pendingMcp, failedMcp }, timestamp }`.
+`AIClientHealth`: `{ ok, provider: { protocol, loadBalancer? }, cache?, storage: { type, cachedSessions?, schemaVersion? }, knowledge?: { enabled, kb?, tag?, cache? }, memory?: { enabled, totalMemories?, activeMemories?, tagCount? }, tools?: { count, sources, pendingMcp, failedMcp }, timestamp }`.
 
 ### 8.2 Error Hierarchy (`src/types/errors.ts`)
 ```text
@@ -387,6 +391,11 @@ Error
   - App KB pool: `ai_kb_sources`, `ai_kb_docs`, `ai_kb_chunks`, `ai_kb_fts` (external-content FTS5 + triggers).
   - Scoped Tag KB pool: `ai_tag_kb_sources`, `ai_tag_kb_docs`, `ai_tag_kb_doc_tags`, `ai_tag_kb_chunks`, `ai_tag_kb_chunk_tags`, `ai_tag_kb_fts` (external-content FTS5 + triggers).
 - Persistent memory (`SQLiteMemoryStorage`, `persistent_memory` v3): `ai_memories`, `ai_memory_tags`, `ai_memory_keywords`, `ai_memory_events`, `ai_memories_fts` (`rowid`-aligned FTS5), `ai_schema_migrations`.
+- Public external knowledge cache (`SQLiteExternalCacheStore`, `external_cache_storage` v1): `ai_ext_cache_entries` (unified pool for opt-in Tool/MCP `knowledgeCache` results and verified inline `web_search` entries; soft/hard TTL windows, `cache_key` exact replay index, URL/topic/query merge), `ai_ext_cache_fts` (external-content FTS5 + triggers), `ai_schema_migrations`.
+  - Default TTL tiers (`DEFAULT_EXTERNAL_CACHE_TTL_MS`): `realtime` (never cached), `short` (soft 1d / hard 7d; default for `knowledgeCache: true`), `medium` (soft 14d / hard 90d), `evergreen` (soft 180d / hard 365d).
+  - Tool/MCP opt-in: `ToolSpec.knowledgeCache?: boolean | ToolKnowledgeCacheOptions`; `McpAdapterOptions.knowledgeCache?: boolean | ToolKnowledgeCacheOptions | McpKnowledgeCacheOptions` (`{ default?, perTool? }`).
+  - Session opt-in: `SessionOptions.webCache?: boolean | SessionExternalCacheOptions` (default conservative `prePut: true` ephemeral `<retrieved_external_cache>`, `includeStale: true`, `inlineExtract: true` using `<<<AI_WEB_CACHE>>>...<<<END_AI_WEB_CACHE>>>` zero-leak filter with real-search + URL-whitelist verification).
+  - Standalone tool: `client.knowledge.cache.createTool()` (default `"query_external_cache"`, intentionally separate from `query_knowledge`).
 
 ---
 

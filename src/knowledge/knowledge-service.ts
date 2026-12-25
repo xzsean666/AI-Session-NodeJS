@@ -32,6 +32,7 @@ import {
 import type { ParsedScopedTag } from "../types/memory.js";
 import type { ToolSpec } from "../types/session.js";
 import type { KnowledgeSearchEvent } from "../types/telemetry.js";
+import type { ExternalCacheService } from "./external-cache-service.js";
 import { extractCodeSkeleton } from "./code-skeleton.js";
 import type { KnowledgeFsAdapter, KnowledgeFsWatcherHandle } from "./fs-sync.js";
 import { syncKnowledgeGroups } from "./knowledge-groups.js";
@@ -109,6 +110,8 @@ export interface KnowledgeServiceOptions extends KnowledgeConfig {
   fsAdapter?: KnowledgeFsAdapter;
   /** Optional telemetry hook invoked after every search/buildContext call. */
   onSearch?: (event: KnowledgeSearchEvent) => void;
+  /** Optional shared public external knowledge cache service (`client.knowledge.cache`). */
+  externalCache?: ExternalCacheService;
 }
 
 /**
@@ -133,6 +136,8 @@ export class KnowledgeService {
 
   public readonly store: IKnowledgeStore;
   public readonly config: KnowledgeConfig;
+  /** Unified public external knowledge cache (`ai_ext_cache_*`: Tool/MCP results + verified `web_search`). */
+  public readonly cache?: ExternalCacheService;
   private readonly fsAdapter?: KnowledgeFsAdapter;
   private readonly tokenEstimator: TokenEstimatorFn;
   private readonly defaultAllowSharedWrite: boolean;
@@ -188,6 +193,7 @@ export class KnowledgeService {
   constructor(store: IKnowledgeStore, options: KnowledgeServiceOptions = {}) {
     this.store = store;
     this.config = options;
+    this.cache = options.externalCache;
     this.fsAdapter = options.fsAdapter ?? KnowledgeService.defaultFsAdapter;
     this.tokenEstimator = options.tokenEstimator ?? defaultTokenEstimator;
     this.defaultAllowSharedWrite =

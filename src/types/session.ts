@@ -1,6 +1,10 @@
 import type { Message, ToolCall } from "./message.js";
 import type { SessionKnowledgeOptions } from "./knowledge.js";
 import type {
+  SessionExternalCacheOptions,
+  ToolKnowledgeCacheOptions,
+} from "./external-cache.js";
+import type {
   EndpointTarget,
   ReasoningSetting,
   SourceCitation,
@@ -30,6 +34,12 @@ export type ToolHandler = (
  */
 export interface ToolSpec extends ToolDefinition {
   execute?: ToolHandler;
+  /**
+   * Opt-in public caching policy for deterministic, non-mutating, non-private tools.
+   * Fresh hits return directly in 0ms without re-invoking `execute`; results are also
+   * optionally indexed in FTS5 (`ai_ext_cache_fts`) for cross-query pre-put RAG.
+   */
+  knowledgeCache?: boolean | ToolKnowledgeCacheOptions;
 }
 
 export interface PinnedTargetInfo {
@@ -102,6 +112,11 @@ export interface SessionOptions {
    * - `SessionMemoryOptions`: full per-session memory options (`readTags`, `writeTags`, `allowSharedWrite`, etc.)
    */
   memory?: boolean | string[] | SessionMemoryOptions;
+  /**
+   * Enable and configure the unified public external knowledge cache for this session
+   * (`ai_ext_cache_*`: conservative pre-put RAG + inline `<<<AI_WEB_CACHE>>>` extraction).
+   */
+  webCache?: boolean | SessionExternalCacheOptions;
   /**
    * Default tools available for every turn in this session.
    * When tools include an `execute` handler, `session.chat()` runs a bounded tool-calling loop automatically.

@@ -1,7 +1,10 @@
 import type { IProvider } from "../provider/provider.js";
 import type { KnowledgeService } from "../knowledge/knowledge-service.js";
+import type { ExternalCacheService } from "../knowledge/external-cache-service.js";
+import { buildWebCacheExtractInstruction } from "../knowledge/external-cache-extractor.js";
 import { routeKnowledgeBasesWithFallback } from "../knowledge/knowledge-router.js";
 import type { MemoryManager } from "../memory/memory-manager.js";
+import type { SessionExternalCacheOptions } from "../types/external-cache.js";
 import type { SessionKnowledgeOptions } from "../types/knowledge.js";
 import {
   DEFAULT_MEMORY_DEFAULTS,
@@ -67,6 +70,8 @@ export interface BuildTurnRequestParams {
   provider: IProvider;
   knowledgeService?: KnowledgeService;
   sessionKnowledgeOptions?: SessionKnowledgeOptions;
+  externalCache?: ExternalCacheService;
+  sessionWebCacheOptions?: SessionExternalCacheOptions;
   contextBuilder?: SessionContextBuilder;
   memoryManager?: MemoryManager;
   sessionMemoryOptions?: SessionMemoryOptions;
@@ -91,6 +96,8 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
     provider,
     knowledgeService,
     sessionKnowledgeOptions,
+    externalCache,
+    sessionWebCacheOptions,
     contextBuilder,
     memoryManager,
     sessionMemoryOptions,
@@ -221,6 +228,38 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
     }
   }
 
+  // Pre-compute optional public external cache (web_search + tool/MCP) inline instruction & pre-put RAG
+  let inlineWebCacheInstruction: string | undefined;
+  let retrievedExternalCacheContext: string | undefined;
+
+  if (externalCache && sessionWebCacheOptions && sessionWebCacheOptions.enabled !== false) {
+    if (sessionWebCacheOptions.inlineExtract !== false && !skipInlineMemoryPrompt) {
+      inlineWebCacheInstruction = buildWebCacheExtractInstruction({
+        boundaryTags: sessionWebCacheOptions.boundaryTags,
+        customExtractRules: sessionWebCacheOptions.customExtractRules,
+      });
+      reservedSystemTokens += estimator(inlineWebCacheInstruction) + 2;
+      if (sessionWebCacheOptions.noCache !== false) {
+        customOptions = { ...customOptions, noCache: true };
+      }
+    }
+
+    if (sessionWebCacheOptions.prePut !== false) {
+      const prePut = externalCache.buildContext({
+        query: extractTextFromContent(userMessage.content),
+        history: sessionData.messages,
+        limit: sessionWebCacheOptions.limit,
+        maxTokens: sessionWebCacheOptions.maxTokens,
+        includeStale: sessionWebCacheOptions.includeStale,
+        sourceKinds: sessionWebCacheOptions.sourceKinds,
+      });
+      if (prePut.formattedContext) {
+        retrievedExternalCacheContext = prePut.formattedContext;
+        reservedSystemTokens += estimator(prePut.formattedContext) + 8;
+      }
+    }
+  }
+
   if (contextBuilder) {
     const context = await contextBuilder.buildContext(sessionData, provider, {
       signal: options?.signal,
@@ -254,10 +293,28 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
   }
 
   // Apply KV-cache-friendly memory prompt & retrieved context injection
+  if (inlineWebCacheInstruction) {
+    systemPrompt = systemPrompt
+      ? `${systemPrompt}\n\n${inlineWebCacheInstruction}`
+      : inlineWebCacheInstruction;
+  }
+
   if (inlineMemoryInstruction) {
     systemPrompt = systemPrompt
       ? `${systemPrompt}\n\n${inlineMemoryInstruction}`
       : inlineMemoryInstruction;
+  }
+
+  if (retrievedExternalCacheContext) {
+    const maxTokens = (contextBuilder as { maxContextTokens?: number } | undefined)
+      ?.maxContextTokens;
+    requestMessages = injectEphemeralMemoryIntoMessages(
+      requestMessages,
+      retrievedExternalCacheContext,
+      maxTokens,
+      systemPrompt,
+      estimator
+    );
   }
 
   if (retrievedMemoryContext) {

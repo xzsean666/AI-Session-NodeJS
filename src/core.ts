@@ -13,6 +13,7 @@ export * from "./types/provider.js";
 export * from "./types/errors.js";
 export * from "./types/memory.js";
 export * from "./types/knowledge.js";
+export * from "./types/external-cache.js";
 export * from "./types/telemetry.js";
 export * from "./telemetry/otel.js";
 
@@ -31,6 +32,8 @@ export * from "./storage/knowledge-store-interface.js";
 export * from "./storage/knowledge-store-inmemory.js";
 export * from "./storage/d1-knowledge-store.js";
 export * from "./storage/postgres-knowledge-store.js";
+export * from "./storage/external-cache-store-interface.js";
+export * from "./storage/external-cache-store-inmemory.js";
 
 // Persistent Memory (pure modules)
 export * from "./memory/tag-utils.js";
@@ -48,6 +51,9 @@ export * from "./knowledge/query-expander.js";
 export * from "./knowledge/knowledge-router.js";
 export * from "./knowledge/knowledge-groups.js";
 export * from "./knowledge/knowledge-service.js";
+export * from "./knowledge/external-cache-utils.js";
+export * from "./knowledge/external-cache-extractor.js";
+export * from "./knowledge/external-cache-service.js";
 
 // Providers & Load Balancing
 export * from "./provider/provider.js";

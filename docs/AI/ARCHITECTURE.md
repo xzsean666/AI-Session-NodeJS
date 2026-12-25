@@ -232,3 +232,20 @@ Session (memory flag: true | string[] | SessionMemoryOptions)
 - `ai_memory_keywords`：归一化关键词倒排索引表（解决中文 2 字词与 ID/错误码盲区）
 - `ai_memories_fts`：FTS5 虚表（`bm25()` 排序；运行前探测可用性）
 - `ai_memory_events`：维护与演进审计日志表（`add | merge | supersede | prune | archive | delete | consolidate`）
+
+---
+
+## 13. 公共外部知识缓存池（`ai_ext_cache_*` / `client.knowledge.cache`，TASK-028 ~ TASK-031）
+
+与 `ai_kb_*`、`ai_tag_kb_*`、`ai_memories_*` **物理隔离**的第 4 个公共池，统一承载：
+1. **显式 Opt-in 的 Tool / MCP 调用结果**（`ToolSpec.knowledgeCache`、`McpAdapterOptions.knowledgeCache` 支持 `{ default, perTool }`）：
+   - 按 `(sourceName, stableStringify(args))` 计算确定性 `cache_key`；
+   - **Fresh 期**执行前直接 0ms 返回缓存结果跳过远程调用；**Stale 期**或未命中真实执行并刷新覆盖；
+   - 默认同步写入 FTS5（`indexForRag: true`），支持跨问法 pre-put RAG 复用。
+2. **模型自带 `web_search` 触发后的 inline 结构化提取**：
+   - 复用 `MemoryStreamFilter` 状态机零泄漏剥离 `<<<AI_WEB_CACHE>>>...<<<END_AI_WEB_CACHE>>>`（不推流、不落历史）；
+   - 四重护栏：真搜索校验（需存在 `searchEvents` / `citations`）、URL 白名单交集、`isPublic !== false`、实时关键词拦截；
+   - 按 `normalized_query`、`topic` 或高重合归一化 `sources` URL（Jaccard `>= 0.5`）自动覆盖合并并保留别名。
+
+**默认 TTL 档位（`DEFAULT_EXTERNAL_CACHE_TTL_MS`）**：`realtime` 不入库；`short`（软 1 天 / 硬 7 天）；`medium`（软 14 天 / 硬 90 天）；`evergreen`（软 180 天 / 硬 365 天）。
+**保守模式 Pre-put RAG**：`SessionOptions.webCache` 命中后注入临时 `<retrieved_external_cache>`（不落历史），保留 `web_search` 与业务 Tool，并标明 `fresh | stale`、抓取时间与来源 URL。另提供独立 `client.knowledge.cache.createTool()`（默认 `query_external_cache`）。

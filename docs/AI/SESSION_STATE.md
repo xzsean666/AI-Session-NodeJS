@@ -6,13 +6,19 @@ AI Session SDK — 第四阶段：统一双池知识库重构（`client.knowledg
 
 ## Current Task
 
-全部任务（`TASK-001` ~ `TASK-027`）已实现并验证完成。
+全部任务（`TASK-001` ~ `TASK-031`）已实现并验证完成。
 
 ## Status
 
 DONE
 
 ## Completed
+
+### 第五阶段：公共外部知识缓存池（TASK-028 ~ TASK-031，2026-12-25）
+- **`TASK-028`**：新增 [src/types/external-cache.ts](../../src/types/external-cache.ts)、[src/knowledge/external-cache-utils.ts](../../src/knowledge/external-cache-utils.ts)、[src/storage/external-cache-store-interface.ts](../../src/storage/external-cache-store-interface.ts)、[src/storage/external-cache-store-inmemory.ts](../../src/storage/external-cache-store-inmemory.ts) 与 [src/storage/sqlite-external-cache-store.ts](../../src/storage/sqlite-external-cache-store.ts)（物理隔离 `ai_ext_cache_entries` + External Content FTS5 `ai_ext_cache_fts` + 自动同步触发器，`external_cache_storage` v1）。
+- **`TASK-029`**：补齐 [src/provider/openai-responses.ts](../../src/provider/openai-responses.ts) 多 `queries` 解析（保持单 `query` 向后兼容）与 [src/session/session-streaming.ts](../../src/session/session-streaming.ts) `searchEvents` 累积；新增 [src/knowledge/external-cache-extractor.ts](../../src/knowledge/external-cache-extractor.ts)（复用 `MemoryStreamFilter` 实现 `<<<AI_WEB_CACHE>>>` 零泄漏剥离，及真搜索校验、URL 白名单交集、`isPublic` 与实时关键词过滤四重护栏）。
+- **`TASK-030`**：新增 [src/knowledge/external-cache-service.ts](../../src/knowledge/external-cache-service.ts) 并挂载到 `client.knowledge.cache`；完成 `ToolSpec.knowledgeCache`、`McpAdapterOptions.knowledgeCache`（支持 `{ default, perTool }`）、Fresh 期 0ms 精确复用拦截、Stale 自动刷新、`SessionOptions.webCache` 保守模式 Pre-put RAG（`<retrieved_external_cache>` 临时容器）、独立 `createTool()`（默认 `query_external_cache`）及 `src/index.ts` / `src/core.ts` 导出。
+- **`TASK-031`**：新增 [test/storage/external-cache-store.test.ts](../../test/storage/external-cache-store.test.ts) 与 [test/knowledge/external-cache-integration.test.ts](../../test/knowledge/external-cache-integration.test.ts)，同步 `docs/AI/SKILL.md`、`docs/AI/AI_REFERENCE.md`、`docs/AI/ARCHITECTURE.md`、`docs/AI/TASK_INDEX.md`；`typecheck`、`typecheck:test`、`build`、`lint`、`test` 全量通过，`dist/core.mjs` / `dist/core.js` 零 `node:` 导入。
 
 ### 四项非阻塞边界全量升级（2026-12-23）
 - **外部存储全生态对齐**：新增零依赖纯 runtime-agnostic `PostgresMemoryStorage`（`JSONB` + 生成式 `tsvector` + `GIN`）、`IAsyncKnowledgeStore` 接口、`D1KnowledgeStore`（真 `node:sqlite` 引擎实测通过）与 `PostgresKnowledgeStore`，全部导出于 `ai-session` 与 `ai-session/core`。

@@ -2,13 +2,17 @@ import type { IStorage } from "../storage/storage.js";
 import type { IProvider } from "../provider/provider.js";
 import type { MemoryManager } from "../memory/memory-manager.js";
 import { MemoryStreamFilter } from "../memory/memory-stream-filter.js";
+import type { ExternalCacheService } from "../knowledge/external-cache-service.js";
+import { createWebCacheStreamFilter } from "../knowledge/external-cache-extractor.js";
+import type { SessionExternalCacheOptions } from "../types/external-cache.js";
 import type { ResolvedSessionTags, SessionMemoryOptions } from "../types/memory.js";
-import type { Message, MessageInput, ToolCall } from "../types/message.js";
+import { extractTextFromContent, type Message, type MessageInput, type ToolCall } from "../types/message.js";
 import type {
   ChatMessage,
   EndpointTarget,
   ProviderChunkResponse,
   ReasoningSetting,
+  StreamSearchEvent,
   TargetInfo,
 } from "../types/provider.js";
 import type { SessionChatOptions, SessionData, ToolSpec } from "../types/session.js";
@@ -41,6 +45,8 @@ export interface OpenChatStreamDeps {
   memoryManager?: MemoryManager;
   sessionMemoryOptions?: SessionMemoryOptions;
   resolvedMemoryTags?: ResolvedSessionTags;
+  externalCache?: ExternalCacheService;
+  sessionWebCacheOptions?: SessionExternalCacheOptions;
   acquireLock: <T>(fn: () => Promise<T>) => Promise<T>;
   generateId: () => string;
   ensureLoaded: () => Promise<SessionData>;
@@ -198,6 +204,16 @@ export async function openChatStream(
         )
       : null;
 
+    const useWebCacheFilter = Boolean(
+      deps.externalCache &&
+        deps.sessionWebCacheOptions &&
+        deps.sessionWebCacheOptions.enabled !== false &&
+        deps.sessionWebCacheOptions.inlineExtract !== false
+    );
+    const webCacheFilter = useWebCacheFilter
+      ? createWebCacheStreamFilter(deps.sessionWebCacheOptions?.boundaryTags)
+      : null;
+
     const isSessionStillCurrent = (): boolean => {
       if (deps.getLoadedData() !== baseSessionRef) {
         return false;
@@ -222,6 +238,7 @@ export async function openChatStream(
       let finalStopReason: string | undefined;
       let finalTarget: TargetInfo | undefined;
       const accumulatedCitations = new Map<string, NonNullable<ProviderChunkResponse["citations"]>[number]>();
+      const accumulatedSearchEvents = new Map<string, StreamSearchEvent>();
       let lastRaw: unknown;
       let wasCached = false;
       let completed = false;
@@ -253,6 +270,29 @@ export async function openChatStream(
             if (chunk.target) {
               finalTarget = chunk.target;
             }
+            if (chunk.searchEvent?.callId) {
+              const prevEv = accumulatedSearchEvents.get(chunk.searchEvent.callId);
+              if (!prevEv) {
+                accumulatedSearchEvents.set(chunk.searchEvent.callId, { ...chunk.searchEvent });
+              } else {
+                const mergedQueries = Array.from(
+                  new Set([
+                    ...(prevEv.queries ?? (prevEv.query ? [prevEv.query] : [])),
+                    ...(chunk.searchEvent.queries ?? (chunk.searchEvent.query ? [chunk.searchEvent.query] : [])),
+                  ])
+                );
+                const mergedSources = new Map<string, { url: string; title?: string }>();
+                for (const s of [...(prevEv.sources ?? []), ...(chunk.searchEvent.sources ?? [])]) {
+                  if (s?.url) mergedSources.set(s.url, s);
+                }
+                accumulatedSearchEvents.set(chunk.searchEvent.callId, {
+                  ...prevEv,
+                  ...chunk.searchEvent,
+                  ...(mergedQueries.length > 0 ? { query: mergedQueries[0], queries: mergedQueries } : {}),
+                  ...(mergedSources.size > 0 ? { sources: Array.from(mergedSources.values()) } : {}),
+                });
+              }
+            }
             if (chunk.citations?.length) {
               for (const cit of chunk.citations) {
                 if (cit?.url && !accumulatedCitations.has(cit.url)) {
@@ -273,8 +313,14 @@ export async function openChatStream(
               continue;
             }
 
-            if (memoryFilter) {
-              const safeDelta = chunk.delta ? memoryFilter.push(chunk.delta) : "";
+            if (memoryFilter || webCacheFilter) {
+              let safeDelta = chunk.delta ?? "";
+              if (memoryFilter && safeDelta) {
+                safeDelta = memoryFilter.push(safeDelta);
+              }
+              if (webCacheFilter && safeDelta) {
+                safeDelta = webCacheFilter.push(safeDelta);
+              }
               if (safeDelta) {
                 roundContent += safeDelta;
                 fullContent += safeDelta;
@@ -369,6 +415,7 @@ export async function openChatStream(
             parallel: parallelToolCalls,
             timeoutMs: toolTimeoutMs,
             signal: streamAbort.signal,
+            externalCache: deps.externalCache,
             hooks: deps.hooks,
             logger: deps.logger,
           });
@@ -428,22 +475,36 @@ export async function openChatStream(
 
         let capturedJson: string | null = null;
         let truncated = false;
+        let webCacheCapturedJson: string | null = null;
+        let webCacheTruncated = false;
         let flushedChunk: ProviderChunkResponse | undefined;
+        let flushedTail = "";
 
         if (memoryFilter) {
           const { flushed, result } = memoryFilter.finish();
-          if (flushed) {
-            flushedChunk = {
-              delta: flushed,
-              role: "assistant" as const,
-              done: false,
-              target: finalTarget,
-              raw: lastRaw,
-            };
+          flushedTail = flushed;
+          if (!webCacheFilter) {
+            fullContent = result.cleanText;
           }
-          fullContent = result.cleanText;
           capturedJson = result.capturedJson;
           truncated = result.truncated;
+        }
+        if (webCacheFilter) {
+          const fedFromMemory = flushedTail ? webCacheFilter.push(flushedTail) : "";
+          const { flushed, result } = webCacheFilter.finish();
+          flushedTail = fedFromMemory + flushed;
+          fullContent = result.cleanText;
+          webCacheCapturedJson = result.capturedJson;
+          webCacheTruncated = result.truncated;
+        }
+        if (flushedTail) {
+          flushedChunk = {
+            delta: flushedTail,
+            role: "assistant" as const,
+            done: false,
+            target: finalTarget,
+            raw: lastRaw,
+          };
         }
 
         // Persist BEFORE yielding any final `flushed` chunk so a consumer breaking
@@ -529,6 +590,28 @@ export async function openChatStream(
           });
         }
 
+        if (
+          deps.externalCache &&
+          useWebCacheFilter &&
+          webCacheCapturedJson &&
+          !webCacheTruncated
+        ) {
+          deps.externalCache.saveWebSearchResult({
+            capturedJson: webCacheCapturedJson,
+            truncated: false,
+            userQuery: extractTextFromContent(userMessage.content),
+            searchEvents:
+              accumulatedSearchEvents.size > 0
+                ? Array.from(accumulatedSearchEvents.values())
+                : undefined,
+            citations:
+              accumulatedCitations.size > 0
+                ? Array.from(accumulatedCitations.values())
+                : undefined,
+            ttlOverrides: deps.sessionWebCacheOptions?.ttlOverrides,
+          });
+        }
+
         if (flushedChunk) {
           yield flushedChunk;
         }
@@ -536,6 +619,10 @@ export async function openChatStream(
         if (memoryFilter) {
           // Swallow any unclosed memory JSON on abort/error
           const { result } = memoryFilter.finish();
+          fullContent = result.cleanText;
+        }
+        if (webCacheFilter) {
+          const { result } = webCacheFilter.finish();
           fullContent = result.cleanText;
         }
         const isAbort =

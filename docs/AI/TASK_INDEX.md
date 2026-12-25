@@ -31,5 +31,9 @@
 | [TASK-025](tasks/TASK-025.md) | 实现统一 `KnowledgeService`（`.kb` + `.tag` + `createTool`）并移除旧 `KnowledgeManager` | TASK-023, TASK-024 | DONE |
 | [TASK-026](tasks/TASK-026.md) | 集成 `AIClient`、`Session`、观测钩子与公共导出 | TASK-025 | DONE |
 | [TASK-027](tasks/TASK-027.md) | 更新测试、示例与全量 AI 文档并完成验证 | TASK-026 | DONE |
+| [TASK-028](tasks/TASK-028.md) | 定义公共外部知识缓存类型与 InMemory / SQLite 存储 | TASK-027 | DONE |
+| [TASK-029](tasks/TASK-029.md) | 补齐 web_search 事件解析与 Inline 零泄漏提取校验 | TASK-028 | DONE |
+| [TASK-030](tasks/TASK-030.md) | 实现 ExternalCacheService、Tool/MCP 拦截、Pre-put RAG 与公共导出 | TASK-028, TASK-029 | DONE |
+| [TASK-031](tasks/TASK-031.md) | 测试、文档同步与全量验证 | TASK-030 | DONE |
 
-TASK-001 ~ TASK-027 已全部完成并通过测试验证；第四阶段（统一双池知识库重构）见 `TASK-023` ~ `TASK-027`。
+TASK-001 ~ TASK-031 已全部完成并通过测试验证；第五阶段（公共外部知识缓存池：Tool/MCP 结果缓存 + 模型自带 `web_search` 缓存）见 `TASK-028` ~ `TASK-031`。

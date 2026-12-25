@@ -193,6 +193,8 @@ export class ToolRegistry {
         prefix: config.prefix,
         timeoutMs: config.timeoutMs,
         transformResult: config.transformResult,
+        knowledgeCache: config.knowledgeCache,
+        sourceId,
       });
     } catch (err) {
       if (ownsClient && closer) {

@@ -27,6 +27,11 @@ import type { IKnowledgeStore } from "../storage/knowledge-store-interface.js";
 import { SQLiteKnowledgeStore } from "../storage/sqlite-knowledge-store.js";
 import { InMemoryKnowledgeStore } from "../storage/knowledge-store-inmemory.js";
 import { KnowledgeService } from "../knowledge/knowledge-service.js";
+import type { ExternalCacheConfig } from "../types/external-cache.js";
+import type { IExternalCacheStore } from "../storage/external-cache-store-interface.js";
+import { SQLiteExternalCacheStore } from "../storage/sqlite-external-cache-store.js";
+import { InMemoryExternalCacheStore } from "../storage/external-cache-store-inmemory.js";
+import { ExternalCacheService } from "../knowledge/external-cache-service.js";
 import { formatRetrievedMemories } from "../memory/memory-retriever.js";
 import { resolveSessionTags } from "../memory/tag-utils.js";
 import { defaultTokenEstimator } from "../context/token-estimator.js";
@@ -81,6 +86,11 @@ export interface AIClientOptions {
    */
   knowledge?: boolean | KnowledgeConfig;
   /**
+   * Configure the unified public external knowledge cache (`client.knowledge.cache`, `ai_ext_cache_*`)
+   * shared by opt-in Tool/MCP `knowledgeCache` results and verified `web_search` inline extractions.
+   */
+  externalCache?: boolean | ExternalCacheConfig;
+  /**
    * Client-wide custom tools registered immediately on `client.tools` and inherited by sessions
    * (unless a session sets `inheritClientTools: false`).
    */
@@ -132,15 +142,18 @@ export class AIClient {
   private readonly contextBuilder: SessionContextBuilder;
   private readonly memoryConfig?: MemoryConfig;
   private readonly knowledgeConfig?: KnowledgeConfig;
+  private readonly externalCacheConfig?: ExternalCacheConfig;
   private readonly defaultReasoning?: ReasoningSetting;
   private readonly defaultCacheControl?: boolean;
   private readonly hooks?: AIClientHooks;
   private readonly logger?: Logger;
   private memoryManager?: MemoryManager;
   private knowledgeService?: KnowledgeService;
+  private externalCacheService?: ExternalCacheService;
   private readonly toolRegistry: ToolRegistry;
   private ownsMemoryStorage = false;
   private ownsKnowledgeStore = false;
+  private ownsExternalCacheStore = false;
 
   constructor(options: AIClientOptions) {
     if (!options || !options.provider) {
@@ -247,6 +260,17 @@ export class AIClient {
       this.memoryConfig = options.memory === true ? { enabled: true } : options.memory;
       if (this.memoryConfig.enabled !== false) {
         this.memoryManager = this.createMemoryManager(this.memoryConfig);
+      }
+    }
+
+    const rawExternalCacheCfg =
+      options.externalCache ??
+      (typeof options.knowledge === "object" ? options.knowledge.cache : undefined);
+    if (rawExternalCacheCfg) {
+      this.externalCacheConfig =
+        rawExternalCacheCfg === true ? { enabled: true } : rawExternalCacheCfg;
+      if (this.externalCacheConfig.enabled !== false) {
+        this.externalCacheService = this.createExternalCacheService(this.externalCacheConfig);
       }
     }
 
@@ -382,8 +406,70 @@ export class AIClient {
 
     return new KnowledgeService(kbStore, {
       ...config,
+      externalCache: this.externalCacheService,
       onSearch: (event) => safeInvokeHook(this.hooks?.onKnowledgeSearch, event),
     });
+  }
+
+  private createExternalCacheService(config: ExternalCacheConfig): ExternalCacheService {
+    let cacheStore: IExternalCacheStore;
+
+    if (config.store) {
+      cacheStore = config.store;
+      this.ownsExternalCacheStore = false;
+    } else if (config.cacheDbPath) {
+      try {
+        cacheStore = new SQLiteExternalCacheStore({
+          dbPath: config.cacheDbPath,
+          ownsConnection: true,
+          tokenizer: config.tokenizer,
+        });
+        this.ownsExternalCacheStore = true;
+      } catch (err) {
+        this.logger?.warn?.(
+          "SQLiteExternalCacheStore initialization failed; falling back to InMemoryExternalCacheStore",
+          {
+            cacheDbPath: config.cacheDbPath,
+            error: err instanceof Error ? err.message : String(err),
+          }
+        );
+        cacheStore = new InMemoryExternalCacheStore();
+        this.ownsExternalCacheStore = true;
+      }
+    } else {
+      const sqlite = this.resolveSQLiteStorage();
+      if (sqlite && typeof sqlite.getRawDatabase === "function") {
+        try {
+          cacheStore = new SQLiteExternalCacheStore({
+            db: sqlite.getRawDatabase(),
+            ownsConnection: false,
+            tokenizer: config.tokenizer,
+          });
+          this.ownsExternalCacheStore = false;
+        } catch (err) {
+          this.logger?.warn?.(
+            "Shared SQLiteExternalCacheStore initialization failed; falling back to InMemoryExternalCacheStore",
+            { error: err instanceof Error ? err.message : String(err) }
+          );
+          cacheStore = new InMemoryExternalCacheStore();
+          this.ownsExternalCacheStore = true;
+        }
+      } else {
+        cacheStore = new InMemoryExternalCacheStore();
+        this.ownsExternalCacheStore = true;
+      }
+    }
+
+    return new ExternalCacheService(cacheStore, config);
+  }
+
+  private getExternalCacheService(ensureInitialized: boolean): ExternalCacheService | undefined {
+    if (ensureInitialized && !this.externalCacheService) {
+      this.externalCacheService = this.createExternalCacheService(
+        this.externalCacheConfig ?? { enabled: true }
+      );
+    }
+    return this.externalCacheService;
   }
 
   /**
@@ -401,6 +487,11 @@ export class AIClient {
    * Exposes isolated `client.knowledge.kb` and `client.knowledge.tag` pools plus `createTool()`.
    */
   get knowledge(): KnowledgeService {
+    if (!this.externalCacheService && this.externalCacheConfig?.enabled !== false) {
+      this.externalCacheService = this.createExternalCacheService(
+        this.externalCacheConfig ?? { enabled: true }
+      );
+    }
     if (!this.knowledgeService) {
       this.knowledgeService = this.createKnowledgeService(this.knowledgeConfig ?? { enabled: true });
     }
@@ -520,6 +611,12 @@ export class AIClient {
           (options.knowledge.tags && options.knowledge.tags.length > 0))
     );
     const kbService = wantsKnowledge ? this.knowledge : this.knowledgeService;
+    const wantsWebCache =
+      (options.webCache !== undefined && options.webCache !== false) ||
+      Boolean(options.tools?.some((t) => Boolean(t.knowledgeCache))) ||
+      (options.inheritClientTools !== false &&
+        this.toolRegistry.getTools().some((t) => Boolean(t.knowledgeCache)));
+    const extCache = this.getExternalCacheService(wantsWebCache);
 
     return new Session({
       userId: options.userId,
@@ -527,6 +624,8 @@ export class AIClient {
       system: options.system,
       knowledge: options.knowledge,
       knowledgeService: kbService,
+      webCache: options.webCache,
+      externalCache: extCache,
       metadata: options.metadata,
       pinnedTarget: options.pinnedTarget,
       pinSession: options.pinSession,
@@ -583,6 +682,12 @@ export class AIClient {
         enabled: true,
         kb: kbStats.kb,
         tag: kbStats.tag,
+        ...(this.externalCacheService ? { cache: this.externalCacheService.getStats() } : {}),
+      };
+    } else if (this.externalCacheService) {
+      knowledgeHealth = {
+        enabled: false,
+        cache: this.externalCacheService.getStats(),
       };
     }
 
@@ -630,7 +735,7 @@ export class AIClient {
     sessionId: string,
     options?: Pick<
       SessionOptions,
-      "reasoning" | "system" | "knowledge" | "memory" | "pinSession" | "tools" | "inheritClientTools" | "maxToolRounds" | "optimisticLocking" | "persistToolsOnError" | "hooks" | "logger"
+      "reasoning" | "system" | "knowledge" | "webCache" | "memory" | "pinSession" | "tools" | "inheritClientTools" | "maxToolRounds" | "optimisticLocking" | "persistToolsOnError" | "hooks" | "logger"
     >
   ): Promise<Session | null> {
     const existing = await this.storage.loadSession(userId, sessionId);
@@ -660,6 +765,8 @@ export class AIClient {
           (options.knowledge.tags && options.knowledge.tags.length > 0))
     );
     const kbService = wantsKnowledge ? this.knowledge : this.knowledgeService;
+    const wantsWebCache = options?.webCache !== undefined && options?.webCache !== false;
+    const extCache = this.getExternalCacheService(wantsWebCache);
 
     return new Session({
       userId,
@@ -667,6 +774,8 @@ export class AIClient {
       system: options?.system ?? existing.systemContext,
       knowledge: options?.knowledge,
       knowledgeService: kbService,
+      webCache: options?.webCache,
+      externalCache: extCache,
       metadata: existing.metadata,
       pinnedTarget: existing.pinnedTarget?.index ?? existing.pinnedTarget?.baseUrl,
       pinSession: options?.pinSession,
@@ -700,6 +809,18 @@ export class AIClient {
    * Prefer `closeAsync()` when you need to guarantee pending async memory writes flush first.
    */
   close(): void {
+    if (this.externalCacheService) {
+      if (
+        this.ownsExternalCacheStore ||
+        this.externalCacheService.store instanceof SQLiteExternalCacheStore
+      ) {
+        Promise.resolve(this.externalCacheService.store.close()).catch((err) => {
+          this.logger?.warn?.("Failed to close external cache store", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
+    }
     if (this.knowledgeService) {
       this.knowledgeService.closeWatchers();
       if (this.ownsKnowledgeStore || this.knowledgeService.store instanceof SQLiteKnowledgeStore) {
