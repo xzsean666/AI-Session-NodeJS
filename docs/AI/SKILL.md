@@ -777,15 +777,11 @@ services:
       - DEFAULT_MIN_SCORE=0.55
       - AUTO_SEED_ON_START=true
     volumes:
-      - keyword-data:/app/data
-      - keyword-models:/app/.models
+      - ./data/keyword-service:/app/data
+      - ./data/keyword-models:/app/.models
     # 不配置 ports，仅允许 Docker 内网访问
     networks:
       - internal
-
-volumes:
-  keyword-data:
-  keyword-models:
 
 networks:
   internal:
@@ -813,7 +809,7 @@ const ai = new AIClient({
 启动与验证：
 
 ```bash
-# 启动（首次启动会将 ~241MB 默认模型下载到 keyword-models 卷，后续离线秒启）
+# 启动（首次启动会将 ~241MB 默认模型下载到 ./data/keyword-models，后续离线秒启）
 docker compose up -d --build
 
 # 从业务容器内部检查健康状态
@@ -821,7 +817,7 @@ docker compose exec app curl -sf http://keyword-semantic-service:8787/health
 ```
 
 > **内网部署提示**：
-> - 若生产服务器无法直连 HuggingFace，可在宿主提前下载模型挂载进 `keyword-models` 卷，或在 `keyword-semantic-service` 的 `environment` 中按需设置 `HF_ENDPOINT`（镜像站），无需在构建期带入代理。
+> - 若生产服务器无法直连 HuggingFace，可在宿主提前下载模型放入 `./data/keyword-models` 目录，或在 `keyword-semantic-service` 的 `environment` 中按需设置 `HF_ENDPOINT`（镜像站），无需在构建期带入代理。
 > - 如果希望构建完全锁定版本，建议先 `git clone https://github.com/xzsean666/keyword-semantic-service.git`（或作为 Git submodule）并改用固定 commit/tag，再把 `build:` 指向本地路径。
 > - 即使 `keyword-semantic-service` 仍在启动或临时重启，`ai-session` 会自动 **fail-open** 回退到本地 BM25/FTS 检索，不会导致主服务报错。
 
