@@ -747,6 +747,84 @@ await toolSession.chat("group-a item-alpha specs?", {
 > 4. 服务端切换 `MODEL_NAME` 后，调用 `POST /v1/terms/reindex` 重算旧模型词条；每条向量按 `(namespace, model_version)` 隔离，不会混算。
 > 5. 独立服务仓库：`https://github.com/xzsean666/keyword-semantic-service`；如需单独使用不挂载 `AIClient`，可从 `ai-session` / `ai-session/core` 直接导入 `createRemoteKeywordExpander(config)`。
 
+#### 其他项目通过 `docker-compose.yml` 从 GitHub 集成并内网访问
+
+无需把 `keyword-semantic-service` 端口暴露到公网，直接作为 sidecar 服务放进你项目的 `docker-compose.yml`，通过 Docker 内部服务名（`http://keyword-semantic-service:8787`）互访：
+
+```yaml
+services:
+  # 你的业务服务（已安装 ai-session）
+  app:
+    build: .
+    depends_on:
+      - keyword-semantic-service
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      # 直接用 Docker 内网服务名访问（不暴露公网端口）
+      - KEYWORD_API_URL=http://keyword-semantic-service:8787
+      - KEYWORD_API_KEY=${KEYWORD_API_KEY:-}
+    networks:
+      - internal
+
+  # 从 GitHub 直接拉取构建（也可以先 git clone 到本地后改成 build: ./keyword-semantic-service）
+  keyword-semantic-service:
+    build: https://github.com/xzsean666/keyword-semantic-service.git#main
+    restart: unless-stopped
+    environment:
+      - API_KEY=${KEYWORD_API_KEY:-}
+      - EMBED_BACKEND=fastembed
+      - MODEL_NAME=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+      - DEFAULT_MIN_SCORE=0.55
+      - AUTO_SEED_ON_START=true
+    volumes:
+      - keyword-data:/app/data
+      - keyword-models:/app/.models
+    # 不配置 ports，仅允许 Docker 内网访问
+    networks:
+      - internal
+
+volumes:
+  keyword-data:
+  keyword-models:
+
+networks:
+  internal:
+```
+
+业务代码中读取环境变量接入即可：
+
+```ts
+import { AIClient } from "ai-session";
+
+const ai = new AIClient({
+  provider: { apiKey: process.env.OPENAI_API_KEY!, model: "gpt-4o-mini" },
+  ...(process.env.KEYWORD_API_URL
+    ? {
+        keywordExpand: {
+          baseUrl: process.env.KEYWORD_API_URL, // http://keyword-semantic-service:8787
+          apiKey: process.env.KEYWORD_API_KEY,
+          namespace: "my-project",
+        },
+      }
+    : {}),
+});
+```
+
+启动与验证：
+
+```bash
+# 启动（首次启动会将 ~241MB 默认模型下载到 keyword-models 卷，后续离线秒启）
+docker compose up -d --build
+
+# 从业务容器内部检查健康状态
+docker compose exec app curl -sf http://keyword-semantic-service:8787/health
+```
+
+> **内网部署提示**：
+> - 若生产服务器无法直连 HuggingFace，可在宿主提前下载模型挂载进 `keyword-models` 卷，或在 `keyword-semantic-service` 的 `environment` 中按需设置 `HF_ENDPOINT`（镜像站），无需在构建期带入代理。
+> - 如果希望构建完全锁定版本，建议先 `git clone https://github.com/xzsean666/keyword-semantic-service.git`（或作为 Git submodule）并改用固定 commit/tag，再把 `build:` 指向本地路径。
+> - 即使 `keyword-semantic-service` 仍在启动或临时重启，`ai-session` 会自动 **fail-open** 回退到本地 BM25/FTS 检索，不会导致主服务报错。
+
 ---
 
 ## 5. 开发与文档同步约定
