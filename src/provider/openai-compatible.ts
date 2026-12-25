@@ -122,6 +122,46 @@ function throwOpenAIPayloadError(errorPayload: unknown, protocol: string): never
   throw new ProviderError(message, options);
 }
 
+function isUnsupportedTemperaturePayload(bodyText: string): boolean {
+  if (!bodyText) return false;
+  try {
+    const parsed = JSON.parse(bodyText) as {
+      error?: { code?: unknown; param?: unknown; message?: unknown };
+      code?: unknown;
+      param?: unknown;
+      message?: unknown;
+    };
+    const err = parsed?.error ?? parsed;
+    const param = typeof err?.param === "string" ? err.param.toLowerCase() : "";
+    const code = typeof err?.code === "string" ? err.code.toLowerCase() : "";
+    const message = typeof err?.message === "string" ? err.message.toLowerCase() : "";
+    if (param === "temperature") {
+      return (
+        code === "unsupported_parameter" ||
+        code === "unsupported_value" ||
+        message.includes("not supported") ||
+        message.includes("unsupported")
+      );
+    }
+    return (
+      (code === "unsupported_parameter" || code === "unsupported_value") &&
+      message.includes("temperature")
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function isUnsupportedTemperatureResponse(response: Response): Promise<boolean> {
+  if (response.status !== 400) return false;
+  try {
+    const bodyText = await response.clone().text();
+    return isUnsupportedTemperaturePayload(bodyText);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Provider adapter for OpenAI and OpenAI-compatible services (vLLM, LiteLLM, Ollama, etc.)
  */
@@ -129,6 +169,7 @@ export class OpenAICompatibleProvider implements IProvider {
   public readonly protocol: string;
   private readonly config: ProviderConfig;
   private readonly baseUrl: string;
+  private readonly unsupportedTemperatureKeys = new Set<string>();
 
   constructor(config: ProviderConfig) {
     if (!config || !config.baseUrl) {
@@ -147,6 +188,77 @@ export class OpenAICompatibleProvider implements IProvider {
       reasoning: this.config.reasoning,
       customOptions: this.config.customOptions ? { ...this.config.customOptions } : undefined,
     };
+  }
+
+  private getTemperatureCacheKey(apiMode: string, model: string): string {
+    return `${apiMode}:${model}`;
+  }
+
+  private async postWithTemperatureFallback(params: {
+    fetchFn: typeof fetch;
+    endpoint: string;
+    headers: Record<string, string>;
+    payload: Record<string, unknown>;
+    apiMode: string;
+    model: string;
+    signal?: AbortSignal;
+    retries: number;
+    retryDelayMs: number;
+    timeoutMs: number;
+  }): Promise<Response> {
+    const {
+      fetchFn,
+      endpoint,
+      headers,
+      payload,
+      apiMode,
+      model,
+      signal,
+      retries,
+      retryDelayMs,
+      timeoutMs,
+    } = params;
+    const cacheKey = this.getTemperatureCacheKey(apiMode, model);
+    if (this.unsupportedTemperatureKeys.has(cacheKey) && payload.temperature !== undefined) {
+      delete payload.temperature;
+    }
+
+    const send = () =>
+      executeProviderFetch(
+        fetchFn,
+        this.protocol,
+        endpoint,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload),
+          signal,
+        },
+        retries,
+        retryDelayMs,
+        timeoutMs,
+        { hooks: this.config.hooks, logger: this.config.logger }
+      );
+
+    const response = await send();
+    if (
+      payload.temperature !== undefined &&
+      (await isUnsupportedTemperatureResponse(response))
+    ) {
+      this.unsupportedTemperatureKeys.add(cacheKey);
+      this.config.logger?.warn?.(
+        "Model rejected temperature parameter; retrying without temperature",
+        { protocol: this.protocol, apiMode, model }
+      );
+      try {
+        await response.body?.cancel();
+      } catch {
+        // ignore cancel failure
+      }
+      delete payload.temperature;
+      return send();
+    }
+    return response;
   }
 
   private getResponsesEndpoint(): string {
@@ -353,21 +465,18 @@ export class OpenAICompatibleProvider implements IProvider {
         customOptions,
         stream: false,
       });
-      const respHttp = await executeProviderFetch(
+      const respHttp = await this.postWithTemperatureFallback({
         fetchFn,
-        this.protocol,
-        respEndpoint,
-        {
-          method: "POST",
-          headers,
-          body: JSON.stringify(respPayload),
-          signal: request.signal,
-        },
+        endpoint: respEndpoint,
+        headers,
+        payload: respPayload,
+        apiMode: "responses",
+        model,
+        signal: request.signal,
         retries,
         retryDelayMs,
         timeoutMs,
-        { hooks: this.config.hooks, logger: this.config.logger }
-      );
+      });
       if (!respHttp.ok) {
         await handleProviderHttpError(respHttp, this.protocol);
       }
@@ -409,21 +518,18 @@ export class OpenAICompatibleProvider implements IProvider {
     this.applyToolsToPayload(payload, request);
     applyResponseFormat(payload, request);
 
-    const response = await executeProviderFetch(
+    const response = await this.postWithTemperatureFallback({
       fetchFn,
-      this.protocol,
       endpoint,
-      {
-        method: "POST",
-        headers,
-        body: JSON.stringify(payload),
-        signal: request.signal,
-      },
+      headers,
+      payload,
+      apiMode: "chat-completions",
+      model,
+      signal: request.signal,
       retries,
       retryDelayMs,
       timeoutMs,
-      { hooks: this.config.hooks, logger: this.config.logger }
-    );
+    });
 
     if (!response.ok) {
       await handleProviderHttpError(response, this.protocol);
@@ -498,21 +604,18 @@ export class OpenAICompatibleProvider implements IProvider {
         customOptions,
         stream: true,
       });
-      const respHttp = await executeProviderFetch(
+      const respHttp = await this.postWithTemperatureFallback({
         fetchFn,
-        this.protocol,
-        respEndpoint,
-        {
-          method: "POST",
-          headers,
-          body: JSON.stringify(respPayload),
-          signal: request.signal,
-        },
+        endpoint: respEndpoint,
+        headers,
+        payload: respPayload,
+        apiMode: "responses",
+        model,
+        signal: request.signal,
         retries,
         retryDelayMs,
         timeoutMs,
-        { hooks: this.config.hooks, logger: this.config.logger }
-      );
+      });
       if (!respHttp.ok) {
         await handleProviderHttpError(respHttp, this.protocol);
       }
@@ -555,21 +658,18 @@ export class OpenAICompatibleProvider implements IProvider {
     this.applyToolsToPayload(payload, request);
     applyResponseFormat(payload, request);
 
-    const response = await executeProviderFetch(
+    const response = await this.postWithTemperatureFallback({
       fetchFn,
-      this.protocol,
       endpoint,
-      {
-        method: "POST",
-        headers,
-        body: JSON.stringify(payload),
-        signal: request.signal,
-      },
+      headers,
+      payload,
+      apiMode: "chat-completions",
+      model,
+      signal: request.signal,
       retries,
       retryDelayMs,
       timeoutMs,
-      { hooks: this.config.hooks, logger: this.config.logger }
-    );
+    });
 
     if (!response.ok) {
       await handleProviderHttpError(response, this.protocol);
