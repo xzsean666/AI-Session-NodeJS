@@ -5,7 +5,14 @@ import type {
   PinnedTargetInfo, SessionChatOptions, SessionChatResult,
   SessionData, SessionJsonOptions, SessionJsonResult, ToolSpec,
 } from "../types/session.js";
-import type { ChatMessage, EndpointTarget, ProviderChunkResponse, ReasoningSetting } from "../types/provider.js";
+import type {
+  ChatMessage,
+  EndpointTarget,
+  ProviderChunkResponse,
+  ReasoningSetting,
+  SourceCitation,
+  StreamSearchEvent,
+} from "../types/provider.js";
 import { safeInvokeHook, type AIClientHooks, type Logger } from "../types/telemetry.js";
 import { LoadBalancedProvider } from "../provider/load-balanced-provider.js";
 import { ConflictError, InvalidRequestError } from "../types/errors.js";
@@ -520,6 +527,8 @@ export class Session {
         });
 
         const loopMessages: ChatMessage[] = [...turn.requestMessages];
+        const accumulatedSearchEvents = new Map<string, StreamSearchEvent>();
+        const accumulatedCitations = new Map<string, SourceCitation>();
 
         while (true) {
           const roundToolChoice =
@@ -546,6 +555,40 @@ export class Session {
             reasoning: effectiveReasoning,
             cacheControl: effectiveCacheControl,
           });
+
+          if (response.searchEvents?.length) {
+            for (const ev of response.searchEvents) {
+              if (!ev?.callId) continue;
+              const prevEv = accumulatedSearchEvents.get(ev.callId);
+              if (!prevEv) {
+                accumulatedSearchEvents.set(ev.callId, { ...ev });
+              } else {
+                const mergedQueries = Array.from(
+                  new Set([
+                    ...(prevEv.queries ?? (prevEv.query ? [prevEv.query] : [])),
+                    ...(ev.queries ?? (ev.query ? [ev.query] : [])),
+                  ])
+                );
+                const mergedSources = new Map<string, { url: string; title?: string }>();
+                for (const s of [...(prevEv.sources ?? []), ...(ev.sources ?? [])]) {
+                  if (s?.url) mergedSources.set(s.url, s);
+                }
+                accumulatedSearchEvents.set(ev.callId, {
+                  ...prevEv,
+                  ...ev,
+                  ...(mergedQueries.length > 0 ? { query: mergedQueries[0], queries: mergedQueries } : {}),
+                  ...(mergedSources.size > 0 ? { sources: Array.from(mergedSources.values()) } : {}),
+                });
+              }
+            }
+          }
+          if (response.citations?.length) {
+            for (const cit of response.citations) {
+              if (cit?.url && !accumulatedCitations.has(cit.url)) {
+                accumulatedCitations.set(cit.url, cit);
+              }
+            }
+          }
 
           const requestedCalls = response.toolCalls;
           const canExecute =
@@ -705,6 +748,15 @@ export class Session {
           });
         }
 
+        const finalSearchEvents =
+          accumulatedSearchEvents.size > 0
+            ? Array.from(accumulatedSearchEvents.values())
+            : undefined;
+        const finalCitations =
+          accumulatedCitations.size > 0
+            ? Array.from(accumulatedCitations.values())
+            : undefined;
+
         if (this.externalCache && useWebCacheExtract && webCacheJson && !webCacheTruncated) {
           this.externalCache.saveWebSearchResult({
             capturedJson: webCacheJson,
@@ -713,8 +765,8 @@ export class Session {
               typeof userMessage.content === "string"
                 ? userMessage.content
                 : JSON.stringify(userMessage.content),
-            searchEvents: response.searchEvents,
-            citations: response.citations,
+            searchEvents: finalSearchEvents,
+            citations: finalCitations,
             ttlOverrides: this.sessionWebCacheOptions?.ttlOverrides,
           });
         }
@@ -741,8 +793,8 @@ export class Session {
           toolCalls: response.toolCalls,
           toolRounds: toolRounds > 0 ? toolRounds : undefined,
           stopReason: response.stopReason,
-          ...(response.searchEvents?.length ? { searchEvents: response.searchEvents } : {}),
-          ...(response.citations?.length ? { citations: response.citations } : {}),
+          ...(finalSearchEvents ? { searchEvents: finalSearchEvents } : {}),
+          ...(finalCitations ? { citations: finalCitations } : {}),
           usage: response.usage,
           compacted,
           cached,

@@ -22,6 +22,7 @@ import {
   computeExternalCacheContentHash,
   computeToolCacheKey,
   formatExternalCacheContext,
+  isTrivialExternalCacheQuery,
   normalizeCacheQuery,
   resolveExternalCacheTtls,
 } from "./external-cache-utils.js";
@@ -323,13 +324,15 @@ export class ExternalCacheService {
     limit?: number;
     includeStale?: boolean;
     sourceKinds?: ExternalCacheSourceKind[];
+    minScore?: number;
     now?: number;
   }): ScoredExternalCacheEntry[] {
+    if (isTrivialExternalCacheQuery(options.query)) return [];
     const effectiveQuery = options.history
       ? expandKnowledgeQuery(options.query, options.history)
       : options.query;
     if (!effectiveQuery || !effectiveQuery.trim()) return [];
-    return this.store.search({
+    const hits = this.store.search({
       query: effectiveQuery,
       limit: Math.max(1, options.limit ?? this.defaultLimit),
       now: options.now,
@@ -337,6 +340,10 @@ export class ExternalCacheService {
       sourceKinds: options.sourceKinds,
       ragOnly: true,
     });
+    if (options.minScore !== undefined && options.minScore > 0) {
+      return hits.filter((h) => h.score >= options.minScore!);
+    }
+    return hits;
   }
 
   /**
@@ -349,6 +356,7 @@ export class ExternalCacheService {
     maxTokens?: number;
     includeStale?: boolean;
     sourceKinds?: ExternalCacheSourceKind[];
+    minScore?: number;
     now?: number;
   }): {
     formattedContext: string;

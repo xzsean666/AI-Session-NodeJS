@@ -291,4 +291,117 @@ describe("External Cache (web_search + Tool/MCP) integration", () => {
 
     await client.closeAsync();
   });
+
+  it("accumulates searchEvents and citations across multi-round non-streaming tool calls", async () => {
+    const provider = createScriptedProvider({
+      chat: async (req) => {
+        const hasToolMsg = req.messages.some((m) => m.role === "tool");
+        if (!hasToolMsg) {
+          return {
+            role: "assistant",
+            content: "",
+            searchEvents: [
+              {
+                type: "web_search",
+                callId: "ws_round0",
+                status: "completed",
+                queries: ["Deno 2 Node compatibility"],
+                sources: [{ url: "https://deno.com/blog/v2.0", title: "Deno 2.0" }],
+              },
+            ],
+            citations: [{ url: "https://deno.com/blog/v2.0", title: "Deno 2.0" }],
+            toolCalls: [{ id: "tc_1", name: "get_flag", arguments: {} }],
+          };
+        }
+        return {
+          role: "assistant",
+          content:
+            'Deno 2 supports Node packages.\n<<<AI_WEB_CACHE>>>{"topic":"Deno 2","queries":["Deno 2 Node compatibility"],"summary":"Deno 2 provides backwards compatibility with Node.js and npm packages.","volatility":"evergreen","sources":["https://deno.com/blog/v2.0"],"isPublic":true}<<<END_AI_WEB_CACHE>>>',
+        };
+      },
+    });
+
+    const client = new AIClient({
+      provider,
+      storage: new MemoryStorage(),
+      externalCache: true,
+    });
+
+    const session = client.session({
+      userId: "u1",
+      sessionId: "multi_round_ws",
+      webCache: true,
+      tools: [
+        {
+          name: "get_flag",
+          description: "Returns a test flag",
+          execute: async () => ({ ok: true }),
+        },
+      ],
+    });
+
+    const res = await session.chat("Does Deno 2 support Node packages?");
+    expect(res.content).not.toContain("AI_WEB_CACHE");
+    expect(res.searchEvents?.length).toBe(1);
+    expect(res.citations?.length).toBe(1);
+    expect(client.knowledge.cache!.getStats().webSearchEntries).toBe(1);
+
+    await client.closeAsync();
+  });
+
+  it("suppresses stopword noise, skips trivial greetings in pre-put RAG, and blocks Japanese realtime queries", async () => {
+    const provider = createScriptedProvider({
+      chat: async () => ({ role: "assistant", content: "ok" }),
+    });
+    const client = new AIClient({
+      provider,
+      storage: new MemoryStorage(),
+      externalCache: true,
+    });
+
+    const now = Date.now();
+    client.knowledge.cache!.upsert({
+      sourceKind: "web_search",
+      sourceName: "web_search",
+      normalizedQuery: "node 22 lts release schedule",
+      topic: "Node.js 22 LTS",
+      summary: "Node.js 22 entered Active LTS in October 2024.",
+      sources: [{ url: "https://nodejs.org/en/about/previous-releases" }],
+      volatility: "evergreen",
+      fetchedAt: now,
+      softExpiresAt: now + 86_400_000,
+      hardExpiresAt: now + 172_800_000,
+      contentHash: "n22",
+    });
+
+    // Unrelated query sharing only stopwords ("what", "is", "the", "in")
+    expect(
+      client.knowledge.cache!.search({ query: "What is the best ramen in Tokyo?" })
+    ).toEqual([]);
+
+    // Trivial greeting skips pre-put lookup even with Node.js history
+    expect(
+      client.knowledge.cache!.search({
+        query: "你好",
+        history: [{ role: "user", content: "Node.js 22 LTS release schedule" }],
+      })
+    ).toEqual([]);
+
+    // Japanese realtime query rejected
+    expect(
+      parseAndVerifyWebCacheBlock({
+        capturedJson: JSON.stringify({
+          topic: "東京の天気",
+          summary: "今日の東京は晴れです。",
+          volatility: "short",
+          sources: ["https://weather.example/tokyo"],
+          isPublic: true,
+        }),
+        userQuery: "東京の天気",
+        citations: [{ url: "https://weather.example/tokyo" }],
+      })
+    ).toBeNull();
+
+    await client.closeAsync();
+  });
 });

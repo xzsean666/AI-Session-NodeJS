@@ -14,7 +14,83 @@ import {
 import { extractKnowledgeQueryTerms } from "./query-utils.js";
 
 const REALTIME_QUERY_RE =
-  /(?:今日|今天|现在|当前|实时|最新股价|股价多少|汇率多少|天气预报|天气怎么样|气温|比分|赛果|航班动态|开奖|热搜|\b(?:weather|forecast|stock\s+price|share\s+price|exchange\s+rate|live\s+score|flight\s+status|right\s+now|today['’]?s\s+(?:weather|news|price|score))\b)/i;
+  /(?:今日|今天|现在|当前|实时|最新股价|股价多少|汇率多少|天气预报|天气怎么样|气温|比分|赛果|航班动态|开奖|热搜|天気|為替|株価|運航状況|スコア|現在|\b(?:weather|forecast|stock\s+price|share\s+price|exchange\s+rate|live\s+score|flight\s+status|right\s+now|today['’]?s\s+(?:weather|news|price|score))\b)/i;
+
+const TRIVIAL_EXTERNAL_CACHE_QUERY_RE =
+  /^(?:hi|hello|hey|ok|okay|thanks|thank you|thx|yes|no|bye|good morning|good night|你好|您好|嗨|谢谢|感谢|好的|好|收到|嗯|啊|知道了|再见|こんにちは|こんばんは|おはよう|ありがとう|ありがとうございます|はい|いいえ|わかりました|了解)[!！?？。.、~\s]*$/i;
+
+const EXTERNAL_CACHE_STOPWORDS = new Set([
+  // English function words
+  "a", "an", "the", "and", "or", "but", "if", "then", "else", "for", "of", "to", "in", "on", "at",
+  "by", "with", "from", "as", "is", "are", "was", "were", "be", "been", "being", "have", "has", "had",
+  "do", "does", "did", "can", "could", "will", "would", "should", "may", "might", "must",
+  "what", "when", "where", "which", "who", "whom", "whose", "why", "how",
+  "this", "that", "these", "those", "it", "its", "my", "your", "our", "their", "me", "you", "we", "they",
+  "about", "into", "over", "after", "before", "under", "between", "through", "during", "out", "up", "down",
+  "some", "any", "more", "most", "much", "many", "very", "just", "also", "please", "tell", "give", "show",
+  // Common Chinese filler words
+  "的", "了", "吗", "呢", "吧", "啊", "哦", "呀", "和", "与", "或", "是", "在", "有", "我", "你", "他", "她", "它",
+  "我们", "你们", "他们", "什么", "怎么", "怎样", "如何", "为什么", "哪", "哪个", "哪里", "哪些", "多少",
+  "可以", "能", "能不能", "请问", "帮我", "帮忙", "一下", "一些", "一个", "这个", "那个", "这些", "那些",
+  "关于", "有没有", "知道", "告诉", "介绍", "查一下", "查询", "看看",
+  // Common Japanese particles/fillers
+  "の", "は", "が", "を", "に", "で", "と", "も", "へ", "や", "か", "ね", "よ", "な", "て", "だ", "です", "ます",
+  "する", "した", "して", "ある", "いる", "ない", "こと", "もの", "これ", "それ", "あれ", "どれ", "どこ",
+  "なに", "何", "いつ", "どう", "ください", "教えて", "お願い", "について",
+]);
+
+/**
+ * Returns `true` for trivial greetings or brief acknowledgements that should skip
+ * pre-put RAG lookups (saving FTS5 queries and preventing stale history carryover).
+ */
+export function isTrivialExternalCacheQuery(raw: string): boolean {
+  const trimmed = raw?.trim();
+  if (!trimmed || trimmed.length < 2) return true;
+  return TRIVIAL_EXTERNAL_CACHE_QUERY_RE.test(trimmed);
+}
+
+/**
+ * Filters out high-frequency multilingual stopwords and 1-char ASCII noise so
+ * external cache FTS5/lexical retrieval avoids unrelated false-positive hits.
+ */
+export function filterExternalCacheSearchTerms(rawQuery: string): string[] {
+  const terms = extractKnowledgeQueryTerms(rawQuery);
+  const filtered: string[] = [];
+  for (const raw of terms) {
+    const term = raw.trim().toLowerCase();
+    if (!term) continue;
+    if (EXTERNAL_CACHE_STOPWORDS.has(term)) continue;
+    // Skip single ASCII letters/symbols (keep digits >= 2 chars or CJK single chars only when exact)
+    if (/^[a-z0-9]$/.test(term)) continue;
+    filtered.push(term);
+  }
+  return filtered;
+}
+
+/**
+ * Builds a noise-reduced FTS5 MATCH expression for `ai_ext_cache_fts` by stripping
+ * common multilingual stopwords before joining candidate terms with `OR`.
+ */
+export function buildExternalCacheFtsMatchQuery(
+  rawQuery: string,
+  tokenizer: "unicode61" | "trigram" = "unicode61"
+): string | null {
+  const cleaned = rawQuery.replace(/["'^*()\-:+{}[\]]/g, " ").trim();
+  if (!cleaned) return null;
+
+  const significant = filterExternalCacheSearchTerms(cleaned);
+  if (significant.length === 0) return null;
+
+  if (tokenizer === "trigram") {
+    const words = significant.filter((w) => w.length >= 3).slice(0, 20);
+    if (words.length === 0) return null;
+    return words.map((w) => `"${w.replace(/"/g, '""')}"`).join(" OR ");
+  }
+
+  const words = significant.filter((w) => w.length >= 2).slice(0, 20);
+  if (words.length === 0) return null;
+  return words.map((w) => `"${w.replace(/"/g, '""')}"`).join(" OR ");
+}
 
 const TRACKING_PARAM_RE = /^(?:utm_[a-z0-9_]+|fbclid|gclid|yclid|mc_eid|mc_cid|igshid|ref_src|spm)$/i;
 
@@ -269,7 +345,7 @@ export function scoreExternalCacheEntryLexically(
   entry: ExternalCacheEntry,
   query: string
 ): number {
-  const terms = extractKnowledgeQueryTerms(query);
+  const terms = filterExternalCacheSearchTerms(query);
   if (terms.length === 0) return 0;
 
   const qNorm = normalizeCacheQuery(query);
@@ -277,6 +353,7 @@ export function scoreExternalCacheEntryLexically(
   const bodyText = buildExternalCacheSearchText(entry).toLowerCase();
 
   let score = 0;
+  let matchedTerms = 0;
   if (qNorm && (entry.normalizedQuery === qNorm || entry.aliases.includes(qNorm))) {
     score += 10;
   } else if (qNorm && titleText.includes(qNorm)) {
@@ -286,9 +363,17 @@ export function scoreExternalCacheEntryLexically(
   for (const term of terms) {
     if (titleText.includes(term)) {
       score += 3;
+      matchedTerms++;
     } else if (bodyText.includes(term)) {
       score += 1;
+      matchedTerms++;
     }
+  }
+
+  // Noise suppression: if the query has multiple significant terms and only a single
+  // weak body term matched (no phrase/title hit), treat it as incidental overlap.
+  if (score > 0 && score < 2 && terms.length >= 4 && matchedTerms <= 1) {
+    return 0;
   }
   return score;
 }

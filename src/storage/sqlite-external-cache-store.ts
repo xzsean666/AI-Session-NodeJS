@@ -10,6 +10,7 @@ import {
   type ScoredExternalCacheEntry,
 } from "../types/external-cache.js";
 import {
+  buildExternalCacheFtsMatchQuery,
   buildExternalCacheSearchText,
   computeUrlOverlap,
   dedupeSources,
@@ -20,7 +21,6 @@ import {
   scoreExternalCacheEntryLexically,
 } from "../knowledge/external-cache-utils.js";
 import type { IExternalCacheStore } from "./external-cache-store-interface.js";
-import { buildFtsMatchQuery } from "./sqlite-knowledge-schema.js";
 import {
   applySQLitePragmas,
   MAX_CACHED_STATEMENTS,
@@ -546,7 +546,7 @@ export class SQLiteExternalCacheStore implements IExternalCacheStore {
     const seenIds = new Set<string>();
 
     if (this.hasFTS5) {
-      const matchQuery = buildFtsMatchQuery(options.query, this.ftsTokenizer);
+      const matchQuery = buildExternalCacheFtsMatchQuery(options.query, this.ftsTokenizer);
       if (matchQuery) {
         try {
           const rows = this.db
