@@ -8,13 +8,14 @@ import {
   type ScoredExternalCacheEntry,
 } from "../types/external-cache.js";
 import {
+  areEntriesCompatibleForMerge,
+  computeExternalCacheRelevance,
   computeUrlOverlap,
   dedupeSources,
   generateExternalCacheId,
   getExternalCacheFreshness,
   mergeAliases,
   normalizeCacheQuery,
-  scoreExternalCacheEntryLexically,
 } from "../knowledge/external-cache-utils.js";
 import type { IExternalCacheStore } from "./external-cache-store-interface.js";
 
@@ -60,16 +61,21 @@ export class InMemoryExternalCacheStore implements IExternalCacheStore {
       if (candidate.cacheKey) continue;
 
       if (normQuery && candidate.normalizedQuery === normQuery) {
-        return candidate;
+        if (areEntriesCompatibleForMerge(candidate, { ...input, normalizedQuery: normQuery, aliases: input.aliases ?? [] })) {
+          return candidate;
+        }
       }
       if (normTopic && candidate.topic && normalizeCacheQuery(candidate.topic) === normTopic) {
-        return candidate;
+        if (areEntriesCompatibleForMerge(candidate, { ...input, normalizedQuery: normQuery, aliases: input.aliases ?? [] })) {
+          return candidate;
+        }
       }
       if (inputSources.length > 0 && candidate.sources.length > 0) {
         const overlap = computeUrlOverlap(candidate.sources, inputSources);
         if (
           overlap >= DEFAULT_EXTERNAL_CACHE_DEFAULTS.urlOverlapMergeThreshold &&
-          overlap > bestOverlap
+          overlap > bestOverlap &&
+          areEntriesCompatibleForMerge(candidate, { ...input, normalizedQuery: normQuery, aliases: input.aliases ?? [] })
         ) {
           best = candidate;
           bestOverlap = overlap;
@@ -105,6 +111,7 @@ export class InMemoryExternalCacheStore implements IExternalCacheStore {
         cacheKey: input.cacheKey,
         normalizedQuery: normQuery,
         topic: input.topic ?? existing.topic,
+        subject: input.subject ?? existing.subject,
         aliases: mergedAliases,
         summary: input.summary,
         facts,
@@ -133,6 +140,7 @@ export class InMemoryExternalCacheStore implements IExternalCacheStore {
       cacheKey: input.cacheKey,
       normalizedQuery: normQuery,
       topic: input.topic,
+      subject: input.subject,
       aliases: mergeAliases([], input.aliases ?? [], normQuery),
       summary: input.summary,
       facts,
@@ -201,16 +209,16 @@ export class InMemoryExternalCacheStore implements IExternalCacheStore {
       if (freshness === "expired") continue;
       if (freshness === "stale" && !includeStale) continue;
 
-      const rawScore = scoreExternalCacheEntryLexically(entry, options.query);
-      if (rawScore <= 0) continue;
+      const rel = computeExternalCacheRelevance(entry, options.query);
+      if (rel.score <= 0) continue;
 
-      // Slight preference for fresh entries over stale entries of equal textual relevance
-      const freshnessBoost = freshness === "fresh" ? 1.15 : 0.85;
+      // Unified [0, 1] scale matching SQLiteExternalCacheStore
+      const freshnessFactor = freshness === "fresh" ? 1.0 : 0.8;
       scored.push({
         entry: cloneEntry(entry),
         freshness,
-        score: rawScore * freshnessBoost,
-        matchedBy: ["keyword"],
+        score: rel.score * freshnessFactor,
+        matchedBy: rel.exactHit ? ["exact", "keyword"] : ["keyword"],
       });
     }
 

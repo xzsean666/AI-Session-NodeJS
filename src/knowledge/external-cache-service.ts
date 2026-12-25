@@ -4,7 +4,10 @@ import {
   DEFAULT_EXTERNAL_CACHE_DEFAULTS,
   type ExternalCacheConfig,
   type ExternalCacheEntry,
+  type ExternalCacheExpandHistoryMode,
   type ExternalCacheFreshness,
+  type ExternalCacheHooks,
+  type ExternalCacheMetrics,
   type ExternalCacheSourceKind,
   type ExternalCacheSourceRef,
   type ExternalCacheStats,
@@ -14,6 +17,7 @@ import {
   type ToolKnowledgeCacheOptions,
 } from "../types/external-cache.js";
 import type { ToolSpec } from "../types/session.js";
+import { safeInvokeHook } from "../types/telemetry.js";
 import {
   parseAndVerifyWebCacheBlock,
   type VerifyWebCacheInput,
@@ -21,12 +25,14 @@ import {
 import {
   computeExternalCacheContentHash,
   computeToolCacheKey,
+  expandExternalCacheQuery,
   formatExternalCacheContext,
   isTrivialExternalCacheQuery,
+  looksRealtimeQuery,
   normalizeCacheQuery,
   resolveExternalCacheTtls,
+  summarizeJsonForCache,
 } from "./external-cache-utils.js";
-import { expandKnowledgeQuery } from "./query-utils.js";
 
 const TOOL_SOURCE_META_MARKER = Symbol.for("ai-session.toolSourceMeta");
 const EXTERNAL_CACHE_TOOL_MARKER = Symbol.for("ai-session.readOnlyKnowledgeTool");
@@ -110,7 +116,26 @@ export class ExternalCacheService {
   private readonly maxResultChars: number;
   private readonly defaultLimit: number;
   private readonly defaultMaxTokens: number;
+  private readonly defaultMinScore: number;
+  private readonly defaultExpandHistoryMode: ExternalCacheExpandHistoryMode;
+  private readonly defaultSkipRealtimeOnRead: boolean;
   private readonly defaultIncludeStale: boolean;
+  private readonly hooks?: ExternalCacheHooks;
+  private metrics = {
+    exactHits: 0,
+    exactMisses: 0,
+    ragQueries: 0,
+    ragHits: 0,
+    ragMisses: 0,
+    ragEntriesInjected: 0,
+    ragTokensInjected: 0,
+    ragSkippedRealtime: 0,
+    ragSkippedTrivial: 0,
+    savesTool: 0,
+    savesMcp: 0,
+    savesWebSearch: 0,
+    savesSkipped: 0,
+  };
 
   constructor(store: IExternalCacheStore, config: ExternalCacheConfig = {}) {
     this.store = store;
@@ -121,8 +146,15 @@ export class ExternalCacheService {
     this.defaultLimit = config.defaultLimit ?? DEFAULT_EXTERNAL_CACHE_DEFAULTS.prePutLimit;
     this.defaultMaxTokens =
       config.defaultMaxTokens ?? DEFAULT_EXTERNAL_CACHE_DEFAULTS.prePutMaxTokens;
+    this.defaultMinScore =
+      config.defaultMinScore ?? DEFAULT_EXTERNAL_CACHE_DEFAULTS.prePutMinScore;
+    this.defaultExpandHistoryMode =
+      config.expandHistoryMode ?? DEFAULT_EXTERNAL_CACHE_DEFAULTS.expandHistoryMode;
+    this.defaultSkipRealtimeOnRead =
+      config.skipRealtimeOnRead ?? DEFAULT_EXTERNAL_CACHE_DEFAULTS.skipRealtimeOnRead;
     this.defaultIncludeStale =
       config.includeStale ?? DEFAULT_EXTERNAL_CACHE_DEFAULTS.includeStaleInRag;
+    this.hooks = config.hooks;
   }
 
   private maybePrune(now: number): void {
@@ -173,8 +205,24 @@ export class ExternalCacheService {
       touch: true,
     });
     if (!hit || hit.freshness !== "fresh" || hit.entry.rawResult === undefined) {
+      this.metrics.exactMisses++;
+      safeInvokeHook(this.hooks?.onMiss, {
+        mode: "exact",
+        sourceName,
+        reason: hit?.freshness === "stale" ? "stale" : "miss",
+      });
       return null;
     }
+
+    this.metrics.exactHits++;
+    safeInvokeHook(this.hooks?.onHit, {
+      mode: "exact",
+      sourceKind: hit.entry.sourceKind,
+      sourceName: hit.entry.sourceName,
+      freshness: hit.freshness,
+      score: 1,
+      cacheKey,
+    });
 
     return {
       serialized: hit.entry.rawResult,
@@ -207,27 +255,44 @@ export class ExternalCacheService {
 
     const maxChars = opts.maxResultChars ?? this.maxResultChars;
     if (params.serializedResult.length > maxChars) {
-      return null;
-    }
-
-    if (opts.shouldCache) {
-      try {
-        if (!opts.shouldCache(params.rawResult, params.args)) {
-          return null;
-        }
-      } catch {
-        return null;
-      }
-    } else if (serializedLooksLikeError(params.serializedResult)) {
+      this.metrics.savesSkipped++;
       return null;
     }
 
     const meta = getToolSourceMeta(params.spec);
     const sourceKind: ExternalCacheSourceKind = meta?.kind ?? "tool";
     const sourceName = meta?.sourceName ?? params.spec.name;
+
+    if (opts.shouldCache) {
+      try {
+        if (!opts.shouldCache(params.rawResult, params.args)) {
+          this.metrics.savesSkipped++;
+          safeInvokeHook(this.hooks?.onSave, {
+            sourceKind,
+            sourceName,
+            saved: false,
+            reason: "shouldCache_rejected",
+          });
+          return null;
+        }
+      } catch {
+        this.metrics.savesSkipped++;
+        return null;
+      }
+    } else if (serializedLooksLikeError(params.serializedResult)) {
+      this.metrics.savesSkipped++;
+      safeInvokeHook(this.hooks?.onSave, {
+        sourceKind,
+        sourceName,
+        saved: false,
+        reason: "error_result",
+      });
+      return null;
+    }
+
     const cacheKey = computeToolCacheKey(sourceName, params.args, opts.keyFn);
 
-    let summary = truncateSummary(params.serializedResult);
+    let summary = summarizeJsonForCache(params.serializedResult) || truncateSummary(params.serializedResult);
     let facts: string[] = [];
     let sources: ExternalCacheSourceRef[] = [];
     let publishedAt: number | undefined;
@@ -265,7 +330,7 @@ export class ExternalCacheService {
     });
 
     try {
-      return this.upsert({
+      const saved = this.upsert({
         sourceKind,
         sourceName,
         cacheKey,
@@ -284,7 +349,17 @@ export class ExternalCacheService {
         hardExpiresAt: fetchedAt + ttls.hardMs,
         contentHash,
       });
+      if (sourceKind === "mcp") this.metrics.savesMcp++;
+      else this.metrics.savesTool++;
+      safeInvokeHook(this.hooks?.onSave, {
+        sourceKind,
+        sourceName,
+        saved: true,
+        volatility: ttls.volatility,
+      });
+      return saved;
     } catch {
+      this.metrics.savesSkipped++;
       return null;
     }
   }
@@ -297,10 +372,28 @@ export class ExternalCacheService {
       ...input,
       ttlOverrides: input.ttlOverrides ?? this.config.ttlOverrides,
     });
-    if (!verified) return null;
+    if (!verified) {
+      this.metrics.savesSkipped++;
+      safeInvokeHook(this.hooks?.onSave, {
+        sourceKind: "web_search",
+        sourceName: "web_search",
+        saved: false,
+        reason: "verification_rejected",
+      });
+      return null;
+    }
     try {
-      return this.upsert(verified);
+      const saved = this.upsert(verified);
+      this.metrics.savesWebSearch++;
+      safeInvokeHook(this.hooks?.onSave, {
+        sourceKind: "web_search",
+        sourceName: "web_search",
+        saved: true,
+        volatility: verified.volatility,
+      });
+      return saved;
     } catch {
+      this.metrics.savesSkipped++;
       return null;
     }
   }
@@ -316,7 +409,7 @@ export class ExternalCacheService {
   }
 
   /**
-   * Searches cached public web-search and tool/MCP entries.
+   * Searches cached public web-search and tool/MCP entries using unified `[0, 1]` relevance scoring.
    */
   search(options: {
     query: string;
@@ -325,13 +418,35 @@ export class ExternalCacheService {
     includeStale?: boolean;
     sourceKinds?: ExternalCacheSourceKind[];
     minScore?: number;
+    expandHistoryMode?: ExternalCacheExpandHistoryMode;
+    skipRealtime?: boolean;
     now?: number;
   }): ScoredExternalCacheEntry[] {
-    if (isTrivialExternalCacheQuery(options.query)) return [];
+    if (isTrivialExternalCacheQuery(options.query)) {
+      this.metrics.ragSkippedTrivial++;
+      safeInvokeHook(this.hooks?.onMiss, {
+        mode: "rag",
+        query: options.query,
+        reason: "trivial",
+      });
+      return [];
+    }
+    const skipRealtime = options.skipRealtime ?? this.defaultSkipRealtimeOnRead;
+    if (skipRealtime && looksRealtimeQuery(options.query)) {
+      this.metrics.ragSkippedRealtime++;
+      safeInvokeHook(this.hooks?.onMiss, {
+        mode: "rag",
+        query: options.query,
+        reason: "realtime",
+      });
+      return [];
+    }
+    const expandMode = options.expandHistoryMode ?? this.defaultExpandHistoryMode;
     const effectiveQuery = options.history
-      ? expandKnowledgeQuery(options.query, options.history)
+      ? expandExternalCacheQuery(options.query, options.history, expandMode)
       : options.query;
     if (!effectiveQuery || !effectiveQuery.trim()) return [];
+    const minScore = options.minScore ?? this.defaultMinScore;
     const hits = this.store.search({
       query: effectiveQuery,
       limit: Math.max(1, options.limit ?? this.defaultLimit),
@@ -340,10 +455,7 @@ export class ExternalCacheService {
       sourceKinds: options.sourceKinds,
       ragOnly: true,
     });
-    if (options.minScore !== undefined && options.minScore > 0) {
-      return hits.filter((h) => h.score >= options.minScore!);
-    }
-    return hits;
+    return minScore > 0 ? hits.filter((h) => h.score >= minScore) : hits;
   }
 
   /**
@@ -357,21 +469,80 @@ export class ExternalCacheService {
     includeStale?: boolean;
     sourceKinds?: ExternalCacheSourceKind[];
     minScore?: number;
+    expandHistoryMode?: ExternalCacheExpandHistoryMode;
+    skipRealtime?: boolean;
     now?: number;
   }): {
     formattedContext: string;
     entries: ScoredExternalCacheEntry[];
     injectedTokens: number;
   } {
+    this.metrics.ragQueries++;
     const candidates = this.search(options);
     const { formattedContext, selected } = formatExternalCacheContext(candidates, {
       maxTokens: options.maxTokens ?? this.defaultMaxTokens,
       tokenEstimator: this.tokenEstimator,
     });
+    const injectedTokens = formattedContext ? this.tokenEstimator(formattedContext) : 0;
+    if (selected.length > 0) {
+      this.metrics.ragHits++;
+      this.metrics.ragEntriesInjected += selected.length;
+      this.metrics.ragTokensInjected += injectedTokens;
+      const top = selected[0];
+      safeInvokeHook(this.hooks?.onHit, {
+        mode: "rag",
+        sourceKind: top.entry.sourceKind,
+        sourceName: top.entry.sourceName,
+        freshness: top.freshness,
+        score: top.score,
+      });
+    } else {
+      this.metrics.ragMisses++;
+    }
+    safeInvokeHook(this.hooks?.onRagRetrieve, {
+      query: options.query,
+      returnedCount: selected.length,
+      injectedTokens,
+      topScore: selected[0]?.score,
+    });
     return {
       formattedContext,
       entries: selected,
-      injectedTokens: formattedContext ? this.tokenEstimator(formattedContext) : 0,
+      injectedTokens,
+    };
+  }
+
+  /**
+   * Returns quantitative hit-rate, injection, and save metrics accumulated since init or last reset.
+   */
+  getMetrics(): ExternalCacheMetrics {
+    const exactTotal = this.metrics.exactHits + this.metrics.exactMisses;
+    const ragTotal = this.metrics.ragHits + this.metrics.ragMisses;
+    return {
+      ...this.metrics,
+      exactHitRate: exactTotal > 0 ? this.metrics.exactHits / exactTotal : 0,
+      ragHitRate: ragTotal > 0 ? this.metrics.ragHits / ragTotal : 0,
+    };
+  }
+
+  /**
+   * Resets quantitative cache metrics counters.
+   */
+  resetMetrics(): void {
+    this.metrics = {
+      exactHits: 0,
+      exactMisses: 0,
+      ragQueries: 0,
+      ragHits: 0,
+      ragMisses: 0,
+      ragEntriesInjected: 0,
+      ragTokensInjected: 0,
+      ragSkippedRealtime: 0,
+      ragSkippedTrivial: 0,
+      savesTool: 0,
+      savesMcp: 0,
+      savesWebSearch: 0,
+      savesSkipped: 0,
     };
   }
 

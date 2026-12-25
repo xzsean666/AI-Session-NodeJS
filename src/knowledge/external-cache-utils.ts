@@ -3,6 +3,7 @@ import {
   DEFAULT_EXTERNAL_CACHE_DEFAULTS,
   DEFAULT_EXTERNAL_CACHE_TTL_MS,
   type ExternalCacheEntry,
+  type ExternalCacheExpandHistoryMode,
   type ExternalCacheFreshness,
   type ExternalCacheSourceRef,
   type ExternalCacheTtlWindow,
@@ -11,16 +12,19 @@ import {
   type ScoredExternalCacheEntry,
   type ToolKnowledgeCacheOptions,
 } from "../types/external-cache.js";
-import { extractKnowledgeQueryTerms } from "./query-utils.js";
+import { expandKnowledgeQuery, extractKnowledgeQueryTerms } from "./query-utils.js";
 
 const REALTIME_QUERY_RE =
-  /(?:今日|今天|现在|当前|实时|最新股价|股价多少|汇率多少|天气预报|天气怎么样|气温|比分|赛果|航班动态|开奖|热搜|天気|為替|株価|運航状況|スコア|現在|\b(?:weather|forecast|stock\s+price|share\s+price|exchange\s+rate|live\s+score|flight\s+status|right\s+now|today['’]?s\s+(?:weather|news|price|score))\b)/i;
+  /(?:今日|今天|现在|当前|实时|营业中|営業中|最新(?:消息|动态|新闻|股价|汇率|比分|价格|营业|状态|情况)|股价多少|汇率多少|天气预报|天气怎么样|气温|比分|赛果|航班动态|开奖|热搜|天気|為替|株価|運航状況|スコア|現在|今すぐ|(?:今天|今日|现在|当前).{0,6}(?:开门|营业|営業|開いて)|(?:开门|营业|営業).{0,3}吗|\b(?:weather|forecast|stock\s+price|share\s+price|exchange\s+rate|live\s+score|live\s+status|flight\s+status|breaking\s+news|open\s+now|currently\s+open|right\s+now|as\s+of\s+today|latest\s+(?:news|price|score|status|hours|update)|today['’]?s\s+(?:weather|news|price|score))\b)/i;
+
+const FOLLOW_UP_PRONOUN_RE =
+  /(^|\s)(it|this|that|these|those|its|they|them|their|how much|what about\s+(?:it|this|that|them|those))(\s|$|[?？,.])|(?:它|它们|这家|那家|这个|那个|这些|那些|これ|それ|あれ|さっき|いくら)|^(?:怎么样|如何|多少钱)[?？。.!！\s]*$/i;
 
 const TRIVIAL_EXTERNAL_CACHE_QUERY_RE =
   /^(?:hi|hello|hey|ok|okay|thanks|thank you|thx|yes|no|bye|good morning|good night|你好|您好|嗨|谢谢|感谢|好的|好|收到|嗯|啊|知道了|再见|こんにちは|こんばんは|おはよう|ありがとう|ありがとうございます|はい|いいえ|わかりました|了解)[!！?？。.、~\s]*$/i;
 
 const EXTERNAL_CACHE_STOPWORDS = new Set([
-  // English function words
+  // English function words & generic question verbs
   "a", "an", "the", "and", "or", "but", "if", "then", "else", "for", "of", "to", "in", "on", "at",
   "by", "with", "from", "as", "is", "are", "was", "were", "be", "been", "being", "have", "has", "had",
   "do", "does", "did", "can", "could", "will", "would", "should", "may", "might", "must",
@@ -28,16 +32,238 @@ const EXTERNAL_CACHE_STOPWORDS = new Set([
   "this", "that", "these", "those", "it", "its", "my", "your", "our", "their", "me", "you", "we", "they",
   "about", "into", "over", "after", "before", "under", "between", "through", "during", "out", "up", "down",
   "some", "any", "more", "most", "much", "many", "very", "just", "also", "please", "tell", "give", "show",
+  "explain", "describe", "check", "find", "get", "know", "make", "handle", "work", "works", "allow", "allows",
+  "support", "supports", "provide", "provides", "updated", "new", "vs", "via", "per",
   // Common Chinese filler words
   "的", "了", "吗", "呢", "吧", "啊", "哦", "呀", "和", "与", "或", "是", "在", "有", "我", "你", "他", "她", "它",
   "我们", "你们", "他们", "什么", "怎么", "怎样", "如何", "为什么", "哪", "哪个", "哪里", "哪些", "多少",
   "可以", "能", "能不能", "请问", "帮我", "帮忙", "一下", "一些", "一个", "这个", "那个", "这些", "那些",
-  "关于", "有没有", "知道", "告诉", "介绍", "查一下", "查询", "看看",
+  "关于", "有没有", "知道", "告诉", "介绍", "查一下", "查询", "看看", "随便", "一家", "某个", "某家",
   // Common Japanese particles/fillers
   "の", "は", "が", "を", "に", "で", "と", "も", "へ", "や", "か", "ね", "よ", "な", "て", "だ", "です", "ます",
   "する", "した", "して", "ある", "いる", "ない", "こと", "もの", "これ", "それ", "あれ", "どれ", "どこ",
   "なに", "何", "いつ", "どう", "ください", "教えて", "お願い", "について",
 ]);
+
+const CJK_PARTICLE_SPLIT_RE = /[的了吗呢吧啊哦呀和与或是在有我你他她它们]+/g;
+const JP_PARTICLE_SPLIT_RE = /[のはがをにでともへやかねよなて]+/g;
+const EMBEDDED_LATIN_RE = /[a-z0-9][a-z0-9._+-]*/gi;
+const CJK_RUN_RE = /[\u4e00-\u9fa5\u30a0-\u30ff]+/g;
+const NUMERIC_TOKEN_RE = /\d+(?:\.\d+)*/g;
+
+function normalizeStringForArgs(value: unknown, options: {
+  lowercaseStrings?: boolean;
+  roundDecimals?: number;
+  roundKeys?: Set<string>;
+  dropEmpty?: boolean;
+}, key?: string): unknown {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string") {
+    const collapsed = value.trim().replace(/\s+/g, " ");
+    if (options.dropEmpty && collapsed.length === 0) return undefined;
+    return options.lowercaseStrings ? collapsed.toLowerCase() : collapsed;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return undefined;
+    const shouldRound =
+      options.roundDecimals !== undefined &&
+      (!options.roundKeys || (key !== undefined && options.roundKeys.has(key)));
+    if (shouldRound) {
+      const factor = 10 ** options.roundDecimals!;
+      return Math.round(value * factor) / factor;
+    }
+    return value;
+  }
+  if (typeof value === "boolean") return value;
+  if (Array.isArray(value)) {
+    const normalized = value
+      .map((item) => normalizeStringForArgs(item, options, key))
+      .filter((item) => item !== undefined);
+    return normalized;
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = normalizeStringForArgs((value as Record<string, unknown>)[k], options, k);
+      if (v !== undefined) {
+        out[k] = v;
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Generic deterministic argument normalizer for maximizing safe exact tool/MCP cache hit rates.
+ * Trims/collapses strings, optionally lowercases strings, optionally rounds numeric fields,
+ * drops empty/nullish fields, and sorts object keys.
+ */
+export function normalizeToolCacheArgs(
+  args: Record<string, unknown>,
+  options?: {
+    lowercaseStrings?: boolean;
+    roundDecimals?: number;
+    roundKeys?: string[];
+    dropEmpty?: boolean;
+  }
+): string {
+  const normalized = normalizeStringForArgs(args ?? {}, {
+    lowercaseStrings: options?.lowercaseStrings ?? true,
+    roundDecimals: options?.roundDecimals,
+    roundKeys: options?.roundKeys ? new Set(options.roundKeys) : undefined,
+    dropEmpty: options?.dropEmpty ?? true,
+  });
+  return stableStringify(normalized ?? {});
+}
+
+/**
+ * Returns `true` when the query contains an explicit follow-up pronoun or anaphor.
+ */
+export function hasFollowUpPronoun(query: string): boolean {
+  const trimmed = query?.trim();
+  if (!trimmed) return false;
+  return FOLLOW_UP_PRONOUN_RE.test(trimmed);
+}
+
+/**
+ * Safely expands an external-cache lookup query with recent history according to `mode`:
+ * - `"pronoun-only"` (default): only appends previous context when the query has an explicit pronoun/anaphor.
+ * - `"always"`: appends previous context for short or pronoun-bearing queries.
+ * - `"never"`: always searches with the current query alone.
+ */
+export function expandExternalCacheQuery(
+  userQuery: string,
+  history?: Array<{ role: string; content: unknown }>,
+  mode: ExternalCacheExpandHistoryMode = DEFAULT_EXTERNAL_CACHE_DEFAULTS.expandHistoryMode
+): string {
+  const trimmed = (userQuery ?? "").trim();
+  if (!trimmed || !history || history.length === 0 || mode === "never") {
+    return trimmed;
+  }
+  if (mode === "pronoun-only" && !hasFollowUpPronoun(trimmed)) {
+    return trimmed;
+  }
+  return expandKnowledgeQuery(trimmed, history);
+}
+
+/**
+ * Extracts clean, noise-reduced content terms (including embedded Latin/alphanumeric tokens
+ * inside mixed CJK+Latin text and particle-split CJK segments).
+ */
+export function extractExternalCacheContentTokens(raw: string): {
+  latinTokens: string[];
+  cjkSegments: string[];
+  allDistinctive: string[];
+  numbers: string[];
+} {
+  const lower = (raw ?? "").toLowerCase().trim();
+  if (!lower) {
+    return { latinTokens: [], cjkSegments: [], allDistinctive: [], numbers: [] };
+  }
+
+  const latinSet = new Set<string>();
+  const numbersSet = new Set<string>();
+  const latinMatches = lower.match(EMBEDDED_LATIN_RE);
+  if (latinMatches) {
+    for (const rawTok of latinMatches) {
+      // Split dotted/dashed tokens too (e.g. "next.js" -> "next.js", "next", "js")
+      const subParts = rawTok.split(/[._+-]+/).filter(Boolean);
+      const candidates = subParts.length > 1 ? [rawTok, ...subParts] : [rawTok];
+      for (const tok of candidates) {
+        if (/^\d+(?:\.\d+)*$/.test(tok)) {
+          numbersSet.add(tok);
+          latinSet.add(tok);
+          continue;
+        }
+        if (tok.length < 2) continue;
+        if (EXTERNAL_CACHE_STOPWORDS.has(tok)) continue;
+        latinSet.add(tok);
+      }
+      const nums = rawTok.match(NUMERIC_TOKEN_RE);
+      if (nums) {
+        for (const n of nums) numbersSet.add(n);
+      }
+    }
+  }
+
+  const cjkSet = new Set<string>();
+  const cjkMatches = lower.match(CJK_RUN_RE);
+  if (cjkMatches) {
+    for (const run of cjkMatches) {
+      // Split around common Chinese/Japanese particles so cross-word noise fragments do not dominate
+      const parts = run
+        .replace(CJK_PARTICLE_SPLIT_RE, " ")
+        .replace(JP_PARTICLE_SPLIT_RE, " ")
+        .split(/\s+/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      for (const part of parts) {
+        if (part.length < 2) continue;
+        if (EXTERNAL_CACHE_STOPWORDS.has(part)) continue;
+        cjkSet.add(part);
+      }
+    }
+  }
+
+  const latinTokens = Array.from(latinSet);
+  const cjkSegments = Array.from(cjkSet);
+  return {
+    latinTokens,
+    cjkSegments,
+    allDistinctive: [...latinTokens, ...cjkSegments],
+    numbers: Array.from(numbersSet),
+  };
+}
+
+/**
+ * Produces a clean, schema-key-free fallback summary string from arbitrary serialized tool/MCP output
+ * so raw JSON field names (e.g. `"phone"`, `"address"`, `"id"`) do not pollute FTS5 pre-put RAG.
+ */
+export function summarizeJsonForCache(serialized: string, maxChars: number = 800): string {
+  const trimmed = serialized.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      const values: string[] = [];
+      const collect = (node: unknown, depth: number) => {
+        if (depth > 4 || values.length >= 40) return;
+        if (typeof node === "string") {
+          const clean = node.replace(/\s+/g, " ").trim();
+          // Skip bare URLs/hashes/UUIDs/booleans
+          if (clean.length >= 2 && !/^https?:\/\//i.test(clean)) {
+            values.push(clean);
+          }
+          return;
+        }
+        if (typeof node === "number" && Number.isFinite(node)) {
+          values.push(String(node));
+          return;
+        }
+        if (Array.isArray(node)) {
+          for (const item of node.slice(0, 10)) collect(item, depth + 1);
+          return;
+        }
+        if (node && typeof node === "object") {
+          for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+            if (/^(ok|id|placeId|cursor|nextPageToken|status|code)$/i.test(k)) continue;
+            collect(v, depth + 1);
+          }
+        }
+      };
+      collect(parsed, 0);
+      if (values.length > 0) {
+        const joined = values.join(" · ");
+        return joined.length <= maxChars ? joined : `${joined.slice(0, maxChars)}…`;
+      }
+    } catch {
+      // fall through to plain truncation
+    }
+  }
+  const compact = trimmed.replace(/\s+/g, " ");
+  return compact.length <= maxChars ? compact : `${compact.slice(0, maxChars)}…`;
+}
 
 /**
  * Returns `true` for trivial greetings or brief acknowledgements that should skip
@@ -54,22 +280,27 @@ export function isTrivialExternalCacheQuery(raw: string): boolean {
  * external cache FTS5/lexical retrieval avoids unrelated false-positive hits.
  */
 export function filterExternalCacheSearchTerms(rawQuery: string): string[] {
+  const structured = extractExternalCacheContentTokens(rawQuery);
   const terms = extractKnowledgeQueryTerms(rawQuery);
-  const filtered: string[] = [];
+  const out = new Set<string>();
+
+  for (const tok of structured.allDistinctive) {
+    out.add(tok);
+  }
   for (const raw of terms) {
     const term = raw.trim().toLowerCase();
     if (!term) continue;
     if (EXTERNAL_CACHE_STOPWORDS.has(term)) continue;
-    // Skip single ASCII letters/symbols (keep digits >= 2 chars or CJK single chars only when exact)
     if (/^[a-z0-9]$/.test(term)) continue;
-    filtered.push(term);
+    out.add(term);
   }
-  return filtered;
+  return Array.from(out);
 }
 
 /**
- * Builds a noise-reduced FTS5 MATCH expression for `ai_ext_cache_fts` by stripping
- * common multilingual stopwords before joining candidate terms with `OR`.
+ * Builds a noise-reduced FTS5 MATCH expression for `ai_ext_cache_fts`.
+ * Extracts embedded Latin identifiers from mixed CJK+Latin text and prefers whole
+ * content segments over noisy cross-particle fragments.
  */
 export function buildExternalCacheFtsMatchQuery(
   rawQuery: string,
@@ -78,16 +309,37 @@ export function buildExternalCacheFtsMatchQuery(
   const cleaned = rawQuery.replace(/["'^*()\-:+{}[\]]/g, " ").trim();
   if (!cleaned) return null;
 
-  const significant = filterExternalCacheSearchTerms(cleaned);
-  if (significant.length === 0) return null;
+  const { latinTokens, cjkSegments } = extractExternalCacheContentTokens(cleaned);
+  const minLen = tokenizer === "trigram" ? 3 : 2;
+  const candidateSet = new Set<string>();
 
-  if (tokenizer === "trigram") {
-    const words = significant.filter((w) => w.length >= 3).slice(0, 20);
-    if (words.length === 0) return null;
-    return words.map((w) => `"${w.replace(/"/g, '""')}"`).join(" OR ");
+  for (const tok of latinTokens) {
+    if (tok.length >= minLen) candidateSet.add(tok);
+  }
+  for (const seg of cjkSegments) {
+    if (seg.length >= minLen && seg.length <= 12) {
+      candidateSet.add(seg);
+    }
+    if (seg.length >= 4) {
+      // Add clean sliding substrings inside the particle-stripped segment only
+      for (let i = 0; i <= seg.length - minLen; i++) {
+        candidateSet.add(seg.slice(i, i + minLen));
+        if (candidateSet.size >= 20) break;
+      }
+    }
+    if (candidateSet.size >= 20) break;
   }
 
-  const words = significant.filter((w) => w.length >= 2).slice(0, 20);
+  if (candidateSet.size === 0) {
+    for (const term of filterExternalCacheSearchTerms(cleaned)) {
+      if (term.length >= minLen) {
+        candidateSet.add(term);
+        if (candidateSet.size >= 20) break;
+      }
+    }
+  }
+
+  const words = Array.from(candidateSet).slice(0, 20);
   if (words.length === 0) return null;
   return words.map((w) => `"${w.replace(/"/g, '""')}"`).join(" OR ");
 }
@@ -248,6 +500,7 @@ export function computeExternalCacheContentHash(payload: {
   sourceKind: string;
   sourceName: string;
   normalizedQuery: string;
+  subject?: string;
   summary: string;
   facts?: string[];
   rawResult?: string;
@@ -257,6 +510,7 @@ export function computeExternalCacheContentHash(payload: {
       sourceKind: payload.sourceKind,
       sourceName: payload.sourceName,
       normalizedQuery: payload.normalizedQuery,
+      subject: payload.subject ?? "",
       summary: payload.summary,
       facts: payload.facts ?? [],
       rawResult: payload.rawResult ?? "",
@@ -316,6 +570,7 @@ export function dedupeSources(
  */
 export function buildExternalCacheSearchText(entry: {
   topic?: string;
+  subject?: string;
   normalizedQuery: string;
   aliases?: string[];
   summary: string;
@@ -323,6 +578,7 @@ export function buildExternalCacheSearchText(entry: {
   sources?: ExternalCacheSourceRef[];
 }): string {
   const parts: string[] = [];
+  if (entry.subject) parts.push(entry.subject);
   if (entry.topic) parts.push(entry.topic);
   if (entry.normalizedQuery) parts.push(entry.normalizedQuery);
   if (entry.aliases && entry.aliases.length > 0) parts.push(entry.aliases.join(" "));
@@ -331,7 +587,8 @@ export function buildExternalCacheSearchText(entry: {
   if (entry.sources && entry.sources.length > 0) {
     parts.push(
       entry.sources
-        .map((s) => (s.title ? `${s.title} ${s.url}` : s.url))
+        .map((s) => (s.title ? s.title : ""))
+        .filter(Boolean)
         .join(" ")
     );
   }
@@ -339,43 +596,317 @@ export function buildExternalCacheSearchText(entry: {
 }
 
 /**
- * Scores an external cache entry lexically (used by `InMemoryExternalCacheStore` and SQLite FTS fallback).
+ * Returns the fraction of characters in `needle` covered by 2+-character contiguous
+ * matches inside `haystack` (0..1). Prevents a generic 2-char suffix (e.g. sharing only
+ * half of a 4-char CJK entity name) from counting as a full entity match.
+ */
+function cjkCoverageRatio(needle: string, haystack: string): number {
+  if (!needle || !haystack) return 0;
+  if (haystack.includes(needle)) return 1;
+  if (needle.length < 2) return haystack.includes(needle) ? 1 : 0;
+  const covered = new Uint8Array(needle.length);
+  for (let i = 0; i < needle.length - 1; i++) {
+    if (haystack.includes(needle.slice(i, i + 2))) {
+      covered[i] = 1;
+      covered[i + 1] = 1;
+    }
+  }
+  let count = 0;
+  for (let i = 0; i < covered.length; i++) count += covered[i];
+  return count / needle.length;
+}
+
+/**
+ * Checks whether two unkeyed external-cache entries (e.g. `web_search` summaries)
+ * represent compatible subjects/topics before allowing URL-overlap or topic-only merges.
+ * Prevents distinct branches, versions, or entities sharing a common FAQ/docs URL from overwriting each other.
+ */
+export function areEntriesCompatibleForMerge(
+  existing: Pick<ExternalCacheEntry, "subject" | "topic" | "normalizedQuery" | "aliases">,
+  incoming: Pick<ExternalCacheEntry, "subject" | "topic" | "normalizedQuery" | "aliases">
+): boolean {
+  const existingSubj = existing.subject ? normalizeCacheQuery(existing.subject) : "";
+  const incomingSubj = incoming.subject ? normalizeCacheQuery(incoming.subject) : "";
+  if (existingSubj && incomingSubj) {
+    return existingSubj === incomingSubj;
+  }
+
+  const aText = `${existing.topic ?? ""} ${existing.normalizedQuery}`;
+  const bText = `${incoming.topic ?? ""} ${incoming.normalizedQuery}`;
+  const aTok = extractExternalCacheContentTokens(aText);
+  const bTok = extractExternalCacheContentTokens(bText);
+
+  // Version / numeric conflict guard (e.g. "Next.js 14" vs "Next.js 15")
+  if (aTok.numbers.length > 0 && bTok.numbers.length > 0) {
+    const aNumSet = new Set(aTok.numbers);
+    const bNumSet = new Set(bTok.numbers);
+    const aUnique = aTok.numbers.filter((n) => !bNumSet.has(n));
+    const bUnique = bTok.numbers.filter((n) => !aNumSet.has(n));
+    if (aUnique.length > 0 && bUnique.length > 0) {
+      return false;
+    }
+  }
+
+  // Bidirectional divergence guard on topic-level Latin / CJK tokens
+  const aTopicText = (existing.topic ?? existing.normalizedQuery).toLowerCase();
+  const bTopicText = (incoming.topic ?? incoming.normalizedQuery).toLowerCase();
+  const aTopic = extractExternalCacheContentTokens(aTopicText);
+  const bTopic = extractExternalCacheContentTokens(bTopicText);
+
+  const aFullLower = aText.toLowerCase();
+  const bFullLower = bText.toLowerCase();
+
+  const aOnlyLatin = aTopic.latinTokens.filter(
+    (t) => !/^\d+$/.test(t) && !bFullLower.includes(t)
+  );
+  const bOnlyLatin = bTopic.latinTokens.filter(
+    (t) => !/^\d+$/.test(t) && !aFullLower.includes(t)
+  );
+  if (aOnlyLatin.length > 0 && bOnlyLatin.length > 0) {
+    return false;
+  }
+
+  // CJK segment divergence guard (split whitespace parts in topic/query to isolate branch/entity modifiers)
+  const aParts = (existing.topic ?? existing.normalizedQuery)
+    .toLowerCase()
+    .split(/[\s,，.。/／|｜()（）[\]【】:：-]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2 && /[\u4e00-\u9fa5\u30a0-\u30ff]/.test(s));
+  const bParts = (incoming.topic ?? incoming.normalizedQuery)
+    .toLowerCase()
+    .split(/[\s,，.。/／|｜()（）[\]【】:：-]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2 && /[\u4e00-\u9fa5\u30a0-\u30ff]/.test(s));
+
+  if (aParts.length > 0 && bParts.length > 0) {
+    const aExclusiveCjk = aParts.filter((p) => cjkCoverageRatio(p, bFullLower) < 0.65);
+    const bExclusiveCjk = bParts.filter((p) => cjkCoverageRatio(p, aFullLower) < 0.65);
+    if (aExclusiveCjk.length > 0 && bExclusiveCjk.length > 0) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+export interface ExternalCacheRelevance {
+  /** Unified relevance score in `[0, 1]` used identically across FTS5 and lexical paths. */
+  score: number;
+  exactHit: boolean;
+  subjectMatched: boolean;
+  subjectConflict: boolean;
+  unmatchedEntityToken: boolean;
+  numericConflict: boolean;
+  titleCoverage: number;
+  queryCoverage: number;
+}
+
+/**
+ * Computes a unified, scale-independent `[0, 1]` relevance score between a cache entry and a query.
+ * Eliminates FTS5 BM25 vs lexical score-scale mismatches and enforces entity/branch/version conflict guards.
+ */
+export function computeExternalCacheRelevance(
+  entry: Pick<ExternalCacheEntry, "subject" | "topic" | "normalizedQuery" | "aliases" | "summary" | "facts" | "sources">,
+  query: string
+): ExternalCacheRelevance {
+  const qNorm = normalizeCacheQuery(query);
+  const qLower = qNorm.toLowerCase();
+  if (!qNorm) {
+    return {
+      score: 0,
+      exactHit: false,
+      subjectMatched: false,
+      subjectConflict: false,
+      unmatchedEntityToken: false,
+      numericConflict: false,
+      titleCoverage: 0,
+      queryCoverage: 0,
+    };
+  }
+
+  const exactHit =
+    entry.normalizedQuery === qNorm || entry.aliases.includes(qNorm);
+  if (exactHit) {
+    return {
+      score: 1,
+      exactHit: true,
+      subjectMatched: true,
+      subjectConflict: false,
+      unmatchedEntityToken: false,
+      numericConflict: false,
+      titleCoverage: 1,
+      queryCoverage: 1,
+    };
+  }
+
+  const titleText = `${entry.subject ?? ""} ${entry.topic ?? ""} ${entry.normalizedQuery} ${entry.aliases.join(" ")}`.toLowerCase();
+  const bodyOnlyText = `${entry.summary ?? ""} ${(entry.facts ?? []).join(" ")} ${(entry.sources ?? []).map((s) => s.title ?? "").join(" ")}`.toLowerCase();
+  const fullText = `${titleText}\n${bodyOnlyText}`;
+
+  const qTok = extractExternalCacheContentTokens(qNorm);
+  const eTitleTok = extractExternalCacheContentTokens(entry.subject ?? entry.topic ?? entry.normalizedQuery);
+  const eAllTitleTok = extractExternalCacheContentTokens(titleText);
+
+  // Explicit subject guard
+  let subjectMatched = false;
+  let subjectConflict = false;
+  if (entry.subject && entry.subject.trim().length >= 2) {
+    const subjNorm = normalizeCacheQuery(entry.subject);
+    if (qLower.includes(subjNorm)) {
+      subjectMatched = true;
+    } else {
+      const subjTok = extractExternalCacheContentTokens(subjNorm);
+      if (subjTok.allDistinctive.length > 0) {
+        let hitScore = 0;
+        for (const t of subjTok.allDistinctive) {
+          const isCjk = /[\u4e00-\u9fa5\u30a0-\u30ff]/.test(t);
+          if (qLower.includes(t)) {
+            hitScore += 1;
+          } else if (isCjk && cjkCoverageRatio(t, qLower) >= 0.65) {
+            hitScore += 0.85;
+          }
+        }
+        const ratio = hitScore / subjTok.allDistinctive.length;
+        if (ratio >= 0.8) {
+          subjectMatched = true;
+        } else if (ratio < 0.6) {
+          subjectConflict = true;
+        }
+      }
+    }
+  }
+
+  // Numeric/version conflict guard (only when query and entry title/subject both carry numbers)
+  let numericConflict = false;
+  if (qTok.numbers.length > 0 && eTitleTok.numbers.length > 0) {
+    const qNums = new Set(qTok.numbers);
+    const eNums = new Set(eTitleTok.numbers);
+    const qOnly = qTok.numbers.filter((n) => !eNums.has(n));
+    const eOnly = eTitleTok.numbers.filter((n) => !qNums.has(n));
+    if (qOnly.length > 0 && eOnly.length > 0) {
+      numericConflict = true;
+    }
+  }
+
+  // Check if query introduces a Latin/alphanumeric identifier missing from the entire entry
+  const unmatchedLatin = qTok.latinTokens.filter(
+    (t) => t.length >= 2 && !/^\d+$/.test(t) && !fullText.includes(t)
+  );
+  const unmatchedEntityToken = unmatchedLatin.length > 0;
+
+  // Query coverage against title vs full text (excluding URL strings)
+  let qTitleHits = 0;
+  let qBodyHits = 0;
+  const totalQ = qTok.allDistinctive.length;
+  for (const tok of qTok.allDistinctive) {
+    const isCjk = /[\u4e00-\u9fa5\u30a0-\u30ff]/.test(tok);
+    if (titleText.includes(tok) || (isCjk && tok.length >= 2 && cjkCoverageRatio(tok, titleText) >= 0.65)) {
+      qTitleHits++;
+    } else if (fullText.includes(tok) || (isCjk && tok.length >= 2 && cjkCoverageRatio(tok, fullText) >= 0.65)) {
+      qBodyHits++;
+    }
+  }
+
+  // Entry topic coverage: how much of the entry's core topic/subject appears in the query
+  const topicSource = (entry.subject ?? entry.topic ?? entry.normalizedQuery).toLowerCase();
+  const topicParts = topicSource
+    .split(/[\s,，.。/／|｜()（）[\]【】:：-]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2 && !EXTERNAL_CACHE_STOPWORDS.has(s));
+
+  let topicPartHits = 0;
+  let exclusiveTopicCjkPart = false;
+  for (const part of topicParts) {
+    const isCjk = /[\u4e00-\u9fa5\u30a0-\u30ff]/.test(part);
+    if (qLower.includes(part)) {
+      topicPartHits++;
+    } else if (isCjk) {
+      // Require >= 65% contiguous CJK coverage inside topic parts (rejects matching only half of an entity name)
+      const partTok = extractExternalCacheContentTokens(part);
+      const subParts = partTok.cjkSegments.length > 0 ? partTok.cjkSegments : [part];
+      const matchedAll = subParts.every((sp) => cjkCoverageRatio(sp, qLower) >= 0.65);
+      if (matchedAll) {
+        topicPartHits += 0.85;
+      } else {
+        exclusiveTopicCjkPart = true;
+      }
+    } else {
+      const partTok = extractExternalCacheContentTokens(part);
+      if (partTok.latinTokens.length > 0 && partTok.latinTokens.every((lt) => qLower.includes(lt))) {
+        topicPartHits += 0.9;
+      }
+    }
+  }
+
+  const titleCoverage = topicParts.length > 0 ? Math.min(1, topicPartHits / topicParts.length) : 0;
+  const queryCoverage = totalQ > 0 ? (qTitleHits + qBodyHits * 0.65) / totalQ : 0;
+  const phraseBonus = qNorm.length >= 3 && titleText.includes(qNorm) ? 0.2 : 0;
+
+  let score = 0;
+  if (qTitleHits === 0 && qBodyHits === 0 && !subjectMatched) {
+    score = 0;
+  } else if (
+    qTitleHits === 0 &&
+    qBodyHits >= 2 &&
+    qBodyHits === totalQ &&
+    !entry.subject &&
+    !unmatchedEntityToken &&
+    !numericConflict
+  ) {
+    // Full clean body match for untagged tool/doc entries (e.g. querying terms inside a cached tool summary)
+    score = 0.6;
+  } else {
+    // Weighted blend prioritizing title/entity coverage + query coverage
+    const entryRatio =
+      eAllTitleTok.allDistinctive.length > 0
+        ? Math.min(1, qTitleHits / Math.min(eAllTitleTok.allDistinctive.length, Math.max(1, totalQ)))
+        : 0;
+    score =
+      queryCoverage * 0.45 +
+      Math.max(titleCoverage, entryRatio * 0.7) * 0.35 +
+      (subjectMatched ? 0.2 : phraseBonus);
+
+    // Apply precision guards (penalize cross-entity / cross-branch / cross-version collisions)
+    if (subjectConflict) {
+      score *= 0.15;
+    }
+    if (numericConflict) {
+      score *= 0.2;
+    }
+    if (unmatchedEntityToken) {
+      // Allow a single unknown verb only when the explicit subject matched completely
+      const penalty = unmatchedLatin.length >= 2 || !subjectMatched ? 0.22 : 0.65;
+      score *= penalty;
+    }
+    if (exclusiveTopicCjkPart && titleCoverage < 0.8) {
+      score *= 0.3;
+    }
+    // Single-token body-only overlap with zero title hit is treated as incidental noise
+    if (qTitleHits === 0 && qBodyHits <= 1 && !subjectMatched) {
+      score *= 0.2;
+    }
+  }
+
+  return {
+    score: Math.max(0, Math.min(1, score)),
+    exactHit: false,
+    subjectMatched,
+    subjectConflict,
+    unmatchedEntityToken,
+    numericConflict,
+    titleCoverage,
+    queryCoverage,
+  };
+}
+
+/**
+ * Scores an external cache entry lexically on a unified `[0, 1]` scale.
  */
 export function scoreExternalCacheEntryLexically(
   entry: ExternalCacheEntry,
   query: string
 ): number {
-  const terms = filterExternalCacheSearchTerms(query);
-  if (terms.length === 0) return 0;
-
-  const qNorm = normalizeCacheQuery(query);
-  const titleText = `${entry.topic ?? ""} ${entry.normalizedQuery} ${entry.aliases.join(" ")}`.toLowerCase();
-  const bodyText = buildExternalCacheSearchText(entry).toLowerCase();
-
-  let score = 0;
-  let matchedTerms = 0;
-  if (qNorm && (entry.normalizedQuery === qNorm || entry.aliases.includes(qNorm))) {
-    score += 10;
-  } else if (qNorm && titleText.includes(qNorm)) {
-    score += 5;
-  }
-
-  for (const term of terms) {
-    if (titleText.includes(term)) {
-      score += 3;
-      matchedTerms++;
-    } else if (bodyText.includes(term)) {
-      score += 1;
-      matchedTerms++;
-    }
-  }
-
-  // Noise suppression: if the query has multiple significant terms and only a single
-  // weak body term matched (no phrase/title hit), treat it as incidental overlap.
-  if (score > 0 && score < 2 && terms.length >= 4 && matchedTerms <= 1) {
-    return 0;
-  }
-  return score;
+  return computeExternalCacheRelevance(entry, query).score;
 }
 
 /**

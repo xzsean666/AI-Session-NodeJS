@@ -42,6 +42,9 @@ export const DEFAULT_EXTERNAL_CACHE_DEFAULTS = {
   maxResultChars: 16_384,
   prePutLimit: 5,
   prePutMaxTokens: 1200,
+  prePutMinScore: 0.45,
+  expandHistoryMode: "pronoun-only" as ExternalCacheExpandHistoryMode,
+  skipRealtimeOnRead: true,
   includeStaleInRag: true,
   defaultToolVolatility: "short" as PersistedExternalCacheVolatility,
   urlOverlapMergeThreshold: 0.5,
@@ -51,6 +54,71 @@ export const DEFAULT_EXTERNAL_CACHE_DEFAULTS = {
   startTag: DEFAULT_WEB_CACHE_START_TAG,
   endTag: DEFAULT_WEB_CACHE_END_TAG,
 } as const;
+
+export type ExternalCacheExpandHistoryMode = "pronoun-only" | "always" | "never";
+
+/**
+ * Quantitative utilization and quality counters returned by `ExternalCacheService.getMetrics()`.
+ */
+export interface ExternalCacheMetrics {
+  exactHits: number;
+  exactMisses: number;
+  exactHitRate: number;
+  ragQueries: number;
+  ragHits: number;
+  ragMisses: number;
+  ragHitRate: number;
+  ragEntriesInjected: number;
+  ragTokensInjected: number;
+  ragSkippedRealtime: number;
+  ragSkippedTrivial: number;
+  savesTool: number;
+  savesMcp: number;
+  savesWebSearch: number;
+  savesSkipped: number;
+}
+
+export interface ExternalCacheHitEvent {
+  mode: "exact" | "rag";
+  sourceKind: ExternalCacheSourceKind;
+  sourceName: string;
+  freshness: ExternalCacheFreshness;
+  score?: number;
+  cacheKey?: string;
+}
+
+export interface ExternalCacheMissEvent {
+  mode: "exact" | "rag";
+  sourceName?: string;
+  query?: string;
+  reason?: "miss" | "stale" | "expired" | "realtime" | "trivial";
+}
+
+export interface ExternalCacheSaveEvent {
+  sourceKind: ExternalCacheSourceKind;
+  sourceName: string;
+  saved: boolean;
+  reason?: string;
+  volatility?: PersistedExternalCacheVolatility;
+}
+
+export interface ExternalCacheRagEvent {
+  query: string;
+  returnedCount: number;
+  injectedTokens: number;
+  skippedReason?: "trivial" | "realtime";
+  topScore?: number;
+}
+
+/**
+ * Fail-open observability hooks for tracking cache savings and precision.
+ */
+export interface ExternalCacheHooks {
+  onHit?: (event: ExternalCacheHitEvent) => void;
+  onMiss?: (event: ExternalCacheMissEvent) => void;
+  onSave?: (event: ExternalCacheSaveEvent) => void;
+  onRagRetrieve?: (event: ExternalCacheRagEvent) => void;
+}
 
 export interface ExternalCacheSourceRef {
   url: string;
@@ -69,6 +137,8 @@ export interface ExternalCacheEntry {
   /** Normalized canonical query or topic used for matching and deduplication. */
   normalizedQuery: string;
   topic?: string;
+  /** Optional canonical entity/subject identifier (e.g. specific branch, version, or package) to prevent cross-entity collisions. */
+  subject?: string;
   /** Additional query phrasings merged when updating the same topic/URL set. */
   aliases: string[];
   summary: string;
@@ -97,6 +167,8 @@ export interface ExternalCacheWriteInput {
   cacheKey?: string;
   normalizedQuery: string;
   topic?: string;
+  /** Optional canonical entity/subject identifier to prevent cross-entity collisions and unsafe merges. */
+  subject?: string;
   aliases?: string[];
   summary: string;
   facts?: string[];
@@ -198,6 +270,12 @@ export interface SessionExternalCacheOptions {
   limit?: number;
   /** Max token budget for `<retrieved_external_cache>` injection (default: `1200`). */
   maxTokens?: number;
+  /** Minimum normalized relevance score (`0..1`) required for pre-put RAG injection. */
+  minScore?: number;
+  /** Controls whether recent conversation history is appended to the cache lookup query (default: `"pronoun-only"`). */
+  expandHistoryMode?: ExternalCacheExpandHistoryMode;
+  /** Skip pre-put RAG injection when the query asks for realtime/live information (default: `true`). */
+  skipRealtime?: boolean;
   /** Include stale entries marked `[stale]` so the model decides whether to refresh (default: `true`). */
   includeStale?: boolean;
   /** Enable inline `<<<AI_WEB_CACHE>>>` extraction after `web_search` turns (default: `true`). */
@@ -247,12 +325,20 @@ export interface ExternalCacheConfig {
   defaultLimit?: number;
   /** Default pre-put RAG token budget (default: `1200`). */
   defaultMaxTokens?: number;
+  /** Default minimum normalized relevance score (`0..1`) for pre-put RAG (default: `0.45`). */
+  defaultMinScore?: number;
+  /** Controls when conversation history is appended to cache RAG queries (default: `"pronoun-only"`). */
+  expandHistoryMode?: ExternalCacheExpandHistoryMode;
+  /** Skip RAG retrieval on obviously realtime queries (default: `true`). */
+  skipRealtimeOnRead?: boolean;
   /** Whether stale entries are returned for pre-put RAG by default (default: `true`). */
   includeStale?: boolean;
   /** Override soft/hard TTL windows per volatility tier. */
   ttlOverrides?: Partial<Record<PersistedExternalCacheVolatility, ExternalCacheTtlWindow>>;
   /** Optional future enrichment hook for verified URLs (never called unless explicitly configured). */
   enrichSource?: ExternalCacheEnrichSourceFn;
+  /** Optional fail-open observability hooks for tracking cache hits, misses, saves, and token savings. */
+  hooks?: ExternalCacheHooks;
 }
 
 /**
@@ -274,6 +360,7 @@ export interface ExternalCacheToolOptions {
  */
 export interface ExtractedWebCachePayload {
   topic?: string;
+  subject?: string;
   queries?: string[];
   summary: string;
   facts?: string[];

@@ -10,15 +10,16 @@ import {
   type ScoredExternalCacheEntry,
 } from "../types/external-cache.js";
 import {
+  areEntriesCompatibleForMerge,
   buildExternalCacheFtsMatchQuery,
   buildExternalCacheSearchText,
+  computeExternalCacheRelevance,
   computeUrlOverlap,
   dedupeSources,
   generateExternalCacheId,
   getExternalCacheFreshness,
   mergeAliases,
   normalizeCacheQuery,
-  scoreExternalCacheEntryLexically,
 } from "../knowledge/external-cache-utils.js";
 import type { IExternalCacheStore } from "./external-cache-store-interface.js";
 import {
@@ -32,7 +33,7 @@ import {
   type SQLiteFtsTokenizer,
 } from "./sqlite-utils.js";
 
-export const EXTERNAL_CACHE_SCHEMA_VERSION = 1;
+export const EXTERNAL_CACHE_SCHEMA_VERSION = 2;
 
 interface ExternalCacheRow {
   rowid?: number;
@@ -42,6 +43,7 @@ interface ExternalCacheRow {
   cache_key: string | null;
   normalized_query: string;
   topic: string | null;
+  subject: string | null;
   aliases_json: string;
   summary: string;
   facts_json: string;
@@ -78,6 +80,7 @@ function mapRow(row: ExternalCacheRow): ExternalCacheEntry {
     cacheKey: row.cache_key ?? undefined,
     normalizedQuery: row.normalized_query,
     topic: row.topic ?? undefined,
+    subject: row.subject ?? undefined,
     aliases: safeParseJsonArray<string>(row.aliases_json),
     summary: row.summary,
     facts: safeParseJsonArray<string>(row.facts_json),
@@ -155,6 +158,7 @@ export class SQLiteExternalCacheStore implements IExternalCacheStore {
         cache_key TEXT UNIQUE,
         normalized_query TEXT NOT NULL,
         topic TEXT,
+        subject TEXT,
         aliases_json TEXT NOT NULL DEFAULT '[]',
         summary TEXT NOT NULL,
         facts_json TEXT NOT NULL DEFAULT '[]',
@@ -181,7 +185,37 @@ export class SQLiteExternalCacheStore implements IExternalCacheStore {
         ON ai_ext_cache_entries(last_accessed_at);
     `);
 
+    // Backfill `subject` column on pre-v2 databases seamlessly
     try {
+      const cols = this.db
+        .prepare("PRAGMA table_info(ai_ext_cache_entries)")
+        .all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === "subject")) {
+        this.db.exec("ALTER TABLE ai_ext_cache_entries ADD COLUMN subject TEXT;");
+      }
+    } catch {
+      // Ignore if restricted
+    }
+
+    let needsFtsRebuild = false;
+    try {
+      const existingFts = this.db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ai_ext_cache_fts'")
+        .get() as { sql?: string } | undefined;
+      if (existingFts?.sql) {
+        const match = /tokenize\s*=\s*['"]?([a-z0-9_]+)['"]?/i.exec(existingFts.sql);
+        const existingTokenizer = match?.[1]?.toLowerCase() ?? "unicode61";
+        if (existingTokenizer !== this.ftsTokenizer) {
+          this.db.exec(`
+            DROP TRIGGER IF EXISTS ai_ext_cache_ai;
+            DROP TRIGGER IF EXISTS ai_ext_cache_ad;
+            DROP TRIGGER IF EXISTS ai_ext_cache_au;
+            DROP TABLE IF EXISTS ai_ext_cache_fts;
+          `);
+          needsFtsRebuild = true;
+        }
+      }
+
       this.db.exec(`
         CREATE VIRTUAL TABLE IF NOT EXISTS ai_ext_cache_fts USING fts5(
           topic,
@@ -207,6 +241,9 @@ export class SQLiteExternalCacheStore implements IExternalCacheStore {
         END;
       `);
       this.hasFTS5 = true;
+      if (needsFtsRebuild) {
+        this.rebuildFTS();
+      }
     } catch {
       this.hasFTS5 = false;
     }
@@ -267,10 +304,15 @@ export class SQLiteExternalCacheStore implements IExternalCacheStore {
       .get(
         `SELECT * FROM ai_ext_cache_entries
          WHERE source_kind = ? AND cache_key IS NULL AND normalized_query = ?
-         ORDER BY fetched_at DESC LIMIT 1`
+         ORDER BY fetched_at DESC LIMIT 5`
       )
-      .get(input.sourceKind, normQuery) as ExternalCacheRow | undefined;
-    if (byQuery) return mapRow(byQuery);
+      .all(input.sourceKind, normQuery) as ExternalCacheRow[];
+    for (const row of byQuery) {
+      const candidate = mapRow(row);
+      if (areEntriesCompatibleForMerge(candidate, { ...input, normalizedQuery: normQuery, aliases: input.aliases ?? [] })) {
+        return candidate;
+      }
+    }
 
     const normTopic = input.topic ? normalizeCacheQuery(input.topic) : "";
     if (normTopic) {
@@ -283,7 +325,10 @@ export class SQLiteExternalCacheStore implements IExternalCacheStore {
         .all(input.sourceKind) as ExternalCacheRow[];
       for (const row of topicCandidates) {
         if (row.topic && normalizeCacheQuery(row.topic) === normTopic) {
-          return mapRow(row);
+          const candidate = mapRow(row);
+          if (areEntriesCompatibleForMerge(candidate, { ...input, normalizedQuery: normQuery, aliases: input.aliases ?? [] })) {
+            return candidate;
+          }
         }
       }
     }
@@ -303,7 +348,8 @@ export class SQLiteExternalCacheStore implements IExternalCacheStore {
         const overlap = computeUrlOverlap(candidate.sources, inputSources);
         if (
           overlap >= DEFAULT_EXTERNAL_CACHE_DEFAULTS.urlOverlapMergeThreshold &&
-          overlap > bestOverlap
+          overlap > bestOverlap &&
+          areEntriesCompatibleForMerge(candidate, { ...input, normalizedQuery: normQuery, aliases: input.aliases ?? [] })
         ) {
           best = candidate;
           bestOverlap = overlap;
@@ -335,8 +381,10 @@ export class SQLiteExternalCacheStore implements IExternalCacheStore {
         );
         const nextSources = sources.length > 0 ? sources : existing.sources;
         const nextTopic = input.topic ?? existing.topic;
+        const nextSubject = input.subject ?? existing.subject;
         const searchText = buildExternalCacheSearchText({
           topic: nextTopic,
+          subject: nextSubject,
           normalizedQuery: normQuery,
           aliases: mergedAliases,
           summary: input.summary,
@@ -353,6 +401,7 @@ export class SQLiteExternalCacheStore implements IExternalCacheStore {
                  cache_key = ?,
                  normalized_query = ?,
                  topic = ?,
+                 subject = ?,
                  aliases_json = ?,
                  summary = ?,
                  facts_json = ?,
@@ -374,6 +423,7 @@ export class SQLiteExternalCacheStore implements IExternalCacheStore {
             input.cacheKey ?? null,
             normQuery,
             nextTopic ?? null,
+            nextSubject ?? null,
             JSON.stringify(mergedAliases),
             input.summary,
             JSON.stringify(facts),
@@ -397,6 +447,7 @@ export class SQLiteExternalCacheStore implements IExternalCacheStore {
           cacheKey: input.cacheKey,
           normalizedQuery: normQuery,
           topic: nextTopic,
+          subject: nextSubject,
           aliases: mergedAliases,
           summary: input.summary,
           facts,
@@ -418,6 +469,7 @@ export class SQLiteExternalCacheStore implements IExternalCacheStore {
       const indexForRag = input.indexForRag ?? true;
       const searchText = buildExternalCacheSearchText({
         topic: input.topic,
+        subject: input.subject,
         normalizedQuery: normQuery,
         aliases,
         summary: input.summary,
@@ -428,11 +480,11 @@ export class SQLiteExternalCacheStore implements IExternalCacheStore {
       this.stmtCache
         .get(
           `INSERT INTO ai_ext_cache_entries (
-            id, source_kind, source_name, cache_key, normalized_query, topic,
+            id, source_kind, source_name, cache_key, normalized_query, topic, subject,
             aliases_json, summary, facts_json, raw_result, sources_json, search_text,
             index_for_rag, volatility, published_at, fetched_at, soft_expires_at,
             hard_expires_at, content_hash, hit_count, last_accessed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
         )
         .run(
           id,
@@ -441,6 +493,7 @@ export class SQLiteExternalCacheStore implements IExternalCacheStore {
           input.cacheKey ?? null,
           normQuery,
           input.topic ?? null,
+          input.subject ?? null,
           JSON.stringify(aliases),
           input.summary,
           JSON.stringify(facts),
@@ -464,6 +517,7 @@ export class SQLiteExternalCacheStore implements IExternalCacheStore {
         cacheKey: input.cacheKey,
         normalizedQuery: normQuery,
         topic: input.topic,
+        subject: input.subject,
         aliases,
         summary: input.summary,
         facts,
@@ -558,20 +612,22 @@ export class SQLiteExternalCacheStore implements IExternalCacheStore {
                ORDER BY rank ASC
                LIMIT ?`
             )
-            .all(matchQuery, ...extraParams, limit * 3) as ExternalCacheRow[];
+            .all(matchQuery, ...extraParams, limit * 5) as ExternalCacheRow[];
 
           for (const row of rows) {
             const entry = mapRow(row);
             const freshness = getExternalCacheFreshness(entry, now);
             if (freshness === "expired" || (freshness === "stale" && !includeStale)) continue;
-            const bm25Score = Math.max(0.01, -(Number(row.rank ?? 0)) + 1);
-            const freshnessBoost = freshness === "fresh" ? 1.15 : 0.85;
+            const rel = computeExternalCacheRelevance(entry, options.query);
+            if (rel.score <= 0) continue;
+            // Unified [0, 1] scale across FTS5 and lexical fallback prevents rank-scale inversion
+            const freshnessFactor = freshness === "fresh" ? 1.0 : 0.8;
             seenIds.add(entry.id);
             results.push({
               entry,
               freshness,
-              score: bm25Score * freshnessBoost,
-              matchedBy: ["fts"],
+              score: rel.score * freshnessFactor,
+              matchedBy: rel.exactHit ? ["exact", "fts"] : ["fts"],
             });
           }
         } catch {
@@ -580,7 +636,7 @@ export class SQLiteExternalCacheStore implements IExternalCacheStore {
       }
     }
 
-    if (results.length < limit) {
+    if (results.length < limit * 2) {
       const candidates = this.db
         .prepare(
           `SELECT e.* FROM ai_ext_cache_entries e
@@ -595,14 +651,14 @@ export class SQLiteExternalCacheStore implements IExternalCacheStore {
         const entry = mapRow(row);
         const freshness = getExternalCacheFreshness(entry, now);
         if (freshness === "expired" || (freshness === "stale" && !includeStale)) continue;
-        const rawScore = scoreExternalCacheEntryLexically(entry, options.query);
-        if (rawScore <= 0) continue;
-        const freshnessBoost = freshness === "fresh" ? 1.15 : 0.85;
+        const rel = computeExternalCacheRelevance(entry, options.query);
+        if (rel.score <= 0) continue;
+        const freshnessFactor = freshness === "fresh" ? 1.0 : 0.8;
         results.push({
           entry,
           freshness,
-          score: rawScore * freshnessBoost,
-          matchedBy: ["keyword"],
+          score: rel.score * freshnessFactor,
+          matchedBy: rel.exactHit ? ["exact", "keyword"] : ["keyword"],
         });
       }
     }

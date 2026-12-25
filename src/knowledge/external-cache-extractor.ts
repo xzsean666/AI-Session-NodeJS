@@ -86,9 +86,9 @@ export function buildWebCacheExtractInstruction(options?: {
   const lines = [
     "Public Web Search Cache Output Rule (internal, hidden from user):",
     `ONLY if you actually invoked built-in web_search in THIS turn AND obtained reusable, objective, non-personal public facts, append a single hidden JSON block at the very end of your response wrapped in ${startTag} and ${endTag}.`,
-    "Do NOT output this block when: (a) you did not invoke web_search, (b) the answer is realtime/ephemeral (weather, stock prices, exchange rates, live scores, flight status, 'today/now'), or (c) the facts depend on the user's private context.",
+    "Do NOT output this block when: (a) you did not invoke web_search, (b) the answer is realtime/ephemeral (weather, stock prices, exchange rates, live scores, flight status, 'today/now', 'open now'), (c) the facts depend on the user's private context, or (d) the turn compares multiple distinct entities without a single primary subject (emit only the single primary entity or omit).",
     `Schema inside ${startTag}...${endTag}:`,
-    '{"topic":"concise topic","queries":["search query"],"summary":"context-free objective summary","facts":["short verifiable fact"],"volatility":"short|medium|evergreen|realtime","publishedAt":"YYYY-MM-DD or null","sources":["https://..."],"isPublic":true}',
+    '{"topic":"concise topic","subject":"canonical entity/branch/version name","queries":["search query"],"summary":"context-free objective summary","facts":["short verifiable fact"],"volatility":"short|medium|evergreen|realtime","publishedAt":"YYYY-MM-DD or null","sources":["https://..."],"isPublic":true}',
     "Volatility guide: 'realtime' (live/volatile, skip), 'short' (news/recent patches/events), 'medium' (docs/APIs/pricing/policies), 'evergreen' (stable concepts/history/algorithms).",
     "Copy only exact URLs returned by web_search in this turn. Never invent URLs or include user-private details.",
   ];
@@ -227,6 +227,10 @@ export function parseAndVerifyWebCacheBlock(
     typeof parsed.topic === "string" && parsed.topic.trim().length > 0
       ? parsed.topic.trim()
       : undefined;
+  const subject =
+    typeof parsed.subject === "string" && parsed.subject.trim().length > 0
+      ? parsed.subject.trim()
+      : undefined;
 
   const primaryQuery = searchQueries[0] || payloadQueries[0] || topic || input.userQuery;
   const normalizedQuery = normalizeCacheQuery(primaryQuery);
@@ -274,7 +278,7 @@ export function parseAndVerifyWebCacheBlock(
     }
     verifiedSources = dedupeSources(matched, DEFAULT_EXTERNAL_CACHE_DEFAULTS.maxSources);
   }
-  if (verifiedSources.length === 0 && verifiedMap.size > 0) {
+  if (verifiedSources.length === 0 && verifiedMap.size === 1 && !Array.isArray(parsed.sources)) {
     verifiedSources = dedupeSources(
       Array.from(verifiedMap.values()),
       DEFAULT_EXTERNAL_CACHE_DEFAULTS.maxSources
@@ -300,6 +304,7 @@ export function parseAndVerifyWebCacheBlock(
     sourceKind: "web_search",
     sourceName: "web_search",
     normalizedQuery,
+    subject,
     summary,
     facts,
   });
@@ -309,6 +314,7 @@ export function parseAndVerifyWebCacheBlock(
     sourceName: "web_search",
     normalizedQuery,
     topic,
+    subject,
     aliases,
     summary,
     facts,

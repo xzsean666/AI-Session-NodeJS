@@ -250,6 +250,9 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
         history: sessionData.messages,
         limit: sessionWebCacheOptions.limit,
         maxTokens: sessionWebCacheOptions.maxTokens,
+        minScore: sessionWebCacheOptions.minScore,
+        expandHistoryMode: sessionWebCacheOptions.expandHistoryMode,
+        skipRealtime: sessionWebCacheOptions.skipRealtime,
         includeStale: sessionWebCacheOptions.includeStale,
         sourceKinds: sessionWebCacheOptions.sourceKinds,
       });
