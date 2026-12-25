@@ -361,6 +361,7 @@ export interface ExternalCacheToolOptions {
 export interface ExtractedWebCachePayload {
   topic?: string;
   subject?: string;
+  aliases?: string[];
   queries?: string[];
   summary: string;
   facts?: string[];

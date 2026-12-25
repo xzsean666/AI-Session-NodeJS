@@ -86,11 +86,11 @@ export function buildWebCacheExtractInstruction(options?: {
   const lines = [
     "Public Web Search Cache Output Rule (internal, hidden from user):",
     `ONLY if you actually invoked built-in web_search in THIS turn AND obtained reusable, objective, non-personal public facts, append a single hidden JSON block at the very end of your response wrapped in ${startTag} and ${endTag}.`,
-    "Do NOT output this block when: (a) you did not invoke web_search, (b) the answer is realtime/ephemeral (weather, stock prices, exchange rates, live scores, flight status, 'today/now', 'open now'), (c) the facts depend on the user's private context, or (d) the turn compares multiple distinct entities without a single primary subject (emit only the single primary entity or omit).",
+    "Do NOT output this block when: (a) you did not invoke web_search, (b) the answer is realtime/ephemeral (weather, stock prices, exchange rates, live scores, flight status, live availability/wait times, 'today/now/tonight/open now'), (c) the facts depend on the user's private context, or (d) the turn compares multiple distinct entities without a single primary subject (emit only the single primary entity or omit).",
     `Schema inside ${startTag}...${endTag}:`,
-    '{"topic":"concise topic","subject":"canonical entity/branch/version name","queries":["search query"],"summary":"context-free objective summary","facts":["short verifiable fact"],"volatility":"short|medium|evergreen|realtime","publishedAt":"YYYY-MM-DD or null","sources":["https://..."],"isPublic":true}',
+    '{"topic":"concise topic","subject":"canonical entity + branch/location/version","aliases":["optional alternate/localized/English name"],"queries":["search query"],"summary":"context-free objective summary","facts":["short verifiable fact with scope/conditions"],"volatility":"short|medium|evergreen|realtime","publishedAt":"YYYY-MM-DD or null","sources":["https://..."],"isPublic":true}',
+    "Quality rule: Include exact branch/location/version in `subject`, add common localized/English equivalents in `aliases` for the SAME entity only, keep `facts` concise and conditional (e.g. branch-specific vs general FAQ), and copy only exact URLs returned by web_search in this turn that belong to this `subject`.",
     "Volatility guide: 'realtime' (live/volatile, skip), 'short' (news/recent patches/events), 'medium' (docs/APIs/pricing/policies), 'evergreen' (stable concepts/history/algorithms).",
-    "Copy only exact URLs returned by web_search in this turn. Never invent URLs or include user-private details.",
   ];
   if (options?.customExtractRules?.trim()) {
     lines.push(`Additional rules: ${options.customExtractRules.trim()}`);
@@ -292,9 +292,13 @@ export function parseAndVerifyWebCacheBlock(
         .slice(0, DEFAULT_EXTERNAL_CACHE_DEFAULTS.maxFacts)
     : [];
 
+  const payloadAliases = Array.isArray(parsed.aliases)
+    ? parsed.aliases.filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+    : [];
+
   const aliases = mergeAliases(
     [],
-    [...searchQueries.slice(1), ...payloadQueries, input.userQuery, topic],
+    [...payloadAliases, ...searchQueries.slice(1), ...payloadQueries, input.userQuery, topic],
     normalizedQuery
   );
 

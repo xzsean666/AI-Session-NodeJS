@@ -331,10 +331,134 @@ function runQuantitativeBenchmark(label: string, createStore: () => IExternalCac
       expect(hooksLog.hits).toBe(positives.length);
       expect(hooksLog.saves).toBeGreaterThanOrEqual(5);
 
-      // Confirm unified [0, 1] score scale
+      // Confirm unified [0, 1] score scale and explicit subject label + 3-step verification rule
       const rel = computeExternalCacheRelevance(b1Fresh!, "品牌X 银座店 取消规则");
       expect(rel.score).toBeGreaterThanOrEqual(0);
       expect(rel.score).toBeLessThanOrEqual(1);
+      const formatted = svc.buildContext({ query: "品牌X 银座店 取消规则", now }).formattedContext;
+      expect(formatted).toContain("subject: 品牌X 银座店");
+      expect(formatted).toContain("verify ALL three");
+    });
+
+    it("passes adversarial structural guards (versions, boundaries, aliases, URL sanitization) and 500-entry scale", () => {
+      store = createStore();
+      store.init();
+      const svc = new ExternalCacheService(store, {
+        defaultLimit: 3,
+        defaultMaxTokens: 800,
+        includeStale: true,
+      });
+      const now = Date.now();
+
+      const seed = (topic: string, subject: string, summary: string, url: string, aliases: string[] = []) => {
+        svc.upsert({
+          sourceKind: "web_search",
+          sourceName: "web_search",
+          normalizedQuery: topic.toLowerCase(),
+          topic,
+          subject,
+          aliases,
+          summary,
+          sources: [{ url, title: topic }],
+          indexForRag: true,
+          volatility: "medium",
+          fetchedAt: now,
+          softExpiresAt: now + 86_400_000,
+          hardExpiresAt: now + 172_800_000,
+          contentHash: `${topic}-${Math.random()}`,
+        });
+      };
+
+      seed("GPT-4 API pricing", "GPT-4", "Pricing for GPT-4 API tokens.", "https://api.example/gpt4");
+      seed("Java language overview", "Java", "Java is a statically typed JVM language.", "https://java.example/docs");
+      seed("Cafe East Branch", "Cafe East Branch", "Open daily, cash only.", "https://cafe.example/east");
+      seed("一蘭 渋谷センター街店", "一蘭 渋谷センター街店", "予約不可。24時間営業。", "https://ichiran.example/shibuya");
+      seed("星巴克 涩谷1号店", "星巴克 涩谷1号店", "早上7点营业。", "https://sbux.example/s1");
+      seed("Star Ramen Shibuya", "Star Ramen Shibuya", "Unlike Aurora Sushi, no reservations.", "https://star.example/shibuya");
+
+      // Structural negatives: MUST return 0 hits
+      expect(svc.buildContext({ query: "GPT-4.1 API pricing", now }).entries).toEqual([]);
+      expect(svc.buildContext({ query: "GPT-4o API pricing", now }).entries).toEqual([]);
+      expect(svc.buildContext({ query: "JavaScript async await tutorial", now }).entries).toEqual([]);
+      expect(svc.buildContext({ query: "一蘭 新宿歌舞伎町店 予約", now }).entries).toEqual([]);
+      expect(svc.buildContext({ query: "星巴克 涩谷2号店 几点开门", now }).entries).toEqual([]);
+      expect(svc.buildContext({ query: "Cafe West Branch hours", now }).entries).toEqual([]);
+      expect(svc.buildContext({ query: "Aurora Sushi reservation policy", now }).entries).toEqual([]);
+
+      // Multi-attribute query on an exact multi-token subject: MUST hit (no over-filtering!)
+      const eastCtx = svc.buildContext({ query: "Cafe East Branch payment options", now });
+      expect(eastCtx.entries.some((e) => e.entry.subject === "Cafe East Branch")).toBe(true);
+
+      // Exact token-set merge conflict guards (no substring merges)
+      expect(
+        areEntriesCompatibleForMerge(
+          { topic: "Java tutorial", normalizedQuery: "java tutorial", aliases: [] },
+          { topic: "JavaScript tutorial", normalizedQuery: "javascript tutorial", aliases: [] }
+        )
+      ).toBe(false);
+      expect(
+        areEntriesCompatibleForMerge(
+          { topic: "GPT-4 pricing", normalizedQuery: "gpt-4 pricing", aliases: [] },
+          { topic: "GPT-4o pricing", normalizedQuery: "gpt-4o pricing", aliases: [] }
+        )
+      ).toBe(false);
+      expect(
+        areEntriesCompatibleForMerge(
+          { topic: "GPT-4 pricing", normalizedQuery: "gpt-4 pricing", aliases: [] },
+          { topic: "GPT-4.1 pricing", normalizedQuery: "gpt-4.1 pricing", aliases: [] }
+        )
+      ).toBe(false);
+
+      // Explicit cross-lingual aliases emitted by web_search extractor enable exact zero-vector recall
+      const parsedWithAliases = parseAndVerifyWebCacheBlock({
+        capturedJson: JSON.stringify({
+          topic: "BrandZ Shibuya Branch",
+          subject: "BrandZ Shibuya",
+          aliases: ["BrandZ 涩谷店", "ブランドZ 渋谷"],
+          summary: "BrandZ Shibuya accepts online reservations up to 14 days ahead.",
+          volatility: "medium",
+          sources: ["https://brandz.example/shibuya"],
+          isPublic: true,
+        }),
+        userQuery: "BrandZ Shibuya reservation",
+        citations: [{ url: "https://brandz.example/shibuya", title: "BrandZ Shibuya" }],
+        now,
+      });
+      expect(parsedWithAliases?.aliases).toContain("brandz 涩谷店");
+      expect(parsedWithAliases?.aliases).toContain("ブランドz 渋谷");
+      svc.upsert(parsedWithAliases!);
+      const aliasHit = svc.buildContext({ query: "BrandZ 涩谷店", now });
+      expect(aliasHit.entries[0]?.entry.subject).toBe("BrandZ Shibuya");
+
+      // Direct upsert non-http(s) URL is stripped from rendered context
+      seed("Unsafe URL Test", "Unsafe URL Test", "Summary text for unsafe URL test.", "javascript:alert(1)");
+      const safeRendered = svc.buildContext({ query: "Unsafe URL Test", now }).formattedContext;
+      expect(safeRendered).not.toContain("javascript:");
+
+      // 500-entry same-district scale benchmark (accuracy + latency)
+      for (let i = 0; i < 500; i++) {
+        seed(`Venue${i} 涩谷店 营业时间与预约`, `Venue${i} 涩谷店`, `Venue${i}位于涩谷。`, `https://v${i}.example/shibuya`);
+      }
+      const durations: number[] = [];
+      let scaleTp = 0;
+      let scaleFp = 0;
+      for (let i = 0; i < 20; i++) {
+        const t0 = performance.now();
+        const hitCtx = svc.buildContext({ query: `Venue${i * 10} 涩谷店 营业时间`, now });
+        durations.push(performance.now() - t0);
+        if (hitCtx.entries.some((e) => e.entry.subject === `Venue${i * 10} 涩谷店`)) scaleTp++;
+
+        const t1 = performance.now();
+        const missCtx = svc.buildContext({ query: `UnseenBrand${i} 涩谷店 营业时间和电话`, now });
+        durations.push(performance.now() - t1);
+        if (missCtx.entries.length > 0) scaleFp++;
+      }
+      durations.sort((a, b) => a - b);
+      const p95Ms = durations[Math.floor(durations.length * 0.95)];
+      expect(scaleTp).toBe(20);
+      expect(scaleFp).toBe(0);
+      // SQLite uses FTS5; InMemory linearly scans all 500 entries (allow extra headroom under parallel Vitest)
+      expect(p95Ms).toBeLessThan(label === "InMemory" ? 60 : 15);
     });
   });
 }
