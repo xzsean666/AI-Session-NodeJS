@@ -8,6 +8,10 @@ import type {
 } from "../types/provider.js";
 import type { ToolCall } from "../types/message.js";
 import { parseDataUrl } from "./multimodal.js";
+import {
+  createProviderOutputFilter,
+  stripProviderOutputMarkers,
+} from "./provider-output-filter.js";
 import { iterateSSEEvents, resolveReasoningSetting } from "./utils.js";
 
 function parseWebSearchSources(raw: unknown): Array<{ url: string; title?: string }> | undefined {
@@ -384,6 +388,7 @@ export function parseResponsesResponse(data: Record<string, unknown>): ProviderC
   }
 
   const citations = seenCitations.size > 0 ? Array.from(seenCitations.values()) : undefined;
+  content = stripProviderOutputMarkers(content);
 
   return {
     role: "assistant",
@@ -417,6 +422,7 @@ export async function* iterateResponsesStream(
   let lastStopReason: string | undefined;
   const toolCalls: ToolCall[] = [];
   const seenCitations = new Map<string, SourceCitation>();
+  const outputFilter = createProviderOutputFilter();
 
   for await (const event of iterateSSEEvents(body)) {
     const dataStr = event.data?.trim();
@@ -435,7 +441,10 @@ export async function* iterateResponsesStream(
     }
 
     if (type === "response.output_text.delta" && typeof parsed.delta === "string") {
-      yield { delta: parsed.delta, role: "assistant", done: false, raw: parsed };
+      const cleanDelta = outputFilter.push(parsed.delta);
+      if (cleanDelta) {
+        yield { delta: cleanDelta, role: "assistant", done: false, raw: parsed };
+      }
     } else if (
       !options.reasoningDisabled &&
       type === "response.reasoning_summary_text.delta" &&
@@ -499,6 +508,10 @@ export async function* iterateResponsesStream(
             ? resp.status
             : "completed";
       const citations = seenCitations.size > 0 ? Array.from(seenCitations.values()) : undefined;
+      const flushed = outputFilter.finish();
+      if (flushed) {
+        yield { delta: flushed, role: "assistant", done: false };
+      }
       yield {
         delta: "",
         role: "assistant",
@@ -514,6 +527,10 @@ export async function* iterateResponsesStream(
   }
 
   const citations = seenCitations.size > 0 ? Array.from(seenCitations.values()) : undefined;
+  const flushed = outputFilter.finish();
+  if (flushed) {
+    yield { delta: flushed, role: "assistant", done: false };
+  }
   yield {
     delta: "",
     role: "assistant",

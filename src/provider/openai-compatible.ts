@@ -24,6 +24,10 @@ import {
   iterateResponsesStream,
   parseResponsesResponse,
 } from "./openai-responses.js";
+import {
+  createProviderOutputFilter,
+  stripProviderOutputMarkers,
+} from "./provider-output-filter.js";
 
 function parseToolCallArguments(rawArgs: string): {
   args: Record<string, unknown>;
@@ -557,7 +561,7 @@ export class OpenAICompatibleProvider implements IProvider {
       choice?.message?.reasoning ||
       undefined;
     const reasoning = reasoningDisabled ? undefined : rawReasoning;
-    const content = choice?.message?.content ?? "";
+    const content = stripProviderOutputMarkers(choice?.message?.content ?? "");
     if (reasoning && typeof data === "object" && data !== null) {
       (data as any).reasoning = reasoning;
     }
@@ -686,6 +690,7 @@ export class OpenAICompatibleProvider implements IProvider {
     return (async function* () {
       let accumulatedUsage: Usage | undefined = undefined;
       let lastStopReason: string | undefined;
+      const outputFilter = createProviderOutputFilter();
       const toolCallBuffers = new Map<
         number,
         { id: string; name: string; rawArguments: string }
@@ -713,6 +718,14 @@ export class OpenAICompatibleProvider implements IProvider {
       for await (const event of iterateSSEEvents(response.body!)) {
         const trimmed = event.data.trim();
         if (trimmed === "[DONE]") {
+          const flushed = outputFilter.finish();
+          if (flushed) {
+            yield {
+              delta: flushed,
+              role: "assistant",
+              done: false,
+            };
+          }
           yield {
             delta: "",
             role: "assistant",
@@ -742,7 +755,7 @@ export class OpenAICompatibleProvider implements IProvider {
         }
 
         const choice = parsed.choices?.[0];
-        const deltaContent = choice?.delta?.content ?? "";
+        const deltaContent = outputFilter.push(choice?.delta?.content ?? "");
         const deltaReasoning = reasoningDisabled
           ? ""
           : (choice?.delta?.reasoning_content ?? choice?.delta?.reasoning ?? "");
@@ -787,6 +800,14 @@ export class OpenAICompatibleProvider implements IProvider {
         };
       }
 
+      const flushed = outputFilter.finish();
+      if (flushed) {
+        yield {
+          delta: flushed,
+          role: "assistant",
+          done: false,
+        };
+      }
       yield {
         delta: "",
         role: "assistant",
