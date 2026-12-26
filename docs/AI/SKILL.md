@@ -415,12 +415,25 @@ await ai.closeAsync();
 
 #### 可选插件：`ai-session/tools/webagent`（进程内接入 `webagent-kit`，零 MCP 依赖）
 
-不安装时 `ai-session` 仍保持**零运行时依赖**；按需安装 `webagent-kit` 只多 `+2` 个包（`webagent-kit` + `zod`，无需 `@modelcontextprotocol/sdk`）：
+**1. 安装方式（默认纯净零依赖，按需加装）：**
+
+- **纯净安装（不带网页搜索）**：只装 `ai-session`（`+1` 包，零传递依赖）。
+- **按需启用网页搜索**：额外安装 `webagent-kit`（只多 `+2` 包：`webagent-kit` + `zod`，无需 `@modelcontextprotocol/sdk`）：
 
 ```bash
-pnpm add git+https://github.com/xzsean666/webagent-kit.git#<commit-hash>
-# pnpm v10+/v12 需在 pnpm-workspace.yaml 的 allowBuilds 中允许对应的 codeload tarball
+pnpm add git+https://github.com/xzsean666/webagent-kit.git#b92ba461ecc185ca51d639817123a7313ad2a1e9
 ```
+
+`pnpm` v10+/v12 安装 Git 依赖时，必须在 `pnpm-workspace.yaml` 的 `allowBuilds` 中填入**精确解析的 codeload tarball key**（裸写 `webagent-kit: true` 会被拒绝）：
+
+```yaml
+allowBuilds:
+  "webagent-kit@https://codeload.github.com/xzsean666/webagent-kit/tar.gz/b92ba461ecc185ca51d639817123a7313ad2a1e9": true
+```
+
+*(升级 `webagent-kit` 时，同步替换 `package.json` 和 `pnpm-workspace.yaml` 里的 commit hash 即可。)*
+
+**2. 一行接入（完整可复制模板）：**
 
 ```ts
 import { AIClient } from "ai-session";
@@ -428,23 +441,70 @@ import { attachWebAgentTools } from "ai-session/tools/webagent";
 
 const ai = new AIClient({
   provider: { protocol: "openai", baseUrl: "...", apiKey: "...", model: "..." },
-  externalCache: true, // 可选：搭配 knowledgeCache 自动缓存在线结果
+  externalCache: true, // 可选：搭配 knowledgeCache: true 自动缓存在线结果
 });
 
-await attachWebAgentTools(ai, {
-  prewarm: true, // 可选：启动时预热 RustXNG，消除首请求冷启
-  restrictFetchToSearchResults: true, // 仅允许 web_fetch 抓取本次搜索返回过的 URL（有界 LRU）
-  knowledgeCache: true, // 自动校验 ok === true 防误缓存，并提取 sources 元数据
-  // 默认 idleTimeoutSeconds: 0（常驻不退）与 enrichTopResults: 2（单轮顺带抓取前 2 条 Markdown 正文）
-  clientOptions: { defaultTimeoutMs: 20_000 },
-  searchToolOptions: { defaultMaxResults: 5 },
+// 进程启动时挂载一次（全会话自动继承；不需要的会话可传 inheritClientTools: false）
+const web = await attachWebAgentTools(ai, {
+  prewarm: true, // 启动时预热 RustXNG（约 0.4s），消除首个用户请求的冷启动
+  restrictFetchToSearchResults: true, // web_fetch 仅允许抓取本次搜索返回过的 URL（有界 LRU）
+  knowledgeCache: true, // 自动校验 ok === true 防误缓存，提取 sources，命中缓存自动回填 seenUrls
+  clientOptions: {
+    defaultTimeoutMs: 20_000,
+    // idleTimeoutSeconds: 0, // 默认已是 0（常驻不退）
+    // mode: "remote", baseUrl: process.env.WEBAGENT_REMOTE_URL, // 多副本服务推荐远程共享实例
+  },
+  searchToolOptions: {
+    defaultMaxResults: 5,
+    // enrichTopResults: 2, // 默认已是 2（单轮搜索顺带抓取前 2 条 Markdown 正文）
+    // enrichMaxChars: 2_000,
+  },
+  fetchToolOptions: {
+    maxContentChars: 8_000,
+  },
 });
 
-// 退出时会自动幂等关闭内部创建的 WebAgentClient（无残留 rustxng 进程）
+// 对话中模型会自动调用 web_search / web_fetch
+const session = ai.session({
+  userId: "u1",
+  sessionId: "web_1",
+  system: "回答时效性/版本类问题前先调用 web_search（优先使用简洁英文关键词），仅依据返回内容作答并附上来源 URL。",
+  maxToolRounds: 4,
+});
+const reply = await session.chat("Summarize 3 new features in TypeScript 5.8.");
+console.log(reply.content, reply.toolRounds);
+
+// 可选：查看/手动操作白名单或预热状态
+console.log("seenUrls:", web.seenUrls.size);
+
+// 服务退出时自动幂等关闭内部创建的 WebAgentClient（零残留 rustxng 进程）
 await ai.closeAsync();
 ```
 
-> **提示**：使用 `webagent-kit` 时请**禁用模型内置 `web_search`**（如 OpenAI Responses API），避免模型绕过本地工具；默认无 Key 的 `full` profile 下英文关键词检索召回率最佳；仅限 Node.js，切勿导入到 `ai-session/core` / Edge bundle。
+**3. 关键配置默认值（`createWebAgentTools` / `attachWebAgentTools`）：**
+
+| 字段 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `client` | 未传（内部新建） | 若传入外部共享 `WebAgentClient`，`ownsClient = false`，`ai.closeAsync()` 不会误关它 |
+| `clientOptions.idleTimeoutSeconds` | `0` | 常驻活跃不自动退出，避免空闲 5 分钟后再次冷启动（如需省内存可设 `300`） |
+| `prewarm` | `false` | 设 `true` 会在挂载时立即等待 RustXNG 就绪；也可手动调 `await web.warmup()` |
+| `includeFetch` | `true` | 同时注册 `web_search` 与 `web_fetch`；设 `false` 则只挂 `web_search` |
+| `searchToolOptions.enrichTopResults` | `2`（`includeFetch: false` 时为 `0`） | 单轮搜索自动抓取前 2 条网页正文 Markdown（减少往返、降低小模型幻觉）；设 `0` 关闭 |
+| `searchToolOptions.enrichMaxChars` | `2000` | 每条预抓取正文的字符上限 |
+| `restrictFetchToSearchResults` | `false` | 推荐设 `true`，防止模型让 `web_fetch` 抓取未搜索过的任意 URL |
+| `maxSeenUrls` | `2000` | `seenUrls` 有界 LRU 上限，防长驻进程内存泄漏 |
+| `knowledgeCache` | `false` | 支持 `true`、`ToolKnowledgeCacheOptions` 或 `{ search?, fetch? }`；内置 `ok === true` 保护与 `sources` 提取 |
+| `sourceId` | `"webagent-kit"` | 注册在 `client.tools` 上的来源 ID，可用 `await ai.tools.removeSource("webagent-kit")` 卸载 |
+
+**4. 部署环境与避坑清单：**
+
+- **服务器直连（无代理，推荐）**：直接运行即可，RustXNG 原生 `/scrape` 负责 Markdown/PDF 抓取，免 Key `full` profile + 智能去重重排 + `enrichTopResults: 2` 开箱即用。
+- **本地开发有代理**：启动时带上 `NODE_USE_ENV_PROXY=1 NO_PROXY=127.0.0.1,localhost`。当 RustXNG `/scrape` 因代理拒绝直连时，`webagent-kit` 会自动切换为零依赖安全 HTML→Markdown 兜底（严格拦截私网/回环/重定向 SSRF）。
+- **多副本容器**：建议单独部署 1 个常驻 `rustxng` 实例，业务容器传 `clientOptions: { mode: "remote", baseUrl: process.env.WEBAGENT_REMOTE_URL }`，发版重启零冷启。
+- **必须禁用模型内置 `web_search`**（如 OpenAI Responses API），否则模型可能绕过 `webagent-kit`。
+- **优先英文关键词检索**：免 Key `full` profile 下英文关键词召回率和排序明显优于中文长句；在 `system` 里提示模型仅根据返回内容回答，不要猜版本号/代号。
+- **运行时边界**：仅限 Node.js，切勿导入 `ai-session/core` 或 Edge/Workers bundle；未安装 `webagent-kit` 时调用会抛出含安装与 `allowBuilds` 提示的 `InvalidRequestError`。
+- **首次下载慢 / Docker 预置**：RustXNG 二进制（~33 MB）默认在首次运行时懒下载到 `${XDG_CACHE_HOME:-$HOME/.cache}/webagent-kit/rustxng/...`，CI/Docker 可用 `curl -fL` 预下载并通过 `clientOptions.binaryPath`（或 `WEBAGENT_BINARY_PATH`）指定，详见 `webagent-kit/docs/AI/SKILL.md`。
 
 **封装自定义 `ToolSpec` 的实用建议：**
 - **密钥放闭包里，不进 `parameters`**：API Key、Token 等凭证由工厂函数传入并在 `execute` 闭包内读取，绝不要暴露在 JSON Schema 中让模型传参。
