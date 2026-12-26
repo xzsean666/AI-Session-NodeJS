@@ -152,6 +152,39 @@ async function runWithOptionalTimeout<T>(
   });
 }
 
+function extractEnvelopeError(serialized: string): string | undefined {
+  const trimmed = serialized.trim();
+  if (!trimmed.startsWith("{")) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      ok?: unknown;
+      error?: unknown;
+    };
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return undefined;
+    }
+    if (typeof parsed.error === "string" && parsed.error.trim()) {
+      return parsed.error;
+    }
+    if (parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.error)) {
+      const errObj = parsed.error as { message?: unknown; code?: unknown };
+      if (typeof errObj.message === "string" && errObj.message.trim()) {
+        return errObj.message;
+      }
+      if (typeof errObj.code === "string" && errObj.code.trim()) {
+        return errObj.code;
+      }
+      return "Tool returned an error object";
+    }
+    if (parsed.ok === false) {
+      return "Tool returned ok: false";
+    }
+  } catch {
+    // non-JSON result
+  }
+  return undefined;
+}
+
 export interface ToolExecutionBatchResult<TCall> {
   call: TCall;
   serialized: string;
@@ -249,6 +282,11 @@ export async function executeToolCall(params: {
         );
         serializedResult =
           typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult ?? null);
+        const envelopeError = extractEnvelopeError(serializedResult);
+        if (envelopeError !== undefined) {
+          toolOk = false;
+          toolErr = new Error(envelopeError);
+        }
         if (externalCache && spec.knowledgeCache) {
           externalCache.saveToolResult({
             spec,
@@ -320,15 +358,7 @@ export async function executeToolCallsBatch<
     const start = Date.now();
     const serialized = await executeToolCall({ call, ...rest });
     const durationMs = Date.now() - start;
-    let error: string | undefined;
-    try {
-      const parsed = JSON.parse(serialized);
-      if (parsed && typeof parsed === "object" && typeof parsed.error === "string") {
-        error = parsed.error;
-      }
-    } catch {
-      // non-JSON result
-    }
+    const error = extractEnvelopeError(serialized);
     return { call, serialized, error, durationMs };
   };
 

@@ -365,6 +365,48 @@ describe("ai-session/tools/webagent & ToolRegistry closers", () => {
     expect(fakes.closeSpy).not.toHaveBeenCalled();
   });
 
+  it("defaults idleTimeoutSeconds to 0, supports prewarm, and reports { ok: false } envelopes in onToolCall", async () => {
+    const fakes = makeFakeWebAgentModules({ withToolset: true });
+    const ensureReadySpy = vi.fn(async () => ({ mode: "local", baseUrl: "http://127.0.0.1:19999" }));
+    const capturedOptions: unknown[] = [];
+    class CapturingClient extends fakes.mainMod.WebAgentClient {
+      constructor(opts?: unknown) {
+        super(opts);
+        capturedOptions.push(opts);
+      }
+      ensureReady = ensureReadySpy;
+    }
+
+    vi.doMock("webagent-kit", () => ({ WebAgentClient: CapturingClient }));
+    vi.doMock("webagent-kit/adapters/agent", () => fakes.adapterMod);
+
+    const registry = new ToolRegistry();
+    const handle = await attachWebAgentTools(registry, {
+      prewarm: true,
+      restrictFetchToSearchResults: true,
+    });
+    expect(ensureReadySpy).toHaveBeenCalledTimes(1);
+    expect(capturedOptions[0]).toMatchObject({ idleTimeoutSeconds: 0 });
+
+    const hookEvents: Array<{ ok: boolean; error?: unknown }> = [];
+    const { toolMap } = prepareTools(handle.tools);
+    const batch = await executeToolCallsBatch({
+      calls: [{ id: "e1", name: "web_fetch", arguments: { url: "https://blocked.example" } }],
+      toolMap,
+      userId: "u1",
+      sessionId: "s1",
+      round: 0,
+      hooks: {
+        onToolCall: (e) => hookEvents.push({ ok: e.ok, error: e.error }),
+      },
+    });
+    expect(batch[0]?.error).toBe("blocked");
+    expect(hookEvents[0]?.ok).toBe(false);
+    expect(hookEvents[0]?.error).toBeInstanceOf(Error);
+
+    await registry.close();
+  });
+
   it("keeps core and index bundles free of webagent-kit imports", () => {
     const check = (rel: string) => {
       const fullPath = path.join(ROOT, rel);

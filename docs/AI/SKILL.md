@@ -432,10 +432,12 @@ const ai = new AIClient({
 });
 
 await attachWebAgentTools(ai, {
+  prewarm: true, // 可选：启动时预热 RustXNG，消除首请求冷启
   restrictFetchToSearchResults: true, // 仅允许 web_fetch 抓取本次搜索返回过的 URL（有界 LRU）
   knowledgeCache: true, // 自动校验 ok === true 防误缓存，并提取 sources 元数据
+  // 默认 idleTimeoutSeconds: 0（常驻不退）与 enrichTopResults: 2（单轮顺带抓取前 2 条 Markdown 正文）
   clientOptions: { defaultTimeoutMs: 20_000 },
-  searchToolOptions: { defaultMaxResults: 5, enrichTopResults: 2 },
+  searchToolOptions: { defaultMaxResults: 5 },
 });
 
 // 退出时会自动幂等关闭内部创建的 WebAgentClient（无残留 rustxng 进程）

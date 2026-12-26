@@ -12,6 +12,8 @@ import type { ToolRegistry } from "./tool-registry.js";
 
 const DEFAULT_SOURCE_ID = "webagent-kit";
 const DEFAULT_MAX_SEEN_URLS = 2_000;
+const DEFAULT_ENRICH_TOP_RESULTS = 2;
+const DEFAULT_ENRICH_MAX_CHARS = 2_000;
 const WEBAGENT_INSTALL_HINT =
   'Optional dependency "webagent-kit" is not installed. Install it with:\n' +
   "  pnpm add git+https://github.com/xzsean666/webagent-kit.git#<commit-hash>\n" +
@@ -24,6 +26,7 @@ const WEBAGENT_INSTALL_HINT =
 export interface WebAgentClientLike {
   search(input: Record<string, unknown>): Promise<unknown>;
   fetch?(input: Record<string, unknown>): Promise<unknown>;
+  ensureReady?(options?: { signal?: AbortSignal }): Promise<unknown>;
   close(): Promise<void>;
 }
 
@@ -110,6 +113,11 @@ export interface WebAgentToolsOptions {
   /** Options forwarded to `webagent-kit`'s `createWebFetchTool`. */
   fetchToolOptions?: WebAgentFetchToolOptionsLike;
   /**
+   * Eagerly start and wait for the local RustXNG process during setup so the first user
+   * request has zero cold-start latency. Default: `false` (starts lazily on first call).
+   */
+  prewarm?: boolean;
+  /**
    * Opt-in public external knowledge cache policy (`ai_ext_cache_*`) applied to both tools.
    * Automatically enforces `ok === true` so failed searches/fetches are never cached and extracts
    * structured `summary` + `sources` provenance. Pass `{ search, fetch }` for per-tool control.
@@ -132,6 +140,8 @@ export interface WebAgentToolsHandle {
   tools: ToolSpec[];
   seenUrls: Set<string>;
   recordUrls(urls: Iterable<string>): void;
+  /** Eagerly warms up the local RustXNG runtime (no-op if client lacks `ensureReady`). */
+  warmup(options?: { signal?: AbortSignal }): Promise<void>;
   /** Closes the owned `WebAgentClient` (idempotent; no-op when `client` was externally provided). */
   close(): Promise<void>;
 }
@@ -445,10 +455,23 @@ export async function createWebAgentTools(
         'Installed "webagent-kit" package does not export WebAgentClient.'
       );
     }
-    client = new mainMod.WebAgentClient(options.clientOptions);
+    // Keep the local RustXNG runtime permanently warm by default in long-running Node apps
+    // (avoids mid-day cold starts; override explicitly with idleTimeoutSeconds > 0 if desired).
+    const resolvedClientOptions: WebAgentClientConfigLike = {
+      idleTimeoutSeconds: 0,
+      ...options.clientOptions,
+    };
+    client = new mainMod.WebAgentClient(resolvedClientOptions);
     ownsClient = true;
     adapter = adapterMod;
   }
+
+  const resolvedSearchToolOptions: WebAgentSearchToolOptionsLike = {
+    enrichTopResults:
+      options.searchToolOptions?.enrichTopResults ?? (includeFetch ? DEFAULT_ENRICH_TOP_RESULTS : 0),
+    enrichMaxChars: options.searchToolOptions?.enrichMaxChars ?? DEFAULT_ENRICH_MAX_CHARS,
+    ...options.searchToolOptions,
+  };
 
   const toolset =
     "createWebAgentToolset" in adapter && typeof adapter.createWebAgentToolset === "function"
@@ -456,14 +479,14 @@ export async function createWebAgentTools(
           includeFetch,
           restrictFetchToSearchResults,
           maxSeenUrls,
-          toolOptions: options.searchToolOptions,
+          toolOptions: resolvedSearchToolOptions,
           fetchToolOptions: options.fetchToolOptions,
         })
       : buildFallbackToolset(adapter, client, {
           includeFetch,
           restrictFetchToSearchResults,
           maxSeenUrls,
-          searchToolOptions: options.searchToolOptions,
+          searchToolOptions: resolvedSearchToolOptions,
           fetchToolOptions: options.fetchToolOptions,
         });
 
@@ -497,6 +520,16 @@ export async function createWebAgentTools(
 
   const tools = fetchTool ? [searchTool, fetchTool] : [searchTool];
 
+  const warmup = async (warmupOptions?: { signal?: AbortSignal }): Promise<void> => {
+    if (typeof client.ensureReady === "function") {
+      await client.ensureReady(warmupOptions);
+    }
+  };
+
+  if (options.prewarm) {
+    await warmup();
+  }
+
   let closePromise: Promise<void> | undefined;
   const close = async (): Promise<void> => {
     if (!ownsClient) return;
@@ -515,6 +548,7 @@ export async function createWebAgentTools(
     tools,
     seenUrls: toolset.seenUrls,
     recordUrls: toolset.recordUrls,
+    warmup,
     close,
   };
 }
