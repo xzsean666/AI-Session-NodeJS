@@ -220,6 +220,18 @@ const ai = new AIClient({
 });
 ```
 
+Optional on-demand web search (`webagent-kit`, Node.js only — zero MCP dependency, pulls only `webagent-kit` + `zod` when installed):
+
+```ts
+// pnpm add git+https://github.com/xzsean666/webagent-kit.git#<commit-hash>
+import { attachWebAgentTools } from "ai-session/tools/webagent";
+
+await attachWebAgentTools(ai, {
+  restrictFetchToSearchResults: true,
+  knowledgeCache: true, // optional: caches ok===true results & sources
+});
+```
+
 ---
 
 ## Structured JSON Output (`chatJson`)

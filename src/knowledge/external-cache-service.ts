@@ -36,10 +36,41 @@ import {
 
 const TOOL_SOURCE_META_MARKER = Symbol.for("ai-session.toolSourceMeta");
 const EXTERNAL_CACHE_TOOL_MARKER = Symbol.for("ai-session.readOnlyKnowledgeTool");
+const TOOL_CACHE_HIT_HOOK_MARKER = Symbol.for("ai-session.toolCacheHitHook");
+
+export type ToolCacheHitHook = (serializedResult: string) => void;
 
 export interface ToolSourceMeta {
   kind: "tool" | "mcp";
   sourceName: string;
+}
+
+/**
+ * Attaches a non-enumerable callback invoked when an exact fresh cache hit replays
+ * a tool result without executing `spec.execute` (e.g. to hydrate URL allowlists).
+ */
+export function registerToolCacheHitHook(spec: ToolSpec, hook: ToolCacheHitHook): void {
+  Object.defineProperty(spec, TOOL_CACHE_HIT_HOOK_MARKER, {
+    value: hook,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+}
+
+/**
+ * Fail-open invocation of a tool's registered cache-hit hook, if present.
+ */
+export function notifyToolCacheHit(spec: ToolSpec, serializedResult: string): void {
+  const hook = (spec as unknown as Record<symbol, ToolCacheHitHook | undefined>)[
+    TOOL_CACHE_HIT_HOOK_MARKER
+  ];
+  if (typeof hook !== "function") return;
+  try {
+    hook(serializedResult);
+  } catch {
+    // Fail-open on cache-hit side hooks
+  }
 }
 
 /**
@@ -76,12 +107,17 @@ function serializedLooksLikeError(serialized: string): boolean {
   if (!trimmed.startsWith("{")) return false;
   try {
     const parsed = JSON.parse(trimmed);
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      !Array.isArray(parsed) &&
-      typeof (parsed as { error?: unknown }).error === "string"
-    ) {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return false;
+    }
+    const obj = parsed as { ok?: unknown; error?: unknown };
+    if (obj.ok === false) {
+      return true;
+    }
+    if (typeof obj.error === "string") {
+      return true;
+    }
+    if (obj.error && typeof obj.error === "object" && !Array.isArray(obj.error)) {
       return true;
     }
   } catch {

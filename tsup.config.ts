@@ -29,4 +29,18 @@ export default defineConfig([
     target: "es2022",
     treeshake: true,
   },
+  {
+    entry: {
+      "tools/webagent": "src/tools/webagent.ts",
+    },
+    format: ["esm", "cjs"],
+    dts: true,
+    clean: false,
+    minify: true,
+    sourcemap: false,
+    splitting: false,
+    platform: "node",
+    target: "node20",
+    external: [/^webagent-kit(\/.*)?$/],
+  },
 ]);

@@ -75,6 +75,7 @@ pnpm add git+https://github.com/xzsean666/AI-Session-NodeJS.git
 | 让模型自动调用本地函数 | `tools: [{ name, description, parameters, execute }]` + `session.chat(...)` |
 | 缓存公共 Tool/MCP 调用与自带 `web_search` 结果（TTL 软硬过期 + Pre-put RAG） | `externalCache: true` + `ToolSpec.knowledgeCache` / `McpAdapterOptions.knowledgeCache` + `SessionOptions.webCache: true` |
 | 跨多个会话/项目统一挂载本地工具、任意远程 HTTP MCP 或本地 stdio MCP | `new AIClient({ tools, mcp: [{ id, url, apiKey, apiKeyHeader, headers }], mcpInitPolicy })` 或 `await ai.tools.addMcp(...)`（Node 本地子进程可用 `createStdioMcpClient`） |
+| 按需接入免费本地网页搜索 + 正文抓取（零 MCP、仅 `+2` 包） | 可选安装 `webagent-kit` 后使用 `import { attachWebAgentTools } from "ai-session/tools/webagent"`（Node 专用） |
 | 稳定拿到结构化 JSON 对象 | `session.chatJson<T>(prompt, { schema, validate, maxParseRetries })` |
 | 接 Redis / Cloudflare D1 / PostgreSQL | 注入 `new RedisStorage(...)` / `new D1Storage(...)` / `new PostgresStorage(...)` |
 | 热点会话提速 / 重复问答省 Token | `storageCache: true`（L1 会话缓存）、`cache: true`（响应缓存） |
@@ -411,6 +412,37 @@ console.log(reply.content, reply.toolRounds);
 // 退出时关闭已连接的远程 MCP 会话
 await ai.closeAsync();
 ```
+
+#### 可选插件：`ai-session/tools/webagent`（进程内接入 `webagent-kit`，零 MCP 依赖）
+
+不安装时 `ai-session` 仍保持**零运行时依赖**；按需安装 `webagent-kit` 只多 `+2` 个包（`webagent-kit` + `zod`，无需 `@modelcontextprotocol/sdk`）：
+
+```bash
+pnpm add git+https://github.com/xzsean666/webagent-kit.git#<commit-hash>
+# pnpm v10+/v12 需在 pnpm-workspace.yaml 的 allowBuilds 中允许对应的 codeload tarball
+```
+
+```ts
+import { AIClient } from "ai-session";
+import { attachWebAgentTools } from "ai-session/tools/webagent";
+
+const ai = new AIClient({
+  provider: { protocol: "openai", baseUrl: "...", apiKey: "...", model: "..." },
+  externalCache: true, // 可选：搭配 knowledgeCache 自动缓存在线结果
+});
+
+await attachWebAgentTools(ai, {
+  restrictFetchToSearchResults: true, // 仅允许 web_fetch 抓取本次搜索返回过的 URL（有界 LRU）
+  knowledgeCache: true, // 自动校验 ok === true 防误缓存，并提取 sources 元数据
+  clientOptions: { defaultTimeoutMs: 20_000 },
+  searchToolOptions: { defaultMaxResults: 5, enrichTopResults: 2 },
+});
+
+// 退出时会自动幂等关闭内部创建的 WebAgentClient（无残留 rustxng 进程）
+await ai.closeAsync();
+```
+
+> **提示**：使用 `webagent-kit` 时请**禁用模型内置 `web_search`**（如 OpenAI Responses API），避免模型绕过本地工具；默认无 Key 的 `full` profile 下英文关键词检索召回率最佳；仅限 Node.js，切勿导入到 `ai-session/core` / Edge bundle。
 
 **封装自定义 `ToolSpec` 的实用建议：**
 - **密钥放闭包里，不进 `parameters`**：API Key、Token 等凭证由工厂函数传入并在 `execute` 闭包内读取，绝不要暴露在 JSON Schema 中让模型传参。

@@ -57,6 +57,11 @@ export interface ToolRegistryOptions {
   mcpInitPolicy?: McpInitPolicy;
 }
 
+export interface ToolRegistrationOptions {
+  /** Optional cleanup hook invoked when this tool source is removed or the registry is closed. */
+  close?: () => Promise<void> | void;
+}
+
 interface ToolEntry {
   spec: ToolSpec;
   source: ToolSource;
@@ -99,6 +104,7 @@ export class ToolRegistry {
   private readonly logger?: Logger;
   private readonly mcpInitPolicy: McpInitPolicy;
   private mcpSeq = 0;
+  private closerSeq = 0;
   private closeEpoch = 0;
   private inFlightMcpCount = 0;
   private readyPromise?: Promise<void>;
@@ -143,11 +149,25 @@ export class ToolRegistry {
   }
 
   /**
-   * Register (or replace) multiple custom tools.
+   * Register (or replace) multiple custom tools, optionally binding a cleanup hook
+   * invoked on `removeSource(sourceId)`, `close()`, or `clear()`.
    */
-  addMany(tools: ToolSpec[], sourceId?: string): this {
+  addMany(tools: ToolSpec[], sourceId?: string, options?: ToolRegistrationOptions): this {
     for (const tool of tools) {
       this.add(tool, sourceId);
+    }
+    if (options?.close) {
+      const key = sourceId?.trim() || `custom_closer_${++this.closerSeq}`;
+      const previousCloser = this.ownedClosers.get(key);
+      if (previousCloser && previousCloser !== options.close) {
+        Promise.resolve(previousCloser()).catch((err) => {
+          this.logger?.warn?.("Failed to close previous tool source", {
+            sourceId: key,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
+      this.ownedClosers.set(key, options.close);
     }
     return this;
   }

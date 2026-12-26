@@ -188,6 +188,11 @@ console.log(reply.content, reply.toolRounds);
 //   mcpInitPolicy: "warn", // 可选：非关键 MCP 失败时降级放行（默认 "throw"）
 // });
 
+// 可选按需安装网页搜索（仅 Node.js，不引 MCP，仅 +2 包：webagent-kit + zod）：
+// pnpm add git+https://github.com/xzsean666/webagent-kit.git#<commit-hash>
+// import { attachWebAgentTools } from "ai-session/tools/webagent";
+// await attachWebAgentTools(ai, { restrictFetchToSearchResults: true, knowledgeCache: true });
+
 // chatJson：Schema 提示与失败重试不会污染持久化历史，全部失败会自动回滚
 const jsonRes = await session.chatJson<{ name: string; score: number }>(
   "从 'Alice got 95' 提取姓名和分数。",

@@ -4,6 +4,7 @@ import type { SessionData, ToolSpec } from "../types/session.js";
 import type { AIClientHooks, Logger } from "../types/telemetry.js";
 import { safeInvokeHook } from "../types/telemetry.js";
 import type { ExternalCacheService } from "../knowledge/external-cache-service.js";
+import { notifyToolCacheHit } from "../knowledge/external-cache-service.js";
 
 export interface PreparedTools {
   toolDefs?: ToolDefinition[];
@@ -228,6 +229,7 @@ export async function executeToolCall(params: {
         : null;
     if (cachedHit) {
       serializedResult = cachedHit.serialized;
+      notifyToolCacheHit(spec, serializedResult);
     } else {
       try {
         const rawResult = await runWithOptionalTimeout(

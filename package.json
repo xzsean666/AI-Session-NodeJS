@@ -16,6 +16,11 @@
       "import": "./dist/core.mjs",
       "require": "./dist/core.js"
     },
+    "./tools/webagent": {
+      "types": "./dist/tools/webagent.d.ts",
+      "import": "./dist/tools/webagent.mjs",
+      "require": "./dist/tools/webagent.js"
+    },
     "./package.json": "./package.json"
   },
   "sideEffects": [
