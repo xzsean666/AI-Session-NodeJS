@@ -7,7 +7,6 @@ import { ToolRegistry } from "../../src/tools/tool-registry.js";
 import { executeToolCallsBatch, prepareTools } from "../../src/session/session-helpers.js";
 import { InvalidRequestError } from "../../src/types/errors.js";
 import {
-  attachWebAgentTools,
   createWebAgentTools,
   type WebAgentClientLike,
 } from "../../src/tools/webagent.js";
@@ -251,6 +250,7 @@ describe("ai-session/tools/webagent & ToolRegistry closers", () => {
     const fakes = makeFakeWebAgentModules({ withToolset: true });
     vi.doMock("webagent-kit", () => fakes.mainMod);
     vi.doMock("webagent-kit/adapters/agent", () => fakes.adapterMod);
+    const { attachWebAgentTools } = await import("../../src/tools/webagent.js");
 
     const registry = new ToolRegistry();
     const handle = await attachWebAgentTools(registry, {
@@ -330,6 +330,7 @@ describe("ai-session/tools/webagent & ToolRegistry closers", () => {
   it("uses fallback wiring when webagent-kit lacks createWebAgentToolset and does not close caller-owned client", async () => {
     const fakes = makeFakeWebAgentModules({ withToolset: false });
     vi.doMock("webagent-kit/adapters/agent", () => fakes.adapterMod);
+    const { attachWebAgentTools } = await import("../../src/tools/webagent.js");
 
     const externalClient = new fakes.mainMod.WebAgentClient();
     const registry = new ToolRegistry();
@@ -379,6 +380,7 @@ describe("ai-session/tools/webagent & ToolRegistry closers", () => {
 
     vi.doMock("webagent-kit", () => ({ WebAgentClient: CapturingClient }));
     vi.doMock("webagent-kit/adapters/agent", () => fakes.adapterMod);
+    const { attachWebAgentTools } = await import("../../src/tools/webagent.js");
 
     const registry = new ToolRegistry();
     const handle = await attachWebAgentTools(registry, {
