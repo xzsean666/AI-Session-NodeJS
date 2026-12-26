@@ -421,17 +421,17 @@ await ai.closeAsync();
 - **按需启用网页搜索**：额外安装 `webagent-kit`（只多 `+2` 包：`webagent-kit` + `zod`，无需 `@modelcontextprotocol/sdk`）：
 
 ```bash
-pnpm add git+https://github.com/xzsean666/webagent-kit.git#b92ba461ecc185ca51d639817123a7313ad2a1e9
+pnpm add git+https://github.com/xzsean666/webagent-kit.git
 ```
 
-`pnpm` v10+/v12 安装 Git 依赖时，必须在 `pnpm-workspace.yaml` 的 `allowBuilds` 中填入**精确解析的 codeload tarball key**（裸写 `webagent-kit: true` 会被拒绝）：
+`pnpm` v10+/v12 安装 Git 依赖时，必须在 `pnpm-workspace.yaml` 的 `allowBuilds` 中填入**实际解析出的 codeload tarball key**（裸写 `webagent-kit: true` 会被拒绝；首次安装报错信息会直接打印需要填入的精确 key）：
 
 ```yaml
 allowBuilds:
-  "webagent-kit@https://codeload.github.com/xzsean666/webagent-kit/tar.gz/b92ba461ecc185ca51d639817123a7313ad2a1e9": true
+  "webagent-kit@https://codeload.github.com/xzsean666/webagent-kit/tar.gz/<commit-hash>": true
 ```
 
-*(升级 `webagent-kit` 时，同步替换 `package.json` 和 `pnpm-workspace.yaml` 里的 commit hash 即可。)*
+*(升级 `webagent-kit` 后，同步更新 `pnpm-workspace.yaml` 中的 `<commit-hash>` 即可；如需锁版也可在安装命令末尾追加 `#<commit-hash>`。)*
 
 **2. 一行接入（完整可复制模板）：**
 
