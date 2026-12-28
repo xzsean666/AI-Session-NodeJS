@@ -408,6 +408,37 @@ export function parseResponsesResponse(data: Record<string, unknown>): ProviderC
   };
 }
 
+function extractOutputTextFromMessageContent(content: unknown[]): string {
+  let text = "";
+  for (const part of content) {
+    const pObj = part as Record<string, unknown> | null;
+    if (pObj?.type === "output_text" && typeof pObj.text === "string") {
+      text += pObj.text;
+    }
+  }
+  return text;
+}
+
+function appendUniqueToolCall(
+  item: Record<string, unknown>,
+  toolCalls: ToolCall[],
+  seenCallIds: Set<string>,
+): void {
+  if (item.type !== "function_call" || typeof item.name !== "string") return;
+  const callId = typeof item.call_id === "string" ? item.call_id : `call_${toolCalls.length}`;
+  if (seenCallIds.has(callId)) return;
+  seenCallIds.add(callId);
+  const rawArgs = typeof item.arguments === "string" ? item.arguments : "{}";
+  const { args, parseError } = parseJsonObjectSafe(rawArgs || "{}");
+  toolCalls.push({
+    id: callId,
+    name: item.name,
+    arguments: args,
+    rawArguments: rawArgs,
+    ...(parseError !== undefined ? { argumentsParseError: parseError } : {}),
+  });
+}
+
 /**
  * Streams OpenAI `/responses` SSE events into unified `ProviderChunkResponse` items.
  */
@@ -420,7 +451,9 @@ export async function* iterateResponsesStream(
 ): AsyncIterable<ProviderChunkResponse> {
   let accumulatedUsage: Usage | undefined;
   let lastStopReason: string | undefined;
+  let emittedText = false;
   const toolCalls: ToolCall[] = [];
+  const seenCallIds = new Set<string>();
   const seenCitations = new Map<string, SourceCitation>();
   const outputFilter = createProviderOutputFilter();
 
@@ -441,9 +474,21 @@ export async function* iterateResponsesStream(
     }
 
     if (type === "response.output_text.delta" && typeof parsed.delta === "string") {
+      if (parsed.delta.length > 0) emittedText = true;
       const cleanDelta = outputFilter.push(parsed.delta);
       if (cleanDelta) {
         yield { delta: cleanDelta, role: "assistant", done: false, raw: parsed };
+      }
+    } else if (
+      type === "response.output_text.done" &&
+      !emittedText &&
+      typeof parsed.text === "string" &&
+      parsed.text.length > 0
+    ) {
+      emittedText = true;
+      const cleanText = outputFilter.push(parsed.text);
+      if (cleanText) {
+        yield { delta: cleanText, role: "assistant", done: false, raw: parsed };
       }
     } else if (
       !options.reasoningDisabled &&
@@ -473,40 +518,67 @@ export async function* iterateResponsesStream(
     ) {
       const item = parsed.item as Record<string, unknown>;
       if (item.type === "function_call" && typeof item.name === "string") {
-        const rawArgs = typeof item.arguments === "string" ? item.arguments : "{}";
-        const { args, parseError } = parseJsonObjectSafe(rawArgs || "{}");
-        toolCalls.push({
-          id: typeof item.call_id === "string" ? item.call_id : `call_${toolCalls.length}`,
-          name: item.name,
-          arguments: args,
-          rawArguments: rawArgs,
-          ...(parseError !== undefined ? { argumentsParseError: parseError } : {}),
-        });
+        appendUniqueToolCall(item, toolCalls, seenCallIds);
       } else if (item.type === "web_search_call") {
         const ev = parseWebSearchEvent(item, "completed");
         if (ev) yield { delta: "", role: "assistant", done: false, searchEvent: ev, raw: parsed };
       } else if (item.type === "message" && Array.isArray(item.content)) {
         collectCitationsFromMessageContent(item.content, seenCitations);
-      }
-    } else if (type === "response.completed" && parsed.response && typeof parsed.response === "object") {
-      const resp = parsed.response as Record<string, unknown>;
-      if (Array.isArray(resp.output)) {
-        for (const outItem of resp.output) {
-          if (outItem && typeof outItem === "object") {
-            const obj = outItem as Record<string, unknown>;
-            if (obj.type === "message" && Array.isArray(obj.content)) {
-              collectCitationsFromMessageContent(obj.content, seenCitations);
+        if (!emittedText) {
+          const fallbackText = extractOutputTextFromMessageContent(item.content);
+          if (fallbackText.length > 0) {
+            emittedText = true;
+            const cleanText = outputFilter.push(fallbackText);
+            if (cleanText) {
+              yield { delta: cleanText, role: "assistant", done: false, raw: parsed };
             }
           }
         }
       }
+    } else if (type === "response.failed" && parsed.response && typeof parsed.response === "object") {
+      const resp = parsed.response as Record<string, unknown>;
+      options.onPayloadError(resp.error ?? { message: "Responses API stream failed." });
+    } else if (
+      (type === "response.completed" || type === "response.incomplete") &&
+      parsed.response &&
+      typeof parsed.response === "object"
+    ) {
+      const resp = parsed.response as Record<string, unknown>;
+      let fallbackText = typeof resp.output_text === "string" ? resp.output_text : "";
+      if (Array.isArray(resp.output)) {
+        for (const outItem of resp.output) {
+          if (outItem && typeof outItem === "object") {
+            const obj = outItem as Record<string, unknown>;
+            if (obj.type === "function_call" && typeof obj.name === "string") {
+              appendUniqueToolCall(obj, toolCalls, seenCallIds);
+            } else if (obj.type === "message" && Array.isArray(obj.content)) {
+              collectCitationsFromMessageContent(obj.content, seenCitations);
+              if (!emittedText && !fallbackText) {
+                fallbackText += extractOutputTextFromMessageContent(obj.content);
+              }
+            }
+          }
+        }
+      }
+      if (!emittedText && fallbackText.length > 0) {
+        emittedText = true;
+        const cleanText = outputFilter.push(fallbackText);
+        if (cleanText) {
+          yield { delta: cleanText, role: "assistant", done: false, raw: parsed };
+        }
+      }
       accumulatedUsage = parseResponsesUsage(resp.usage) ?? accumulatedUsage;
-      lastStopReason =
-        toolCalls.length > 0
-          ? "tool_calls"
-          : typeof resp.status === "string"
-            ? resp.status
-            : "completed";
+      if (toolCalls.length > 0) {
+        lastStopReason = "tool_calls";
+      } else if (type === "response.incomplete") {
+        const details = resp.incomplete_details as Record<string, unknown> | undefined;
+        lastStopReason =
+          typeof details?.reason === "string"
+            ? `incomplete:${details.reason}`
+            : "incomplete";
+      } else {
+        lastStopReason = typeof resp.status === "string" ? resp.status : "completed";
+      }
       const citations = seenCitations.size > 0 ? Array.from(seenCitations.values()) : undefined;
       const flushed = outputFilter.finish();
       if (flushed) {
