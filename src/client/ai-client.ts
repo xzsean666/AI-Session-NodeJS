@@ -658,7 +658,9 @@ export class AIClient {
    * Create or open a Session for a specific userId and sessionId.
    */
   session(options: SessionOptions): Session {
-    const wantsMemory = options.memory !== undefined && options.memory !== false;
+    const wantsMemory =
+      (options.memory !== undefined && options.memory !== false) ||
+      Boolean(options.memorySources && options.memorySources.length > 0);
     const manager = wantsMemory ? this.memory : this.memoryManager;
     const wantsKnowledge = Boolean(
       options.knowledge &&
@@ -681,6 +683,7 @@ export class AIClient {
       system: options.system,
       knowledge: options.knowledge,
       knowledgeService: kbService,
+      resolveKnowledgeService: () => this.knowledge,
       webCache: options.webCache,
       externalCache: extCache,
       metadata: options.metadata,
@@ -689,7 +692,9 @@ export class AIClient {
       reasoning: options.reasoning ?? this.defaultReasoning,
       cacheControl: options.cacheControl ?? this.defaultCacheControl,
       memory: options.memory,
+      memorySources: options.memorySources,
       memoryManager: manager,
+      resolveMemoryManager: () => this.memory,
       tools: options.tools,
       toolRegistry: this.toolRegistry,
       inheritClientTools: options.inheritClientTools,
@@ -792,7 +797,7 @@ export class AIClient {
     sessionId: string,
     options?: Pick<
       SessionOptions,
-      "reasoning" | "system" | "knowledge" | "webCache" | "memory" | "pinSession" | "tools" | "inheritClientTools" | "maxToolRounds" | "optimisticLocking" | "persistToolsOnError" | "hooks" | "logger"
+      "reasoning" | "system" | "knowledge" | "webCache" | "memory" | "memorySources" | "pinSession" | "tools" | "inheritClientTools" | "maxToolRounds" | "optimisticLocking" | "persistToolsOnError" | "hooks" | "logger"
     >
   ): Promise<Session | null> {
     const existing = await this.storage.loadSession(userId, sessionId);
@@ -805,6 +810,7 @@ export class AIClient {
           tags: existing.memoryConfig.tags,
           readTags: existing.memoryConfig.readTags,
           writeTags: existing.memoryConfig.writeTags,
+          memorySources: existing.memoryConfig.memorySources,
           extractMode: existing.memoryConfig.extractMode,
           injectionPosition: existing.memoryConfig.injectionPosition,
           allowSharedWrite: existing.memoryConfig.allowSharedWrite,
@@ -812,7 +818,11 @@ export class AIClient {
       : undefined;
 
     const effectiveMemory = options?.memory !== undefined ? options.memory : restoredMemory;
-    const wantsMemory = effectiveMemory !== undefined && effectiveMemory !== false;
+    const hasRestoredSources = Boolean(existing.memoryConfig?.memorySources?.length);
+    const wantsMemory =
+      (effectiveMemory !== undefined && effectiveMemory !== false) ||
+      Boolean(options?.memorySources && options.memorySources.length > 0) ||
+      hasRestoredSources;
     const manager = wantsMemory ? this.memory : this.memoryManager;
     const wantsKnowledge = Boolean(
       options?.knowledge &&
@@ -831,6 +841,7 @@ export class AIClient {
       system: options?.system ?? existing.systemContext,
       knowledge: options?.knowledge,
       knowledgeService: kbService,
+      resolveKnowledgeService: () => this.knowledge,
       webCache: options?.webCache,
       externalCache: extCache,
       metadata: existing.metadata,
@@ -838,7 +849,9 @@ export class AIClient {
       pinSession: options?.pinSession,
       reasoning: options?.reasoning ?? this.defaultReasoning,
       memory: effectiveMemory,
+      memorySources: options?.memorySources,
       memoryManager: manager,
+      resolveMemoryManager: () => this.memory,
       tools: options?.tools,
       toolRegistry: this.toolRegistry,
       inheritClientTools: options?.inheritClientTools,

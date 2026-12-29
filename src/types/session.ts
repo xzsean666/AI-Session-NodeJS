@@ -13,7 +13,7 @@ import type {
   ToolChoice,
   ToolDefinition,
 } from "./provider.js";
-import type { SessionMemoryOptions, SessionMemorySnapshot } from "./memory.js";
+import type { SessionMemoryOptions, SessionMemorySnapshot, SessionMemorySource } from "./memory.js";
 import type { AIClientHooks, Logger } from "./telemetry.js";
 
 export interface ToolExecutionContext {
@@ -113,6 +113,11 @@ export interface SessionOptions {
    */
   memory?: boolean | string[] | SessionMemoryOptions;
   /**
+   * Independent read-only memory sources retrieved with separate token/topK budgets and
+   * rendered in isolated `<retrieved_context_source>` blocks (never added to `writeTags`).
+   */
+  memorySources?: SessionMemorySource[];
+  /**
    * Enable and configure the unified public external knowledge cache for this session
    * (`ai_ext_cache_*`: conservative pre-put RAG + inline `<<<AI_WEB_CACHE>>>` extraction).
    */
@@ -208,6 +213,14 @@ export interface SessionChatOptions {
    * Optional override for whether executed tool messages are kept if a subsequent LLM round fails.
    */
   persistToolsOnError?: boolean;
+  /**
+   * Optional extra read-only memory sources attached for this turn only (merged with session sources by `id`).
+   */
+  extraMemorySources?: SessionMemorySource[];
+  /**
+   * Optional extra knowledge options merged for this turn only (`kbs` and `readTags` are unioned).
+   */
+  extraKnowledge?: SessionKnowledgeOptions;
   customOptions?: Record<string, unknown>;
 }
 

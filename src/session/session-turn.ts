@@ -4,6 +4,8 @@ import type { ExternalCacheService } from "../knowledge/external-cache-service.j
 import { buildWebCacheExtractInstruction } from "../knowledge/external-cache-extractor.js";
 import { routeKnowledgeBasesWithFallback } from "../knowledge/knowledge-router.js";
 import type { MemoryManager } from "../memory/memory-manager.js";
+import { formatRetrievedContextSource } from "../memory/memory-retriever.js";
+import { resolveSessionTags } from "../memory/tag-utils.js";
 import type { SessionExternalCacheOptions } from "../types/external-cache.js";
 import type { SessionKnowledgeOptions } from "../types/knowledge.js";
 import {
@@ -11,6 +13,7 @@ import {
   type MemoryRetrievalOptions,
   type ResolvedSessionTags,
   type SessionMemoryOptions,
+  type SessionMemorySource,
 } from "../types/memory.js";
 import {
   type Message,
@@ -29,7 +32,26 @@ import {
   getEffectiveMemoryHooks,
   getPreviousUserText,
   injectEphemeralMemoryIntoMessages,
+  mergeMemorySources,
 } from "./session-memory.js";
+
+function mergeSessionKnowledgeOptions(
+  base?: SessionKnowledgeOptions,
+  extra?: SessionKnowledgeOptions
+): SessionKnowledgeOptions | undefined {
+  if (!base) return extra;
+  if (!extra) return base;
+  const dedupe = (a?: string[], b?: string[]): string[] | undefined => {
+    const merged = Array.from(new Set([...(a ?? []), ...(b ?? [])]));
+    return merged.length > 0 ? merged : undefined;
+  };
+  return {
+    ...base,
+    ...extra,
+    kbs: dedupe(base.kbs, extra.kbs),
+    readTags: dedupe(base.readTags ?? base.tags, extra.readTags ?? extra.tags),
+  };
+}
 
 export function normalizeMessageInput(input: MessageInput, id: string): Message {
   const now = Date.now();
@@ -76,6 +98,7 @@ export interface BuildTurnRequestParams {
   memoryManager?: MemoryManager;
   sessionMemoryOptions?: SessionMemoryOptions;
   resolvedMemoryTags?: ResolvedSessionTags;
+  sessionMemorySources?: SessionMemorySource[];
   hooks?: AIClientHooks;
   options?: SessionChatOptions;
   /** Skip injecting inline `<<<AI_MEMORY>>>` extraction instructions (e.g., for `chatJson()`). */
@@ -102,6 +125,7 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
     memoryManager,
     sessionMemoryOptions,
     resolvedMemoryTags,
+    sessionMemorySources,
     hooks,
     options,
     skipInlineMemoryPrompt,
@@ -116,34 +140,39 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
     defaultTokenEstimator;
   let reservedSystemTokens = 0;
 
+  const effectiveKnowledgeOptions = mergeSessionKnowledgeOptions(
+    sessionKnowledgeOptions,
+    options?.extraKnowledge
+  );
+
   const hasKnowledgeOpts =
     knowledgeService &&
-    sessionKnowledgeOptions &&
-    (Boolean(sessionKnowledgeOptions.autoRoute) ||
-      (sessionKnowledgeOptions.kbs && sessionKnowledgeOptions.kbs.length > 0) ||
-      (sessionKnowledgeOptions.readTags && sessionKnowledgeOptions.readTags.length > 0) ||
-      (sessionKnowledgeOptions.tags && sessionKnowledgeOptions.tags.length > 0));
+    effectiveKnowledgeOptions &&
+    (Boolean(effectiveKnowledgeOptions.autoRoute) ||
+      (effectiveKnowledgeOptions.kbs && effectiveKnowledgeOptions.kbs.length > 0) ||
+      (effectiveKnowledgeOptions.readTags && effectiveKnowledgeOptions.readTags.length > 0) ||
+      (effectiveKnowledgeOptions.tags && effectiveKnowledgeOptions.tags.length > 0));
 
-  if (hasKnowledgeOpts && knowledgeService && sessionKnowledgeOptions) {
-    const readTags = sessionKnowledgeOptions.readTags ?? sessionKnowledgeOptions.tags;
+  if (hasKnowledgeOpts && knowledgeService && effectiveKnowledgeOptions) {
+    const readTags = effectiveKnowledgeOptions.readTags ?? effectiveKnowledgeOptions.tags;
     const userQueryText = extractTextFromContent(userMessage.content);
-    let targetKbs = sessionKnowledgeOptions.kbs;
-    let effectiveTransform = sessionKnowledgeOptions.transformQuery;
+    let targetKbs = effectiveKnowledgeOptions.kbs;
+    let effectiveTransform = effectiveKnowledgeOptions.transformQuery;
     const fallbackTransform =
-      sessionKnowledgeOptions.transformQuery ?? knowledgeService.config.transformQuery;
+      effectiveKnowledgeOptions.transformQuery ?? knowledgeService.config.transformQuery;
 
-    if (sessionKnowledgeOptions.autoRoute) {
+    if (effectiveKnowledgeOptions.autoRoute) {
       const routeCfg =
-        typeof sessionKnowledgeOptions.autoRoute === "object"
-          ? sessionKnowledgeOptions.autoRoute
+        typeof effectiveKnowledgeOptions.autoRoute === "object"
+          ? effectiveKnowledgeOptions.autoRoute
           : {};
-      const candidateSources = knowledgeService.kb.listSources(sessionKnowledgeOptions.kbs);
+      const candidateSources = knowledgeService.kb.listSources(effectiveKnowledgeOptions.kbs);
       const { routed, transformedQuery } = await routeKnowledgeBasesWithFallback(
         candidateSources,
         {
           ...routeCfg,
           query: userQueryText,
-          kbs: sessionKnowledgeOptions.kbs,
+          kbs: effectiveKnowledgeOptions.kbs,
           history: sessionData.messages,
         },
         { transformQuery: fallbackTransform, readTags }
@@ -160,12 +189,12 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
       readTags,
       query: userQueryText,
       history: sessionData.messages,
-      limit: sessionKnowledgeOptions.limit,
-      maxTokens: sessionKnowledgeOptions.maxTokens,
-      prompt: sessionKnowledgeOptions.prompt ?? sessionData.systemContext,
-      includeTOC: sessionKnowledgeOptions.includeTOC,
-      fallbackOnNoMatch: sessionKnowledgeOptions.fallbackOnNoMatch,
-      vectorSearch: sessionKnowledgeOptions.vectorSearch,
+      limit: effectiveKnowledgeOptions.limit,
+      maxTokens: effectiveKnowledgeOptions.maxTokens,
+      prompt: effectiveKnowledgeOptions.prompt ?? sessionData.systemContext,
+      includeTOC: effectiveKnowledgeOptions.includeTOC,
+      fallbackOnNoMatch: effectiveKnowledgeOptions.fallbackOnNoMatch,
+      vectorSearch: effectiveKnowledgeOptions.vectorSearch,
       transformQuery: effectiveTransform,
     });
     systemPrompt = kbContext.systemPrompt;
@@ -225,6 +254,62 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
     if (retrieved.formattedContext) {
       retrievedMemoryContext = retrieved.formattedContext;
       reservedSystemTokens += estimator(retrieved.formattedContext) + 8;
+    }
+  }
+
+  // Independently retrieve read-only auxiliary memory sources (e.g., entity/domain notes)
+  // so they never crowd out the user's personal memory budget or mix subject identity.
+  const retrievedContextSourceBlocks: string[] = [];
+  const effectiveMemorySources = mergeMemorySources(
+    sessionMemorySources,
+    options?.extraMemorySources
+  );
+  if (memoryManager && effectiveMemorySources.length > 0) {
+    const memoryHooks = getEffectiveMemoryHooks(memoryManager, sessionMemoryOptions);
+    const maxTags =
+      sessionMemoryOptions?.security?.maxTagsPerSession ??
+      memoryManager.config.security?.maxTagsPerSession ??
+      DEFAULT_MEMORY_DEFAULTS.maxTagsPerSession;
+    const userQueryText = extractTextFromContent(userMessage.content);
+    const previousUserText = getPreviousUserText(sessionData.messages, userMessage.id);
+
+    for (const source of effectiveMemorySources) {
+      const resolved = resolveSessionTags(userId, {
+        readTags: source.readTags,
+        writeTags: [],
+        allowSharedWrite: false,
+        maxTags,
+      });
+      if (resolved.readTags.length === 0) continue;
+      if (resolved.readTags.some((t) => t.isShared)) {
+        customOptions = { ...customOptions, noCache: true };
+      }
+
+      const sourceRetrievalOpts: MemoryRetrievalOptions = {
+        ...memoryManager.config.retrieval,
+        ...source.retrieval,
+        ...(source.topK !== undefined ? { topK: source.topK } : {}),
+        ...(source.maxTokens !== undefined ? { maxMemoryTokens: source.maxTokens } : {}),
+      };
+      const retrieved = await memoryManager.retriever.retrieve({
+        query: userQueryText,
+        readTags: resolved.readTags,
+        previousUserText,
+        userId,
+        sessionId,
+        options: sourceRetrievalOpts,
+        hooks: memoryHooks,
+      });
+      if (retrieved.memories.length > 0) {
+        const block = formatRetrievedContextSource(
+          { id: source.id, label: source.label },
+          retrieved.memories
+        );
+        if (block) {
+          retrievedContextSourceBlocks.push(block);
+          reservedSystemTokens += estimator(block) + 8;
+        }
+      }
     }
   }
 
@@ -314,6 +399,18 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
     requestMessages = injectEphemeralMemoryIntoMessages(
       requestMessages,
       retrievedExternalCacheContext,
+      maxTokens,
+      systemPrompt,
+      estimator
+    );
+  }
+
+  for (const sourceBlock of retrievedContextSourceBlocks) {
+    const maxTokens = (contextBuilder as { maxContextTokens?: number } | undefined)
+      ?.maxContextTokens;
+    requestMessages = injectEphemeralMemoryIntoMessages(
+      requestMessages,
+      sourceBlock,
       maxTokens,
       systemPrompt,
       estimator

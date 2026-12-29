@@ -504,6 +504,28 @@ export interface MemoryConfig {
 }
 
 /**
+ * Independent, strictly read-only memory source attached to a session (or a single turn).
+ * Useful for entity/domain/reference memory pools that must not compete with the user's
+ * personal memory token/topK budget or mix into `<retrieved_memory_context>`.
+ */
+export interface SessionMemorySource {
+  /** Unique identifier for upsert/removal/deduplication (e.g. `"entity:m_abc"`). */
+  id: string;
+  /** Optional display label rendered in the untrusted context container header. */
+  label?: string;
+  /** Strictly read-only scoped tags (`shared:*`, `org:<id>:*`, `project:<id>:*`, `team:<id>:*`, or own private tags). */
+  readTags: string[];
+  /** Independent topK limit for this source (defaults to retriever's configured `topK`). */
+  topK?: number;
+  /** Independent maximum token budget for this source (defaults to retriever's configured `maxMemoryTokens`). */
+  maxTokens?: number;
+  /** Additional per-source retrieval overrides (`alwaysIncludeKinds`, `minScore`, `halfLifeDays`, etc.). */
+  retrieval?: MemoryRetrievalOptions;
+  /** When `true`, persist this source in `SessionData.memoryConfig.memorySources` (default: `false`, runtime-only). */
+  persist?: boolean;
+}
+
+/**
  * Per-session memory configuration attached to `SessionOptions.memory`.
  */
 export interface SessionMemoryOptions {
@@ -514,6 +536,8 @@ export interface SessionMemoryOptions {
   readTags?: string[];
   /** Explicit write tag list (shared writes require `allowSharedWrite: true`). */
   writeTags?: string[];
+  /** Independent read-only memory sources retrieved with separate budgets and container labels. */
+  memorySources?: SessionMemorySource[];
   /** Override `allowSharedWrite` for this session (default: inherits global / false). */
   allowSharedWrite?: boolean;
   /** Override extraction mode for this session. */
@@ -546,6 +570,7 @@ export interface SessionMemorySnapshot {
   tags?: string[];
   readTags?: string[];
   writeTags?: string[];
+  memorySources?: SessionMemorySource[];
   extractMode?: MemoryExtractMode;
   injectionPosition?: MemoryInjectionPosition;
   allowSharedWrite?: boolean;

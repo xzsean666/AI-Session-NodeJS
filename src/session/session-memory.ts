@@ -6,6 +6,7 @@ import {
   type ResolvedSessionTags,
   type SessionMemoryOptions,
   type SessionMemorySnapshot,
+  type SessionMemorySource,
 } from "../types/memory.js";
 import type { MemoryManager } from "../memory/memory-manager.js";
 import {
@@ -14,20 +15,52 @@ import {
   type TokenEstimatorFn,
 } from "../context/token-estimator.js";
 
+export function mergeMemorySources(
+  base?: SessionMemorySource[],
+  extra?: SessionMemorySource[]
+): SessionMemorySource[] {
+  const byId = new Map<string, SessionMemorySource>();
+  for (const list of [base, extra]) {
+    if (!list) continue;
+    for (const src of list) {
+      if (!src || !src.id || !Array.isArray(src.readTags) || src.readTags.length === 0) {
+        continue;
+      }
+      byId.set(src.id, {
+        ...src,
+        readTags: [...src.readTags],
+        ...(src.retrieval ? { retrieval: { ...src.retrieval } } : {}),
+      });
+    }
+  }
+  return Array.from(byId.values());
+}
+
 export function buildMemorySnapshot(
-  sessionMemoryOptions?: SessionMemoryOptions
+  sessionMemoryOptions?: SessionMemoryOptions,
+  memorySources?: SessionMemorySource[]
 ): SessionMemorySnapshot | undefined {
-  if (!sessionMemoryOptions || sessionMemoryOptions.enabled === false) {
+  const persistedSources = (memorySources ?? sessionMemoryOptions?.memorySources ?? [])
+    .filter((s) => s.persist === true)
+    .map((s) => ({
+      ...s,
+      readTags: [...s.readTags],
+      ...(s.retrieval ? { retrieval: { ...s.retrieval } } : {}),
+    }));
+
+  const memEnabled = Boolean(sessionMemoryOptions && sessionMemoryOptions.enabled !== false);
+  if (!memEnabled && persistedSources.length === 0) {
     return undefined;
   }
   return {
-    enabled: true,
-    tags: sessionMemoryOptions.tags,
-    readTags: sessionMemoryOptions.readTags,
-    writeTags: sessionMemoryOptions.writeTags,
-    extractMode: sessionMemoryOptions.extractMode,
-    injectionPosition: sessionMemoryOptions.injectionPosition,
-    allowSharedWrite: sessionMemoryOptions.allowSharedWrite,
+    enabled: memEnabled,
+    tags: sessionMemoryOptions?.tags,
+    readTags: sessionMemoryOptions?.readTags,
+    writeTags: sessionMemoryOptions?.writeTags,
+    ...(persistedSources.length > 0 ? { memorySources: persistedSources } : {}),
+    extractMode: sessionMemoryOptions?.extractMode,
+    injectionPosition: sessionMemoryOptions?.injectionPosition,
+    allowSharedWrite: sessionMemoryOptions?.allowSharedWrite,
   };
 }
 

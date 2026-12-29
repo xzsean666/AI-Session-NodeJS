@@ -24,7 +24,7 @@ import { stripWebCacheBlock } from "../knowledge/external-cache-extractor.js";
 import {
   DEFAULT_MEMORY_DEFAULTS, type MemoryKind, type MemoryRecord,
   type MemoryRetrievalOptions, type ResolvedSessionTags,
-  type ScoredMemory, type SessionMemoryOptions,
+  type ScoredMemory, type SessionMemoryOptions, type SessionMemorySource,
 } from "../types/memory.js";
 import type { MemoryManager } from "../memory/memory-manager.js";
 import { stripMemoryBlock } from "../memory/memory-stream-filter.js";
@@ -45,7 +45,7 @@ import {
 } from "./session-locks.js";
 import {
   buildMemorySnapshot, getEffectiveBoundaryTags, getEffectiveExtractMode,
-  getEffectiveMemoryHooks, runPostTurnMemoryExtraction,
+  getEffectiveMemoryHooks, mergeMemorySources, runPostTurnMemoryExtraction,
 } from "./session-memory.js";
 import { buildTurnRequest, normalizeMessageInput } from "./session-turn.js";
 import { runChatJson, type SessionStateSnapshot } from "./session-json.js";
@@ -116,12 +116,15 @@ export class Session {
   private logger?: Logger;
   private data?: SessionData;
   private knowledgeService?: KnowledgeService;
+  private resolveKnowledgeService?: () => KnowledgeService;
   private sessionKnowledgeOptions?: SessionKnowledgeOptions;
   private externalCache?: ExternalCacheService;
   private sessionWebCacheOptions?: SessionExternalCacheOptions;
   private memoryManager?: MemoryManager;
+  private resolveMemoryManager?: () => MemoryManager;
   private sessionMemoryOptions?: SessionMemoryOptions;
   private resolvedMemoryTags?: ResolvedSessionTags;
+  private sessionMemorySources: SessionMemorySource[] = [];
   private pendingMemoryOps = new Set<Promise<void>>();
 
   private acquireLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -184,6 +187,7 @@ export class Session {
     system?: string;
     knowledge?: SessionKnowledgeOptions;
     knowledgeService?: KnowledgeService;
+    resolveKnowledgeService?: () => KnowledgeService;
     webCache?: boolean | SessionExternalCacheOptions;
     externalCache?: ExternalCacheService;
     metadata?: Record<string, unknown>;
@@ -192,7 +196,9 @@ export class Session {
     reasoning?: ReasoningSetting;
     cacheControl?: boolean;
     memory?: boolean | string[] | SessionMemoryOptions;
+    memorySources?: SessionMemorySource[];
     memoryManager?: MemoryManager;
+    resolveMemoryManager?: () => MemoryManager;
     tools?: ToolSpec[];
     toolRegistry?: ToolRegistry;
     inheritClientTools?: boolean;
@@ -232,8 +238,10 @@ export class Session {
     this.provider = options.provider;
     this.contextBuilder = options.contextBuilder;
     this.knowledgeService = options.knowledgeService;
+    this.resolveKnowledgeService = options.resolveKnowledgeService;
     this.sessionKnowledgeOptions = options.knowledge;
     this.externalCache = options.externalCache ?? options.knowledgeService?.cache;
+    this.resolveMemoryManager = options.resolveMemoryManager;
     if (options.webCache) {
       const normalizedWebCache: SessionExternalCacheOptions =
         options.webCache === true
@@ -247,17 +255,52 @@ export class Session {
       this.initialSystem = options.system;
     }
 
+    const memOptsInput: SessionMemoryOptions | undefined =
+      options.memory && options.memory !== true && !Array.isArray(options.memory)
+        ? options.memory
+        : undefined;
+    const restoredSources = options.initialData?.memoryConfig?.memorySources;
+    this.sessionMemorySources = mergeMemorySources(
+      restoredSources,
+      mergeMemorySources(memOptsInput?.memorySources, options.memorySources)
+    );
+    const wantsSessionMemory =
+      Boolean(options.memory) &&
+      (options.memory === true ||
+        Array.isArray(options.memory) ||
+        (memOptsInput !== undefined && memOptsInput.enabled !== false));
+    if (this.sessionMemorySources.length > 0) {
+      this.memoryManager = options.memoryManager ?? this.resolveMemoryManager?.();
+    } else if (wantsSessionMemory && options.memoryManager) {
+      this.memoryManager = options.memoryManager;
+    }
+
+    // Validate initial memory sources immediately (fail fast on cross-user private tags)
+    if (this.sessionMemorySources.length > 0) {
+      const maxTags =
+        memOptsInput?.security?.maxTagsPerSession ??
+        this.memoryManager?.config.security?.maxTagsPerSession ??
+        DEFAULT_MEMORY_DEFAULTS.maxTagsPerSession;
+      for (const src of this.sessionMemorySources) {
+        resolveSessionTags(this.userId, {
+          readTags: src.readTags,
+          writeTags: [],
+          allowSharedWrite: false,
+          maxTags,
+        });
+      }
+    }
+
     // Configure persistent memory if enabled on this session
-    if (options.memory && options.memoryManager) {
+    if (wantsSessionMemory && this.memoryManager && options.memory) {
       const memOpts: SessionMemoryOptions =
         options.memory === true
           ? { enabled: true }
           : Array.isArray(options.memory)
             ? { enabled: true, tags: options.memory }
-            : { enabled: options.memory.enabled !== false, ...options.memory };
+            : { enabled: memOptsInput?.enabled !== false, ...memOptsInput };
 
       if (memOpts.enabled !== false) {
-        this.memoryManager = options.memoryManager;
         const allowSharedWrite =
           memOpts.allowSharedWrite ??
           memOpts.security?.allowSharedWrite ??
@@ -336,7 +379,7 @@ export class Session {
       }
 
       const needsSystem = Boolean(this.initialSystem && !this.data.systemContext);
-      const memSnapshot = buildMemorySnapshot(this.sessionMemoryOptions);
+      const memSnapshot = buildMemorySnapshot(this.sessionMemoryOptions, this.sessionMemorySources);
       const needsMemory = Boolean(memSnapshot && !this.data.memoryConfig);
       if (needsSystem || needsMemory) {
         const prevSystem = this.data.systemContext;
@@ -379,7 +422,7 @@ export class Session {
       userId: this.userId, sessionId: this.sessionId, systemContext: this.initialSystem,
       messages: [], summary: undefined,
       metadata: this.initialMetadata ? { ...this.initialMetadata } : {},
-      memoryConfig: buildMemorySnapshot(this.sessionMemoryOptions),
+      memoryConfig: buildMemorySnapshot(this.sessionMemoryOptions, this.sessionMemorySources),
       createdAt: now, updatedAt: now,
     };
     try {
@@ -410,15 +453,39 @@ export class Session {
     options?: SessionChatOptions,
     extra?: { skipInlineMemoryPrompt?: boolean }
   ) {
+    const activeMemorySources = mergeMemorySources(
+      this.sessionMemorySources,
+      options?.extraMemorySources
+    );
+    const activeMemoryManager =
+      this.memoryManager ??
+      (activeMemorySources.length > 0 && this.resolveMemoryManager
+        ? (this.memoryManager = this.resolveMemoryManager())
+        : undefined);
+    const hasExtraKnowledge = Boolean(
+      options?.extraKnowledge &&
+        (Boolean(options.extraKnowledge.autoRoute) ||
+          (options.extraKnowledge.kbs && options.extraKnowledge.kbs.length > 0) ||
+          (options.extraKnowledge.readTags && options.extraKnowledge.readTags.length > 0) ||
+          (options.extraKnowledge.tags && options.extraKnowledge.tags.length > 0))
+    );
+    const activeKnowledgeService =
+      this.knowledgeService ??
+      (hasExtraKnowledge && this.resolveKnowledgeService
+        ? (this.knowledgeService = this.resolveKnowledgeService())
+        : undefined);
+
     return buildTurnRequest({
       userId: this.userId, sessionId: this.sessionId, sessionData, userMessage,
-      provider: this.provider, knowledgeService: this.knowledgeService,
+      provider: this.provider, knowledgeService: activeKnowledgeService,
       sessionKnowledgeOptions: this.sessionKnowledgeOptions,
       externalCache: this.externalCache,
       sessionWebCacheOptions: this.sessionWebCacheOptions,
       contextBuilder: this.contextBuilder,
-      memoryManager: this.memoryManager, sessionMemoryOptions: this.sessionMemoryOptions,
-      resolvedMemoryTags: this.resolvedMemoryTags, hooks: this.hooks, options,
+      memoryManager: activeMemoryManager, sessionMemoryOptions: this.sessionMemoryOptions,
+      resolvedMemoryTags: this.resolvedMemoryTags,
+      sessionMemorySources: activeMemorySources.length > 0 ? activeMemorySources : undefined,
+      hooks: this.hooks, options,
       skipInlineMemoryPrompt: extra?.skipInlineMemoryPrompt,
     });
   }
@@ -891,6 +958,213 @@ export class Session {
   /** Access attached MemoryManager instance, if memory is enabled for this session. */
   getMemoryManager(): MemoryManager | undefined {
     return this.memoryManager;
+  }
+
+  /**
+   * Dynamically attaches (or replaces by `id`) an independent, strictly read-only memory source
+   * mid-conversation (e.g., an entity/domain memory pool). Never modifies `writeTags`.
+   */
+  async addMemorySource(source: SessionMemorySource): Promise<SessionMemorySource> {
+    if (!source?.id || !source.id.trim()) {
+      throw new InvalidRequestError("SessionMemorySource requires a non-empty id");
+    }
+    if (!Array.isArray(source.readTags) || source.readTags.length === 0) {
+      throw new InvalidRequestError("SessionMemorySource requires at least one readTag");
+    }
+    if (!this.memoryManager && this.resolveMemoryManager) {
+      this.memoryManager = this.resolveMemoryManager();
+    }
+    if (!this.memoryManager) {
+      throw new InvalidRequestError("Cannot attach memory source: no MemoryManager is configured on this session");
+    }
+    const maxTags =
+      this.sessionMemoryOptions?.security?.maxTagsPerSession ??
+      this.memoryManager.config.security?.maxTagsPerSession ??
+      DEFAULT_MEMORY_DEFAULTS.maxTagsPerSession;
+    // Enforce tenant isolation immediately (strictly read-only).
+    resolveSessionTags(this.userId, {
+      readTags: source.readTags,
+      writeTags: [],
+      allowSharedWrite: false,
+      maxTags,
+    });
+
+    const copy: SessionMemorySource = {
+      ...source,
+      id: source.id.trim(),
+      readTags: [...source.readTags],
+      ...(source.retrieval ? { retrieval: { ...source.retrieval } } : {}),
+    };
+
+    return this.acquireLock(async () => {
+      const idx = this.sessionMemorySources.findIndex((s) => s.id === copy.id);
+      if (idx >= 0) {
+        this.sessionMemorySources[idx] = copy;
+      } else {
+        this.sessionMemorySources.push(copy);
+      }
+      if (copy.persist) {
+        const data = await this.ensureLoaded();
+        data.memoryConfig = buildMemorySnapshot(this.sessionMemoryOptions, this.sessionMemorySources);
+        data.updatedAt = Date.now();
+        await this.persistSession(data);
+      }
+      return { ...copy, readTags: [...copy.readTags] };
+    });
+  }
+
+  /** Removes a previously attached read-only memory source by `id`. */
+  async removeMemorySource(id: string): Promise<boolean> {
+    return this.acquireLock(async () => {
+      const idx = this.sessionMemorySources.findIndex((s) => s.id === id);
+      if (idx < 0) return false;
+      const [removed] = this.sessionMemorySources.splice(idx, 1);
+      if (removed?.persist) {
+        const data = await this.ensureLoaded();
+        data.memoryConfig = buildMemorySnapshot(this.sessionMemoryOptions, this.sessionMemorySources);
+        data.updatedAt = Date.now();
+        await this.persistSession(data);
+      }
+      return true;
+    });
+  }
+
+  /** Returns a shallow clone of currently attached read-only memory sources. */
+  listMemorySources(): SessionMemorySource[] {
+    return this.sessionMemorySources.map((s) => ({
+      ...s,
+      readTags: [...s.readTags],
+      ...(s.retrieval ? { retrieval: { ...s.retrieval } } : {}),
+    }));
+  }
+
+  /**
+   * Dynamically updates primary `readTags`/`writeTags` mid-conversation under the session's
+   * `allowSharedWrite` and tenant-isolation guards.
+   */
+  async updateMemoryTags(patch: {
+    addReadTags?: string[];
+    removeReadTags?: string[];
+    addWriteTags?: string[];
+    removeWriteTags?: string[];
+    persist?: boolean;
+  }): Promise<ResolvedSessionTags> {
+    if (!this.memoryManager && this.resolveMemoryManager) {
+      this.memoryManager = this.resolveMemoryManager();
+    }
+    if (!this.memoryManager) {
+      throw new InvalidRequestError("Persistent memory is not configured on this session");
+    }
+    const allowSharedWrite =
+      this.sessionMemoryOptions?.allowSharedWrite ??
+      this.sessionMemoryOptions?.security?.allowSharedWrite ??
+      this.memoryManager.config.security?.allowSharedWrite ??
+      DEFAULT_MEMORY_DEFAULTS.allowSharedWrite;
+    const maxTags =
+      this.sessionMemoryOptions?.security?.maxTagsPerSession ??
+      this.memoryManager.config.security?.maxTagsPerSession ??
+      DEFAULT_MEMORY_DEFAULTS.maxTagsPerSession;
+
+    return this.acquireLock(async () => {
+      const curRead = this.resolvedMemoryTags?.readTags.map((t) => `${t.scope}:${t.tag}`) ?? [];
+      const curWrite = this.resolvedMemoryTags?.writeTags.map((t) => `${t.scope}:${t.tag}`) ?? [];
+
+      const removeReadSet = new Set(patch.removeReadTags ?? []);
+      const removeWriteSet = new Set(patch.removeWriteTags ?? []);
+      const nextReadRaw = [
+        ...curRead.filter((t) => !removeReadSet.has(t)),
+        ...(patch.addReadTags ?? []),
+      ];
+      const nextWriteRaw = [
+        ...curWrite.filter((t) => !removeWriteSet.has(t)),
+        ...(patch.addWriteTags ?? []),
+      ];
+
+      const resolved = resolveSessionTags(this.userId, {
+        readTags: nextReadRaw,
+        writeTags: nextWriteRaw,
+        allowSharedWrite,
+        maxTags,
+      });
+
+      this.resolvedMemoryTags = resolved;
+      this.sessionMemoryOptions = {
+        ...(this.sessionMemoryOptions ?? { enabled: true }),
+        enabled: true,
+        readTags: resolved.readTags.map((t) => `${t.scope}:${t.tag}`),
+        writeTags: resolved.writeTags.map((t) => `${t.scope}:${t.tag}`),
+        allowSharedWrite,
+      };
+      if (patch.persist) {
+        const data = await this.ensureLoaded();
+        data.memoryConfig = buildMemorySnapshot(this.sessionMemoryOptions, this.sessionMemorySources);
+        data.updatedAt = Date.now();
+        await this.persistSession(data);
+      }
+      return resolved;
+    });
+  }
+
+  /** Dynamically merges additional knowledge bases or scoped read tags into this session. */
+  addKnowledge(patch: Partial<SessionKnowledgeOptions>): SessionKnowledgeOptions {
+    if (!this.knowledgeService && this.resolveKnowledgeService) {
+      this.knowledgeService = this.resolveKnowledgeService();
+    }
+    if (!this.knowledgeService) {
+      throw new InvalidRequestError("Cannot attach knowledge: no KnowledgeService is configured on this session");
+    }
+    const base = this.sessionKnowledgeOptions ?? {};
+    const dedupe = (a?: string[], b?: string[]): string[] | undefined => {
+      const merged = Array.from(new Set([...(a ?? []), ...(b ?? [])]));
+      return merged.length > 0 ? merged : undefined;
+    };
+    this.sessionKnowledgeOptions = {
+      ...base,
+      ...patch,
+      kbs: dedupe(base.kbs, patch.kbs),
+      readTags: dedupe(base.readTags ?? base.tags, patch.readTags ?? patch.tags),
+    };
+    return this.getKnowledgeOptions()!;
+  }
+
+  /** Dynamically removes specified knowledge bases or scoped read tags from this session. */
+  removeKnowledge(patch: { kbs?: string[]; readTags?: string[]; tags?: string[] }): SessionKnowledgeOptions | undefined {
+    if (!this.sessionKnowledgeOptions) return undefined;
+    const dropKbs = new Set(patch.kbs ?? []);
+    const dropTags = new Set([...(patch.readTags ?? []), ...(patch.tags ?? [])]);
+    const nextKbs = this.sessionKnowledgeOptions.kbs?.filter((id) => !dropKbs.has(id));
+    const baseTags = this.sessionKnowledgeOptions.readTags ?? this.sessionKnowledgeOptions.tags;
+    const nextTags = baseTags?.filter((t) => !dropTags.has(t));
+    this.sessionKnowledgeOptions = {
+      ...this.sessionKnowledgeOptions,
+      ...(nextKbs !== undefined ? { kbs: nextKbs.length > 0 ? nextKbs : undefined } : {}),
+      ...(nextTags !== undefined ? { readTags: nextTags.length > 0 ? nextTags : undefined } : {}),
+    };
+    return this.getKnowledgeOptions();
+  }
+
+  /** Replaces or clears this session's knowledge options mid-conversation. */
+  setKnowledge(options: SessionKnowledgeOptions | undefined): void {
+    if (options && !this.knowledgeService && this.resolveKnowledgeService) {
+      this.knowledgeService = this.resolveKnowledgeService();
+    }
+    if (options && !this.knowledgeService) {
+      throw new InvalidRequestError("Cannot set knowledge: no KnowledgeService is configured on this session");
+    }
+    this.sessionKnowledgeOptions = options ? { ...options } : undefined;
+  }
+
+  /** Returns a shallow clone of this session's active knowledge options. */
+  getKnowledgeOptions(): SessionKnowledgeOptions | undefined {
+    if (!this.sessionKnowledgeOptions) return undefined;
+    return {
+      ...this.sessionKnowledgeOptions,
+      ...(this.sessionKnowledgeOptions.kbs ? { kbs: [...this.sessionKnowledgeOptions.kbs] } : {}),
+      ...(this.sessionKnowledgeOptions.readTags
+        ? { readTags: [...this.sessionKnowledgeOptions.readTags] }
+        : {}),
+      ...(this.sessionKnowledgeOptions.tags ? { tags: [...this.sessionKnowledgeOptions.tags] } : {}),
+    };
   }
 
   /** Manually persist a memory into this session's configured write tags (or explicit tags). */
