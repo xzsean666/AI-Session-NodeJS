@@ -220,8 +220,8 @@ export function buildDeterministicRecallEntry(
     lastVisibleText,
     options?.maxKeywords ?? DEFAULT_SESSION_RECALL_DEFAULTS.summary.maxKeywords
   );
-  let summaryTurnCount = prev?.summaryTurnCount ?? 0;
-  let summaryUpdatedAt = prev?.summaryUpdatedAt ?? 0;
+  const summaryTurnCount = prev?.summaryTurnCount ?? 0;
+  const summaryUpdatedAt = prev?.summaryUpdatedAt ?? 0;
 
   if (prev?.summary && prev.summarySource === "llm") {
     summary = prev.summary;
