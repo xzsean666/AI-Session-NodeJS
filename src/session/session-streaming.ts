@@ -72,6 +72,7 @@ export interface OpenChatStreamDeps {
     truncated?: boolean;
   }) => Promise<void>;
   recordActualUsage?: (estimatedPromptTokens: number, actualPromptTokens: number) => void;
+  onSessionPersisted?: (data: SessionData) => void;
 }
 
 /**
@@ -552,6 +553,12 @@ export async function openChatStream(
         });
 
         completed = true;
+
+        try {
+          deps.onSessionPersisted?.(sessionData);
+        } catch {
+          // fail-open recall indexing hook
+        }
 
         if (finalUsage?.promptTokens && deps.recordActualUsage) {
           deps.recordActualUsage(

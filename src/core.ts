@@ -14,6 +14,7 @@ export * from "./types/errors.js";
 export * from "./types/memory.js";
 export * from "./types/knowledge.js";
 export * from "./types/external-cache.js";
+export * from "./types/session-recall.js";
 export * from "./types/telemetry.js";
 export * from "./telemetry/otel.js";
 
@@ -34,6 +35,8 @@ export * from "./storage/d1-knowledge-store.js";
 export * from "./storage/postgres-knowledge-store.js";
 export * from "./storage/external-cache-store-interface.js";
 export * from "./storage/external-cache-store-inmemory.js";
+export * from "./storage/session-recall-store-interface.js";
+export * from "./storage/session-recall-store-inmemory.js";
 
 // Persistent Memory (pure modules)
 export * from "./memory/tag-utils.js";
@@ -83,3 +86,5 @@ export * from "./compact/compact-strategy.js";
 export * from "./session/session.js";
 export * from "./session/session-helpers.js";
 export * from "./session/session-stream.js";
+export * from "./session/session-recall-utils.js";
+export * from "./session/session-recall-service.js";

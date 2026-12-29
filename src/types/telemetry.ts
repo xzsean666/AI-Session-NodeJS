@@ -220,6 +220,15 @@ export interface AIClientHealth {
     pendingMcp: number;
     failedMcp: number;
   };
+  sessionRecall?: {
+    enabled: boolean;
+    entries?: number;
+    meaningfulEntries?: number;
+    llmSummarizedEntries?: number;
+    hasFTS5?: boolean;
+    vectorEnabled?: boolean;
+    pendingSummaries?: number;
+  };
   timestamp: number;
 }
 

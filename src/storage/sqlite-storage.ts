@@ -1,4 +1,9 @@
-import type { IStorage, ListSessionsOptions } from "./storage.js";
+import type {
+  IStorage,
+  ListSessionsOptions,
+  ListSessionSummariesOptions,
+  SessionSummaryData,
+} from "./storage.js";
 import type { SessionData } from "../types/session.js";
 import { ConflictError, SessionNotFoundError, InvalidRequestError, StorageError } from "../types/errors.js";
 import {
@@ -685,6 +690,91 @@ export class SQLiteStorage implements IStorage {
       return sessions;
     } catch (err: unknown) {
       throw new StorageError(`Failed to list sessions for user ${userId} from SQLite`, {
+        cause: err,
+      });
+    }
+  }
+
+  /**
+   * Lightweight session listing returning envelopes + message counts without hydrating full message bodies.
+   */
+  async listSessionSummaries(
+    userId: string,
+    options?: ListSessionSummariesOptions
+  ): Promise<SessionSummaryData[]> {
+    if (!userId) return [];
+
+    const where: string[] = ["s.user_id = ?"];
+    const params: unknown[] = [userId];
+
+    if (options?.after !== undefined) {
+      where.push("s.updated_at >= ?");
+      params.push(options.after);
+    }
+    if (options?.before !== undefined) {
+      where.push("s.updated_at <= ?");
+      params.push(options.before);
+    }
+    if (options?.excludeEmpty) {
+      where.push(
+        `EXISTS (SELECT 1 FROM ai_session_messages m WHERE m.user_id = s.user_id AND m.session_id = s.session_id AND m.role IN ('user', 'assistant'))`
+      );
+    }
+
+    const sortCol = options?.sortBy === "createdAt" ? "s.created_at" : "s.updated_at";
+    const sortDir = options?.sortOrder === "asc" ? "ASC" : "DESC";
+
+    let sql = `
+      SELECT
+        s.user_id,
+        s.session_id,
+        s.data,
+        s.created_at,
+        s.updated_at,
+        (SELECT COUNT(*) FROM ai_session_messages m WHERE m.user_id = s.user_id AND m.session_id = s.session_id) AS msg_cnt,
+        (SELECT COUNT(*) FROM ai_session_messages m WHERE m.user_id = s.user_id AND m.session_id = s.session_id AND m.role IN ('user', 'assistant')) AS vis_cnt
+      FROM ai_sessions s
+      WHERE ${where.join(" AND ")}
+      ORDER BY ${sortCol} ${sortDir}
+    `;
+
+    if (options?.limit !== undefined && options.limit >= 0) {
+      sql += ` LIMIT ?`;
+      params.push(options.limit);
+      if (options?.offset !== undefined && options.offset > 0) {
+        sql += ` OFFSET ?`;
+        params.push(options.offset);
+      }
+    } else if (options?.offset !== undefined && options.offset > 0) {
+      sql += ` LIMIT -1 OFFSET ?`;
+      params.push(options.offset);
+    }
+
+    try {
+      const rows = this.db.prepare(sql).all(...params) as Array<{
+        user_id: string;
+        session_id: string;
+        data: string;
+        created_at: number;
+        updated_at: number;
+        msg_cnt: number;
+        vis_cnt: number;
+      }>;
+      return rows.map((row) => {
+        const parsed = JSON.parse(row.data) as SessionData;
+        return {
+          userId: row.user_id,
+          sessionId: row.session_id,
+          summary: parsed.summary,
+          metadata: parsed.metadata,
+          messageCount: Number(row.msg_cnt ?? 0),
+          visibleMessageCount: Number(row.vis_cnt ?? 0),
+          createdAt: Number(row.created_at),
+          updatedAt: Number(row.updated_at),
+        };
+      });
+    } catch (err: unknown) {
+      throw new StorageError(`Failed to list session summaries for user ${userId} from SQLite`, {
         cause: err,
       });
     }

@@ -114,6 +114,7 @@ export class Session {
   private loadedVersion?: number;
   private hooks?: AIClientHooks;
   private logger?: Logger;
+  private onSessionPersisted?: (data: SessionData) => void;
   private data?: SessionData;
   private knowledgeService?: KnowledgeService;
   private resolveKnowledgeService?: () => KnowledgeService;
@@ -209,6 +210,7 @@ export class Session {
     persistToolsOnError?: boolean;
     hooks?: AIClientHooks;
     logger?: Logger;
+    onSessionPersisted?: (data: SessionData) => void;
     storage: IStorage;
     provider: IProvider;
     contextBuilder?: SessionContextBuilder;
@@ -234,6 +236,7 @@ export class Session {
     this.defaultPersistToolsOnError = options.persistToolsOnError ?? true;
     this.hooks = options.hooks;
     this.logger = options.logger;
+    this.onSessionPersisted = options.onSessionPersisted;
     this.storage = options.storage;
     this.provider = options.provider;
     this.contextBuilder = options.contextBuilder;
@@ -536,6 +539,7 @@ export class Session {
       persistSession: this.persistSession.bind(this),
       buildTurnRequest: this.buildTurnRequest.bind(this),
       runPostTurnMemoryExtraction: this.runPostTurnMemoryExtraction.bind(this),
+      onSessionPersisted: this.onSessionPersisted,
       recordActualUsage: (estimatedPromptTokens: number, actualPromptTokens: number) => {
         this.contextBuilder?.recordActualUsage?.(
           estimatedPromptTokens,
@@ -797,6 +801,12 @@ export class Session {
 
         persistAttempted = true;
         await this.persistSession(sessionData);
+
+        try {
+          this.onSessionPersisted?.(sessionData);
+        } catch {
+          // fail-open recall indexing hook
+        }
 
         if (response.usage?.promptTokens && typeof this.contextBuilder?.recordActualUsage === "function") {
           this.contextBuilder.recordActualUsage(

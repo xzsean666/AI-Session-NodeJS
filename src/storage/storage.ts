@@ -23,6 +23,48 @@ export interface ListSessionsOptions {
   sortOrder?: "asc" | "desc";
 }
 
+export interface ListSessionSummariesOptions {
+  /**
+   * Maximum number of session summaries to return.
+   */
+  limit?: number;
+  /**
+   * Number of session summaries to skip (for pagination).
+   */
+  offset?: number;
+  /**
+   * Field to sort by. Defaults to 'updatedAt'.
+   */
+  sortBy?: "updatedAt" | "createdAt";
+  /**
+   * Sort direction. Defaults to 'desc' (newest first).
+   */
+  sortOrder?: "asc" | "desc";
+  /**
+   * Exclude sessions that have zero visible user/assistant messages. Defaults to `false`.
+   */
+  excludeEmpty?: boolean;
+  /**
+   * Optional lower bound timestamp (epoch ms on `updatedAt`).
+   */
+  after?: number;
+  /**
+   * Optional upper bound timestamp (epoch ms on `updatedAt`).
+   */
+  before?: number;
+}
+
+export interface SessionSummaryData {
+  userId: string;
+  sessionId: string;
+  summary?: string;
+  metadata?: Record<string, unknown>;
+  messageCount: number;
+  visibleMessageCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
 /**
  * Storage interface for persisting and managing AI session data.
  * All operations are scoped by userId for isolation.
@@ -55,6 +97,14 @@ export interface IStorage {
    * List sessions belonging to a specific userId with optional filtering and pagination.
    */
   listSessions(userId: string, options?: ListSessionsOptions): Promise<SessionData[]>;
+
+  /**
+   * Optional lightweight summary listing that avoids hydrating full message histories.
+   */
+  listSessionSummaries?(
+    userId: string,
+    options?: ListSessionSummariesOptions
+  ): Promise<SessionSummaryData[]>;
 
   /**
    * Optional atomic compare-and-swap save for optimistic concurrency control.

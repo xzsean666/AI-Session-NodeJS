@@ -39,6 +39,11 @@ import type { IExternalCacheStore } from "../storage/external-cache-store-interf
 import { SQLiteExternalCacheStore } from "../storage/sqlite-external-cache-store.js";
 import { InMemoryExternalCacheStore } from "../storage/external-cache-store-inmemory.js";
 import { ExternalCacheService } from "../knowledge/external-cache-service.js";
+import type { SessionRecallConfig } from "../types/session-recall.js";
+import type { ISessionRecallStore } from "../storage/session-recall-store-interface.js";
+import { InMemorySessionRecallStore } from "../storage/session-recall-store-inmemory.js";
+import { SQLiteSessionRecallStore } from "../storage/sqlite-session-recall-store.js";
+import { SessionRecallService } from "../session/session-recall-service.js";
 import { formatRetrievedMemories } from "../memory/memory-retriever.js";
 import { resolveSessionTags } from "../memory/tag-utils.js";
 import { defaultTokenEstimator } from "../context/token-estimator.js";
@@ -97,6 +102,12 @@ export interface AIClientOptions {
    * shared by opt-in Tool/MCP `knowledgeCache` results and verified `web_search` inline extractions.
    */
   externalCache?: boolean | ExternalCacheConfig;
+  /**
+   * Configure generic, low-token cross-session recall (`client.sessionRecall`).
+   * Keeps its own recall index (`ai_session_recall_*`) separate from `ai_sessions` so
+   * background summary updates never trigger optimistic-lock conflicts.
+   */
+  sessionRecall?: boolean | SessionRecallConfig;
   /**
    * Opt-in remote multilingual keyword semantic expansion (`keyword-semantic-service`).
    * Simply supplying `{ baseUrl }` automatically enables fail-open query expansion on
@@ -165,10 +176,13 @@ export class AIClient {
   private memoryManager?: MemoryManager;
   private knowledgeService?: KnowledgeService;
   private externalCacheService?: ExternalCacheService;
+  private readonly sessionRecallConfig?: SessionRecallConfig;
+  private sessionRecallService?: SessionRecallService;
   private readonly toolRegistry: ToolRegistry;
   private ownsMemoryStorage = false;
   private ownsKnowledgeStore = false;
   private ownsExternalCacheStore = false;
+  private ownsSessionRecallStore = false;
 
   constructor(options: AIClientOptions) {
     if (!options || !options.provider) {
@@ -306,6 +320,14 @@ export class AIClient {
       this.knowledgeConfig = options.knowledge === true ? { enabled: true } : options.knowledge;
       if (this.knowledgeConfig.enabled !== false) {
         this.knowledgeService = this.createKnowledgeService(this.knowledgeConfig);
+      }
+    }
+
+    if (options.sessionRecall) {
+      this.sessionRecallConfig =
+        options.sessionRecall === true ? { enabled: true } : options.sessionRecall;
+      if (this.sessionRecallConfig.enabled !== false) {
+        this.sessionRecallService = this.createSessionRecallService(this.sessionRecallConfig);
       }
     }
 
@@ -520,6 +542,97 @@ export class AIClient {
     return new ExternalCacheService(cacheStore, config);
   }
 
+  private createSessionRecallService(config: SessionRecallConfig): SessionRecallService {
+    let recallStore: ISessionRecallStore;
+
+    if (config.store) {
+      recallStore = config.store;
+      this.ownsSessionRecallStore = false;
+    } else if (config.dbPath) {
+      try {
+        recallStore = new SQLiteSessionRecallStore({
+          dbPath: config.dbPath,
+          ownsConnection: true,
+          tokenizer: config.tokenizer,
+        });
+        this.ownsSessionRecallStore = true;
+      } catch (err) {
+        this.logger?.warn?.(
+          "SQLiteSessionRecallStore initialization failed; falling back to InMemorySessionRecallStore",
+          {
+            dbPath: config.dbPath,
+            error: err instanceof Error ? err.message : String(err),
+          }
+        );
+        recallStore = new InMemorySessionRecallStore();
+        this.ownsSessionRecallStore = true;
+      }
+    } else {
+      const sqlite = this.resolveSQLiteStorage();
+      if (sqlite && typeof sqlite.getRawDatabase === "function") {
+        try {
+          recallStore = new SQLiteSessionRecallStore({
+            db: sqlite.getRawDatabase(),
+            ownsConnection: false,
+            tokenizer: config.tokenizer,
+          });
+          this.ownsSessionRecallStore = false;
+        } catch (err) {
+          this.logger?.warn?.(
+            "Shared SQLiteSessionRecallStore initialization failed; falling back to InMemorySessionRecallStore",
+            { error: err instanceof Error ? err.message : String(err) }
+          );
+          recallStore = new InMemorySessionRecallStore();
+          this.ownsSessionRecallStore = true;
+        }
+      } else {
+        recallStore = new InMemorySessionRecallStore();
+        this.ownsSessionRecallStore = true;
+      }
+    }
+
+    const vecCfg = config.vector && typeof config.vector === "object" ? config.vector : undefined;
+    const vecEnabled = config.vector !== false && vecCfg?.enabled !== false;
+    let isolatedVectorExpander: RemoteKeywordExpander | undefined;
+    if (vecEnabled && this.keywordExpandConfig && this.keywordExpandConfig.enabled !== false) {
+      const baseNs = this.keywordExpandConfig.namespace?.trim() || "default";
+      const sessionNs = vecCfg?.namespace?.trim() || `${baseNs}:sessions`;
+      isolatedVectorExpander = createRemoteKeywordExpander({
+        ...this.keywordExpandConfig,
+        namespace: sessionNs,
+        vectorMinScore: vecCfg?.minScore ?? this.keywordExpandConfig.vectorMinScore ?? 0.3,
+        autoIngest: false,
+        onError:
+          this.keywordExpandConfig.onError ??
+          ((err) =>
+            this.logger?.warn?.("SessionRecall vector request failed (fail-open)", {
+              error: err instanceof Error ? err.message : String(err),
+            })),
+      });
+    }
+
+    return new SessionRecallService({
+      ...config,
+      storage: this.storage,
+      store: recallStore,
+      provider: this.provider,
+      vectorExpander: isolatedVectorExpander,
+      logger: config.logger ?? this.logger,
+    });
+  }
+
+  /**
+   * Access the shared `SessionRecallService` instance (lazily initialized on first access).
+   */
+  get sessionRecall(): SessionRecallService {
+    if (!this.sessionRecallService) {
+      this.sessionRecallService = this.createSessionRecallService(
+        this.sessionRecallConfig ?? { enabled: true }
+      );
+    }
+    return this.sessionRecallService;
+  }
+
   private getExternalCacheService(ensureInitialized: boolean): ExternalCacheService | undefined {
     if (ensureInitialized && !this.externalCacheService) {
       this.externalCacheService = this.createExternalCacheService(
@@ -705,6 +818,9 @@ export class AIClient {
       persistToolsOnError: options.persistToolsOnError,
       hooks: composeHooks(this.hooks, options.hooks),
       logger: options.logger ?? this.logger,
+      onSessionPersisted: this.sessionRecallService
+        ? (data) => this.sessionRecallService?.onSessionUpdated(data)
+        : undefined,
       storage: this.storage,
       provider: this.provider,
       contextBuilder: this.contextBuilder,
@@ -785,6 +901,9 @@ export class AIClient {
       knowledge: knowledgeHealth,
       memory: memoryHealth,
       tools: this.toolRegistry.getStats(),
+      sessionRecall: this.sessionRecallService
+        ? { enabled: true, ...this.sessionRecallService.getStats() }
+        : { enabled: false },
       timestamp: Date.now(),
     };
   }
@@ -860,6 +979,9 @@ export class AIClient {
       persistToolsOnError: options?.persistToolsOnError,
       hooks: composeHooks(this.hooks, options?.hooks),
       logger: options?.logger ?? this.logger,
+      onSessionPersisted: this.sessionRecallService
+        ? (data) => this.sessionRecallService?.onSessionUpdated(data)
+        : undefined,
       storage: this.storage,
       provider: this.provider,
       contextBuilder: this.contextBuilder,
@@ -911,6 +1033,16 @@ export class AIClient {
         });
       }
     }
+    if (this.sessionRecallService) {
+      this.sessionRecallService.cancelPendingTimers();
+      if (this.ownsSessionRecallStore || this.sessionRecallService.store instanceof SQLiteSessionRecallStore) {
+        Promise.resolve(this.sessionRecallService.store.close()).catch((err) => {
+          this.logger?.warn?.("Failed to close session recall store", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
+    }
     Promise.resolve(this.toolRegistry.close()).catch((err) => {
       this.logger?.warn?.("Failed to close MCP tool sources", {
         error: err instanceof Error ? err.message : String(err),
@@ -929,6 +1061,9 @@ export class AIClient {
     if (this.memoryManager) {
       await this.memoryManager.flush();
     }
+    if (this.sessionRecallService) {
+      await this.sessionRecallService.flush();
+    }
     await this.toolRegistry.close();
     this.close();
   }
@@ -939,6 +1074,9 @@ export class AIClient {
   async deleteSession(userId: string, sessionId: string): Promise<boolean> {
     return acquireSessionLock(this.storage, userId, sessionId, async () => {
       const deleted = await this.storage.deleteSession(userId, sessionId);
+      if (this.sessionRecallService) {
+        await this.sessionRecallService.deleteSession(userId, sessionId).catch(() => {});
+      }
       Session.clearCachedVersion(this.storage, userId, sessionId);
       let cur: unknown = this.provider;
       while (cur && typeof cur === "object") {
