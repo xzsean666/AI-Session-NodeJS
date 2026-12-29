@@ -306,8 +306,9 @@ describe("Dynamic mid-session memorySources & knowledge attachment", () => {
             updatedAt: Date.now(),
           },
           score: 1,
-          keywordScore: 0,
-          ftsScore: 0,
+          rrfScore: 0.016,
+          decayFactor: 1,
+          importanceBoost: 1,
           matchedBy: ["fts"],
         },
       ]
