@@ -229,10 +229,25 @@ export class SessionRecallService {
         return;
       }
 
+      // First-time vector sync is zero-LLM-token and fast: run immediately so brand-new
+      // sessions are searchable cross-lingually within seconds, while LLM recallSummary
+      // stays strictly debounced & delta-gated.
+      if (needsVector && !entry.vectorHash) {
+        const vecPromise = this.syncSessionVectors(data, entry)
+          .catch((err) => this.reportError("vector_sync", err, data.userId, data.sessionId))
+          .finally(() => {
+            this.inflight.delete(vecPromise);
+          });
+        this.inflight.add(vecPromise);
+        if (!needsSummary) {
+          return;
+        }
+      }
+
       const existingTimer = this.timers.get(key);
       if (existingTimer) clearTimeout(existingTimer);
 
-      const delay = this.summaryCfg.debounceMs;
+      const delay = needsSummary ? this.summaryCfg.debounceMs : Math.min(this.summaryCfg.debounceMs, 1000);
       if (delay <= 0) {
         this.scheduleBackgroundJob(key);
       } else {
