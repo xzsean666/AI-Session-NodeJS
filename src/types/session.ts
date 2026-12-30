@@ -172,6 +172,11 @@ export interface SessionOptions {
 }
 
 export interface SessionChatOptions {
+  /**
+   * Optional per-turn system prompt override used only for the outbound provider request
+   * (and compaction/token budgeting for that turn) without overwriting persisted `sessionData.systemContext`.
+   */
+  system?: string;
   temperature?: number;
   maxTokens?: number;
   signal?: AbortSignal;

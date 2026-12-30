@@ -72,7 +72,11 @@ export interface SessionContextBuilder {
   buildContext(
     session: SessionData,
     provider: IProvider,
-    options?: { signal?: AbortSignal; reservedSystemTokens?: number }
+    options?: {
+      signal?: AbortSignal;
+      reservedSystemTokens?: number;
+      systemOverride?: string;
+    }
   ): Promise<{ system?: string; messages: ChatMessage[]; compacted: boolean }>;
   recordActualUsage?(
     estimatedPromptTokens: number,

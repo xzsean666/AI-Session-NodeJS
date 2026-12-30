@@ -132,7 +132,9 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
   } = params;
 
   let requestMessages: ChatMessage[];
-  let systemPrompt = sessionData.systemContext;
+  const hasSystemOverride = options?.system !== undefined;
+  const baseSystem = hasSystemOverride ? options.system : sessionData.systemContext;
+  let systemPrompt = baseSystem;
   let compacted = false;
   let customOptions = options?.customOptions;
   const estimator: TokenEstimatorFn =
@@ -191,14 +193,14 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
       history: sessionData.messages,
       limit: effectiveKnowledgeOptions.limit,
       maxTokens: effectiveKnowledgeOptions.maxTokens,
-      prompt: effectiveKnowledgeOptions.prompt ?? sessionData.systemContext,
+      prompt: effectiveKnowledgeOptions.prompt ?? baseSystem,
       includeTOC: effectiveKnowledgeOptions.includeTOC,
       fallbackOnNoMatch: effectiveKnowledgeOptions.fallbackOnNoMatch,
       vectorSearch: effectiveKnowledgeOptions.vectorSearch,
       transformQuery: effectiveTransform,
     });
     systemPrompt = kbContext.systemPrompt;
-    const baseSysTokens = sessionData.systemContext ? estimator(sessionData.systemContext) : 0;
+    const baseSysTokens = baseSystem ? estimator(baseSystem) : 0;
     const kbSysTokens = systemPrompt ? estimator(systemPrompt) : 0;
     reservedSystemTokens += Math.max(0, kbSysTokens - baseSysTokens);
     // Prevent global ResponseCache from leaking tenant-scoped knowledge across users
@@ -352,6 +354,7 @@ export async function buildTurnRequest(params: BuildTurnRequestParams): Promise<
     const context = await contextBuilder.buildContext(sessionData, provider, {
       signal: options?.signal,
       reservedSystemTokens: reservedSystemTokens > 0 ? reservedSystemTokens : undefined,
+      ...(hasSystemOverride ? { systemOverride: baseSystem } : {}),
     });
     requestMessages = context.messages;
     if (hasKnowledgeOpts) {

@@ -203,7 +203,10 @@ export class ContextManager implements SessionContextBuilder {
    * Estimate token usage for current session state.
    * `totalTokens` reflects the active prompt budget (system + summary + uncompacted messages).
    */
-  calculateSessionTokens(session: SessionData): {
+  calculateSessionTokens(
+    session: SessionData,
+    systemOverride?: string
+  ): {
     systemTokens: number;
     summaryTokens: number;
     messagesTokens: number;
@@ -211,8 +214,10 @@ export class ContextManager implements SessionContextBuilder {
     totalTokens: number;
   } {
     const calibration = this.getCalibrationFactor(this.getSessionCalibrationKey(session));
-    const rawSystemTokens = session.systemContext
-      ? this.tokenEstimator(session.systemContext)
+    const effectiveSystem =
+      systemOverride !== undefined ? systemOverride : session.systemContext;
+    const rawSystemTokens = effectiveSystem
+      ? this.tokenEstimator(effectiveSystem)
       : 0;
     const systemTokens = Math.ceil(rawSystemTokens * calibration);
 
@@ -247,13 +252,17 @@ export class ContextManager implements SessionContextBuilder {
   /**
    * Check if the session should undergo compaction based on active (uncompacted) token budget and message count.
    */
-  shouldCompact(session: SessionData, reservedSystemTokens = 0): boolean {
+  shouldCompact(
+    session: SessionData,
+    reservedSystemTokens = 0,
+    systemOverride?: string
+  ): boolean {
     const compactedCount = this.getCompactedCount(session);
     const uncompactedCount = session.messages.length - compactedCount;
     if (uncompactedCount <= this.keepRecentMessages) {
       return false;
     }
-    const { totalTokens } = this.calculateSessionTokens(session);
+    const { totalTokens } = this.calculateSessionTokens(session, systemOverride);
     const extraTokens = Number.isFinite(reservedSystemTokens) ? Math.max(0, reservedSystemTokens) : 0;
     return totalTokens + extraTokens >= this.compactThresholdTokens;
   }
@@ -265,7 +274,11 @@ export class ContextManager implements SessionContextBuilder {
   async buildContext(
     session: SessionData,
     provider: IProvider,
-    options?: { signal?: AbortSignal; reservedSystemTokens?: number }
+    options?: {
+      signal?: AbortSignal;
+      reservedSystemTokens?: number;
+      systemOverride?: string;
+    }
   ): Promise<{
     system?: string;
     messages: ChatMessage[];
@@ -279,11 +292,18 @@ export class ContextManager implements SessionContextBuilder {
       options?.reservedSystemTokens !== undefined && Number.isFinite(options.reservedSystemTokens)
         ? Math.max(0, options.reservedSystemTokens)
         : 0;
+    const effectiveBaseSystem =
+      options?.systemOverride !== undefined
+        ? options.systemOverride
+        : session.systemContext;
 
     let compacted = false;
     let compactedCount = this.getCompactedCount(session);
 
-    if (this.autoCompact && this.shouldCompact(session, reservedSystemTokens)) {
+    if (
+      this.autoCompact &&
+      this.shouldCompact(session, reservedSystemTokens, options?.systemOverride)
+    ) {
       let compactEnd = session.messages.length - this.keepRecentMessages;
       // Never split a single- or multi-round assistant tool-call / tool-result sequence
       while (
@@ -324,7 +344,7 @@ export class ContextManager implements SessionContextBuilder {
     }
 
     // Build system prompt projection
-    let systemProjection = session.systemContext;
+    let systemProjection = effectiveBaseSystem;
     if (session.summary) {
       const summaryBlock = `[Previous Conversation Summary]\n${session.summary}`;
       systemProjection = systemProjection
