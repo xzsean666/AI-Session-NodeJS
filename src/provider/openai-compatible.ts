@@ -16,6 +16,7 @@ import {
   resolveReasoningSetting,
   appendEndpointUrl,
   mergeHeaders,
+  sanitizeUnmatchedToolMessages,
 } from "./utils.js";
 import { ProviderManager } from "./provider-manager.js";
 import { parseDataUrl } from "./multimodal.js";
@@ -322,7 +323,7 @@ export class OpenAICompatibleProvider implements IProvider {
       }
     }
 
-    for (const msg of request.messages) {
+    for (const msg of sanitizeUnmatchedToolMessages(request.messages)) {
       if (msg.role === "tool") {
         messages.push({
           role: "tool",

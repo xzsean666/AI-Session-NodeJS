@@ -12,7 +12,11 @@ import {
   createProviderOutputFilter,
   stripProviderOutputMarkers,
 } from "./provider-output-filter.js";
-import { iterateSSEEvents, resolveReasoningSetting } from "./utils.js";
+import {
+  iterateSSEEvents,
+  resolveReasoningSetting,
+  sanitizeUnmatchedToolMessages,
+} from "./utils.js";
 
 function parseWebSearchSources(raw: unknown): Array<{ url: string; title?: string }> | undefined {
   if (!Array.isArray(raw)) return undefined;
@@ -221,7 +225,7 @@ export function buildResponsesPayload(params: {
   const input: Array<Record<string, unknown>> = [];
   let instructions = request.system;
 
-  for (const msg of request.messages) {
+  for (const msg of sanitizeUnmatchedToolMessages(request.messages)) {
     if (msg.role === "system") {
       const txt = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
       instructions = instructions ? `${instructions}\n\n${txt}` : txt;

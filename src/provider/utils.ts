@@ -16,6 +16,88 @@ export interface ExtractedProviderOptions {
   timeoutMs: number;
 }
 
+export interface ToolPairableMessage {
+  role: string;
+  content?: unknown;
+  toolCalls?: Array<{ id: string }>;
+  toolCallId?: string;
+}
+
+function hasVisibleMessageContent(content: unknown): boolean {
+  if (typeof content === "string") return content.length > 0;
+  if (Array.isArray(content)) return content.length > 0;
+  return content !== null && content !== undefined;
+}
+
+/**
+ * Removes unmatched assistant `toolCalls` and orphaned `role: "tool"` outputs so
+ * interrupted/partial tool rounds never poison subsequent upstream provider calls.
+ * Preserves the exact original array reference when all tool calls are properly paired.
+ */
+export function sanitizeUnmatchedToolMessages<T extends ToolPairableMessage>(
+  messages: readonly T[]
+): T[] {
+  const declaredIds = new Set<string>();
+  const pairedIds = new Set<string>();
+  let needsSanitize = false;
+
+  for (const msg of messages) {
+    if (msg.role === "assistant" && Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0) {
+      for (const tc of msg.toolCalls) {
+        if (tc && typeof tc.id === "string" && tc.id.length > 0) {
+          declaredIds.add(tc.id);
+        } else {
+          needsSanitize = true;
+        }
+      }
+    } else if (msg.role === "tool") {
+      const id = typeof msg.toolCallId === "string" ? msg.toolCallId : "";
+      if (id.length > 0 && declaredIds.has(id)) {
+        pairedIds.add(id);
+      } else {
+        needsSanitize = true;
+      }
+    }
+  }
+
+  if (!needsSanitize && declaredIds.size === pairedIds.size) {
+    return messages as T[];
+  }
+
+  const emittedCallIds = new Set<string>();
+  const result: T[] = [];
+
+  for (const msg of messages) {
+    if (msg.role === "assistant" && Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0) {
+      const keptCalls = msg.toolCalls.filter(
+        (tc) => tc && typeof tc.id === "string" && tc.id.length > 0 && pairedIds.has(tc.id)
+      );
+      if (keptCalls.length === msg.toolCalls.length) {
+        for (const tc of keptCalls) emittedCallIds.add(tc.id);
+        result.push(msg);
+      } else if (keptCalls.length > 0) {
+        for (const tc of keptCalls) emittedCallIds.add(tc.id);
+        result.push({ ...msg, toolCalls: keptCalls });
+      } else if (hasVisibleMessageContent(msg.content)) {
+        result.push({ ...msg, toolCalls: undefined });
+      }
+      continue;
+    }
+
+    if (msg.role === "tool") {
+      const id = typeof msg.toolCallId === "string" ? msg.toolCallId : "";
+      if (id.length > 0 && emittedCallIds.has(id)) {
+        result.push(msg);
+      }
+      continue;
+    }
+
+    result.push(msg);
+  }
+
+  return result;
+}
+
 /**
  * Extracts SDK-internal request control options (`noCache`, `maxRetries`, `retryDelayMs`, `timeoutMs`)
  * so they are never leaked into upstream provider HTTP payloads.

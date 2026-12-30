@@ -17,6 +17,7 @@ import {
   reasoningEffortToBudgetTokens,
   appendEndpointUrl,
   mergeHeaders,
+  sanitizeUnmatchedToolMessages,
 } from "./utils.js";
 import { parseDataUrl } from "./multimodal.js";
 import { ProviderManager } from "./provider-manager.js";
@@ -215,7 +216,7 @@ export class GeminiProvider implements IProvider {
     let systemText = request.system;
     const contents: Array<{ role: "user" | "model"; parts: Array<{ text: string }> }> = [];
 
-    for (const msg of request.messages) {
+    for (const msg of sanitizeUnmatchedToolMessages(request.messages)) {
       if (msg.role === "system") {
         const txt = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
         if (!systemText) {

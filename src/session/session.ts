@@ -16,6 +16,7 @@ import type {
 import { safeInvokeHook, type AIClientHooks, type Logger } from "../types/telemetry.js";
 import { LoadBalancedProvider } from "../provider/load-balanced-provider.js";
 import { ConflictError, InvalidRequestError } from "../types/errors.js";
+import { sanitizeUnmatchedToolMessages } from "../provider/utils.js";
 import type { SessionKnowledgeOptions } from "../types/knowledge.js";
 import type { SessionExternalCacheOptions } from "../types/external-cache.js";
 import type { KnowledgeService } from "../knowledge/knowledge-service.js";
@@ -892,6 +893,7 @@ export class Session {
             this.restoreState(sessionData, snapshot);
           }
         } else if (shouldPersistTools) {
+          sessionData.messages = sanitizeUnmatchedToolMessages(sessionData.messages);
           sessionData.updatedAt = Date.now();
           await this.persistSession(sessionData).catch((persistErr) => {
             this.logger?.warn?.("Failed to persist partial tool-calling turn after error", {

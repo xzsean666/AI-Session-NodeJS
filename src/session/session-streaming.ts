@@ -19,6 +19,7 @@ import type { SessionChatOptions, SessionData, ToolSpec } from "../types/session
 import type { AIClientHooks, Logger } from "../types/telemetry.js";
 import { safeInvokeHook } from "../types/telemetry.js";
 import { ConflictError } from "../types/errors.js";
+import { sanitizeUnmatchedToolMessages } from "../provider/utils.js";
 import { estimatePromptTokens, executeToolCallsBatch, prepareTools } from "./session-helpers.js";
 import { getCommittedSessionVersion } from "./session-locks.js";
 import { getEffectiveBoundaryTags, getEffectiveExtractMode } from "./session-memory.js";
@@ -662,6 +663,7 @@ export async function openChatStream(
           const shouldPersistTools =
             toolRounds > 0 && (options?.persistToolsOnError ?? deps.defaultPersistToolsOnError ?? true);
           if (shouldPersistTools) {
+            sessionData.messages = sanitizeUnmatchedToolMessages(sessionData.messages);
             sessionData.updatedAt = Date.now();
             await deps.persistSession(sessionData).catch((persistErr) => {
               if (!(persistErr instanceof ConflictError)) {
@@ -671,6 +673,8 @@ export async function openChatStream(
           } else if (fullContent.length === 0 && !isAbort) {
             deps.restoreState(sessionData, snapshot);
           } else {
+            // Strip any dangling tool calls left behind by an aborted mid-round turn
+            sessionData.messages = sanitizeUnmatchedToolMessages(sessionData.messages);
             // Keep user message and record partial assistant turn
             const partialAssistant: Message = {
               id: deps.generateId(),
@@ -719,6 +723,8 @@ export async function openChatStream(
             if (fullContent.length === 0 && !isAbort) {
               deps.restoreState(sessionData, snapshot);
             } else {
+              // Strip any dangling tool calls left behind by an aborted mid-round turn
+              sessionData.messages = sanitizeUnmatchedToolMessages(sessionData.messages);
               const partialAssistant: Message = {
                 id: deps.generateId(),
                 role: "assistant",
