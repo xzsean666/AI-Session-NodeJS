@@ -463,8 +463,12 @@ export async function openChatStream(
             maxTokens: options?.maxTokens,
             signal: streamAbort.signal,
             tools: toolDefs,
-            // Switch forced toolChoice back to "auto" after round 0 so the model can finish answering
-            toolChoice: options?.toolChoice === "none" ? "none" : "auto",
+            // Switch forced toolChoice back to "auto" after round 0, and force "none" once
+            // maxToolRounds batches finish so the model synthesizes a final text answer.
+            toolChoice:
+              options?.toolChoice === "none" || (toolRounds >= maxToolRounds && maxToolRounds > 0)
+                ? "none"
+                : "auto",
             customOptions: turnCustomOptions,
             sessionId: deps.sessionId,
             userId: deps.userId,

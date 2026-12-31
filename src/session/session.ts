@@ -606,13 +606,21 @@ export class Session {
         const accumulatedSearchEvents = new Map<string, StreamSearchEvent>();
         const accumulatedCitations = new Map<string, SourceCitation>();
 
+        const hasExecutableTool = Array.from(toolMap.values()).some(
+          (t) => typeof t.execute === "function"
+        );
+
         while (true) {
+          // Once maxToolRounds executable batches have completed, force a final synthesis reply
+          // with toolChoice: "none" (keeping `tools` for protocol history validity).
           const roundToolChoice =
             didKnowledgeRefusalRetry && toolRounds === 0 && readOnlyKbToolName
               ? { name: readOnlyKbToolName }
               : toolRounds === 0 || options?.toolChoice === "none"
                 ? options?.toolChoice
-                : "auto";
+                : toolRounds >= maxToolRounds && maxToolRounds > 0 && hasExecutableTool
+                  ? "none"
+                  : "auto";
 
           response = await this.provider.chat({
             messages: loopMessages,
